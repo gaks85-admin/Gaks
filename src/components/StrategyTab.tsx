@@ -1,6 +1,13 @@
-import React from 'react';
-import { AlertTriangle, Check, Trash2, RefreshCw } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Check, Plus, Trash2, RefreshCw } from 'lucide-react';
 import { Strategy } from '../types';
+import {
+  COMMON_SPREAD_SYMBOL_PRESETS,
+  formatSpreadNumber,
+  getSpreadUnitSpec,
+  MAX_SPREAD_THRESHOLD,
+  sanitizeSpreadSymbolKey
+} from '../lib/spread-units';
 import ProfitGoalOptimizer from './ProfitGoalOptimizer';
 
 export interface StrategyTabProps {
@@ -77,6 +84,12 @@ export interface StrategyTabProps {
   setPersonalNewsBufferBefore: (val: string) => void;
   personalNewsBufferAfter: string;
   setPersonalNewsBufferAfter: (val: string) => void;
+  highSpreadProtectionEnabled: boolean;
+  setHighSpreadProtectionEnabled: (val: boolean) => void;
+  maxSpreadPips: string;
+  setMaxSpreadPips: (val: string) => void;
+  symbolSpreadLimits: Record<string, number>;
+  setSymbolSpreadLimits: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   preferredSessions: string[];
   toggleSession: (session: string) => void;
   preferredTimeframes: string[];
@@ -161,6 +174,12 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   setPersonalNewsBufferBefore,
   personalNewsBufferAfter,
   setPersonalNewsBufferAfter,
+  highSpreadProtectionEnabled,
+  setHighSpreadProtectionEnabled,
+  maxSpreadPips,
+  setMaxSpreadPips,
+  symbolSpreadLimits,
+  setSymbolSpreadLimits,
   preferredSessions,
   toggleSession,
   preferredTimeframes,
@@ -170,10 +189,60 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   triggerNotification,
   isAdmin = false,
 }) => {
+  const [newSpreadSymbol, setNewSpreadSymbol] = useState<string>('EURUSD');
+  const [newSpreadLimit, setNewSpreadLimit] = useState<string>('');
+  const [spreadLimitError, setSpreadLimitError] = useState<string | null>(null);
+
   const selectedStrat = strategies.find(s => s.id === selectedStrategyId) || GAKS_DEFAULT_STRATEGY;
   const currentStrategyText = selectedStrat.text || '';
   const isDirty = lastSavedStrategyText !== currentStrategyText;
   const canSave = isDirty && currentStrategyText.trim().length > 0;
+
+  const parsedDefaultMaxSpread = Number(maxSpreadPips);
+  const hasValidDefaultSpread = Number.isFinite(parsedDefaultMaxSpread) && parsedDefaultMaxSpread > 0 && parsedDefaultMaxSpread <= MAX_SPREAD_THRESHOLD;
+  const formattedDefaultSpread = hasValidDefaultSpread ? formatSpreadNumber(parsedDefaultMaxSpread) : maxSpreadPips || '2.0';
+  const symbolOverrideEntries = Object.entries(symbolSpreadLimits).sort(([a], [b]) => a.localeCompare(b));
+  const selectedPresetSpec = getSpreadUnitSpec(newSpreadSymbol || 'EURUSD');
+
+  const handleAddSymbolSpreadLimit = () => {
+    const canonical = sanitizeSpreadSymbolKey(newSpreadSymbol);
+    if (canonical.length < 2 || canonical.length > 12 || !/^[A-Z0-9]+$/.test(canonical)) {
+      setSpreadLimitError('Enter a valid symbol such as EURUSD, USDJPY, XAUUSD, or NAS100.');
+      return;
+    }
+    const parsedVal = Number(newSpreadLimit || selectedPresetSpec.recommendedDefaultMax);
+    if (!Number.isFinite(parsedVal) || parsedVal <= 0 || parsedVal > MAX_SPREAD_THRESHOLD) {
+      setSpreadLimitError(`Enter a positive max spread up to ${MAX_SPREAD_THRESHOLD}.`);
+      return;
+    }
+    const roundedVal = Math.round(parsedVal * 10000) / 10000;
+    setSymbolSpreadLimits(prev => ({
+      ...prev,
+      [canonical]: roundedVal
+    }));
+    setNewSpreadLimit('');
+    setSpreadLimitError(null);
+  };
+
+  const handleUpdateSymbolSpreadLimit = (sym: string, rawVal: string) => {
+    const parsedVal = Number(rawVal);
+    if (!Number.isFinite(parsedVal) || parsedVal <= 0 || parsedVal > MAX_SPREAD_THRESHOLD) {
+      return;
+    }
+    const roundedVal = Math.round(parsedVal * 10000) / 10000;
+    setSymbolSpreadLimits(prev => ({
+      ...prev,
+      [sym]: roundedVal
+    }));
+  };
+
+  const handleRemoveSymbolSpreadLimit = (sym: string) => {
+    setSymbolSpreadLimits(prev => {
+      const next = { ...prev };
+      delete next[sym];
+      return next;
+    });
+  };
 
   return (
     <div className="space-y-8 animate-fade-in">
@@ -840,6 +909,186 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                   placeholder="e.g. 1:2 or 1:3"
                   className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 focus:border-zinc-400 dark:focus:border-zinc-700 rounded-2xl px-4 py-3 text-xs font-semibold text-zinc-800 dark:text-white focus:outline-none shadow-sm transition-colors"
                 />
+              </div>
+
+              {/* High Spread Protection */}
+              <div className="space-y-3">
+                <div className="flex items-baseline justify-between gap-2">
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                    Spread Protection
+                  </label>
+                  <span className="text-[11px] font-semibold tabular-nums text-zinc-600 dark:text-zinc-300">
+                    {highSpreadProtectionEnabled
+                      ? `Limit: ${formattedDefaultSpread} pips${symbolOverrideEntries.length > 0 ? ` · ${symbolOverrideEntries.length} pair override${symbolOverrideEntries.length === 1 ? '' : 's'}` : ''}`
+                      : 'Disabled'}
+                  </span>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-zinc-50 dark:bg-zinc-900/40 border border-zinc-200 dark:border-zinc-800 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div className="space-y-0.5 pr-4">
+                      <label htmlFor="highSpreadToggle" className="text-xs font-bold text-zinc-800 dark:text-zinc-200 cursor-pointer">
+                        Don&apos;t Trade During High Spread
+                      </label>
+                      <p className="text-[10px] text-zinc-500 leading-relaxed">
+                        Block new trade entries when live ask-bid spread exceeds your threshold. Zone discovery and market monitoring remain active.
+                      </p>
+                    </div>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        id="highSpreadToggle"
+                        checked={highSpreadProtectionEnabled}
+                        onChange={(e) => setHighSpreadProtectionEnabled(e.target.checked)}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-zinc-200 peer-focus:outline-none rounded-full peer dark:bg-zinc-800 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-zinc-950 dark:peer-checked:bg-white dark:peer-checked:after:bg-zinc-950"></div>
+                    </label>
+                  </div>
+
+                  {highSpreadProtectionEnabled && (
+                    <div className="space-y-4 pt-3 border-t border-zinc-200/60 dark:border-zinc-800/60 animate-fade-in">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <label htmlFor="maxSpreadInput" className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                            Default Maximum Allowed Spread
+                          </label>
+                          <span className="text-[11px] font-semibold tabular-nums text-zinc-700 dark:text-zinc-300">
+                            {formattedDefaultSpread} pips
+                          </span>
+                        </div>
+                        <div className="relative">
+                          <input
+                            id="maxSpreadInput"
+                            type="number"
+                            step="0.1"
+                            min="0.1"
+                            max={MAX_SPREAD_THRESHOLD}
+                            value={maxSpreadPips}
+                            onChange={(e) => setMaxSpreadPips(e.target.value)}
+                            placeholder="2.0"
+                            className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl pl-3 pr-14 py-2.5 text-xs font-semibold tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                          />
+                          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                            pips / pts
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-zinc-500">
+                          Standard FX pairs use 0.0001 per pip; JPY pairs &amp; Metals use 0.01 per pip; Indices &amp; Crypto use instrument points.
+                        </p>
+                      </div>
+
+                      {/* Symbol-Specific Spread Thresholds */}
+                      <div className="space-y-2.5 pt-2 border-t border-zinc-200/50 dark:border-zinc-800/50">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                            Symbol-Specific Thresholds (Optional)
+                          </label>
+                          <span className="text-[10px] text-zinc-400 tabular-nums">
+                            {symbolOverrideEntries.length} configured
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                          <div className="sm:col-span-5">
+                            <input
+                              type="text"
+                              list="spreadSymbolPresets"
+                              value={newSpreadSymbol}
+                              onChange={(e) => {
+                                setNewSpreadSymbol(e.target.value.toUpperCase());
+                                setSpreadLimitError(null);
+                              }}
+                              placeholder="EURUSD, XAUUSD, NAS100"
+                              className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2 text-xs font-semibold uppercase text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                            />
+                            <datalist id="spreadSymbolPresets">
+                              {COMMON_SPREAD_SYMBOL_PRESETS.map(sym => (
+                                <option key={sym} value={sym} />
+                              ))}
+                            </datalist>
+                          </div>
+
+                          <div className="sm:col-span-4 relative">
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0.1"
+                              max={MAX_SPREAD_THRESHOLD}
+                              value={newSpreadLimit}
+                              onChange={(e) => {
+                                setNewSpreadLimit(e.target.value);
+                                setSpreadLimitError(null);
+                              }}
+                              placeholder={formatSpreadNumber(selectedPresetSpec.recommendedDefaultMax)}
+                              className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl pl-3 pr-10 py-2 text-xs font-semibold tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                            />
+                            <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-zinc-400">
+                              {selectedPresetSpec.unitLabel}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleAddSymbolSpreadLimit}
+                            className="sm:col-span-3 flex items-center justify-center gap-1 bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 rounded-xl px-3 py-2 text-[11px] font-semibold hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Add</span>
+                          </button>
+                        </div>
+
+                        {spreadLimitError && (
+                          <p className="text-[10px] text-red-500 font-medium">{spreadLimitError}</p>
+                        )}
+
+                        {symbolOverrideEntries.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            {symbolOverrideEntries.map(([sym, limitVal]) => {
+                              const spec = getSpreadUnitSpec(sym);
+                              return (
+                                <div
+                                  key={sym}
+                                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">{sym}</span>
+                                    <span className="text-[10px] text-zinc-400 uppercase">{spec.category.replace('_', ' ')}</span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <div className="relative w-24">
+                                      <input
+                                        type="number"
+                                        step="0.1"
+                                        min="0.1"
+                                        max={MAX_SPREAD_THRESHOLD}
+                                        value={limitVal}
+                                        onChange={(e) => handleUpdateSymbolSpreadLimit(sym, e.target.value)}
+                                        aria-label={`Max spread for ${sym}`}
+                                        className="w-full bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg pl-2 pr-8 py-1 text-xs font-semibold tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                                      />
+                                      <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-zinc-400">
+                                        {spec.unitLabel}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveSymbolSpreadLimit(sym)}
+                                      aria-label={`Remove ${sym} spread limit`}
+                                      className="p-1.5 text-zinc-400 hover:text-red-500 transition-colors cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Preferred Session */}

@@ -70,6 +70,7 @@ import { evaluateWatcherPropFirmGate, resolvePersistedAccountType, syncPropFirmS
 import { resolveHigherTimeframeTrend } from '../../src/lib/htf-trend-engine.js';
 import { getMarketSchedule } from '../../src/lib/market-hours.js';
 import { getGlobalExecutionSettings, ExecutionMode } from '../../src/lib/execution-mode-resolver.js';
+import { evaluateHighSpreadGate, sendSpreadTelegramAlertOnce } from '../../src/lib/spread-protection.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -4092,6 +4093,87 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           results.push({ userId, symbol, tradeStatus: 'WAITING', result: `Position sizing rejected: ${posSizeResult.skipReason}` });
           return;
         }
+
+        // === AUTHORITATIVE HIGH SPREAD PROTECTION GATE ===
+        const spreadGateOutcome = await evaluateHighSpreadGate({
+          userId,
+          watcherId: watcher.id,
+          symbol: selectedPair,
+          prefsRecord,
+          priceHint: executedPrice
+        });
+
+        if (spreadGateOutcome.auditRecord) {
+          decisionSnapshot = {
+            ...decisionSnapshot,
+            spreadEvaluation: spreadGateOutcome.auditRecord
+          };
+        }
+
+        if (!spreadGateOutcome.allowed) {
+          const gateReason = spreadGateOutcome.userMessage || spreadGateOutcome.auditRecord?.reason || 'Blocked by High Spread Protection.';
+          console.log(`[HIGH SPREAD GATE] Watcher ID: ${watcher.id} (${selectedPair}): ${spreadGateOutcome.status} — ${spreadGateOutcome.auditRecord?.reason || gateReason}. Preserving active zone and monitoring.`);
+
+          analysis.signal = 'NO_TRADE';
+          analysis.reasoning = [gateReason];
+
+          // Preserve zone_data / zone_status / activeZonesMemoryMap completely intact!
+          await supabase
+            .from("watchers")
+            .update({
+              last_scan_at: new Date().toISOString(),
+              last_analyzed_closed_candle_time: latestClosedCandleTime,
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", watcher.id);
+
+          const scanDurationMs = Date.now() - scanStart;
+          await recordEvaluation(supabase, {
+            user_id: userId,
+            watcher_id: watcher.id,
+            pair: selectedPair,
+            timeframe: selectedTimeframe,
+            strategy_mode: executionMode,
+            decision_score: decisionResult.decision_score,
+            matched_weight: decisionResult.matched_weight,
+            possible_weight: decisionResult.possible_weight,
+            recommendation: decisionResult.recommendation,
+            mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+            matched_rules: decisionResult.matched_rules,
+            failed_rules: [...(decisionResult.failed_rules || []), spreadGateOutcome.status],
+            gemini_used: geminiCalled,
+            gemini_result: geminiTextResult || null,
+            trade_sent: false,
+            trade_reason: `${spreadGateOutcome.status}: ${gateReason}`,
+            scan_duration_ms: scanDurationMs,
+            gemini_duration_ms: geminiDuration,
+            execution_source: brokerExecutionMode,
+            decision_snapshot: decisionSnapshot
+          });
+
+          if (telegramChatId && spreadGateOutcome.userMessage && (spreadGateOutcome.status === 'BLOCKED_HIGH_SPREAD' || spreadGateOutcome.status === 'SPREAD_DATA_UNAVAILABLE')) {
+            await sendSpreadTelegramAlertOnce({
+              watcherId: watcher.id,
+              status: spreadGateOutcome.status,
+              candleTimestamp: latestClosedCandleTime,
+              chatId: telegramChatId,
+              message: spreadGateOutcome.userMessage,
+              sendFn: sendTelegramMessage
+            });
+          }
+
+          watchersProcessedCount++;
+          isWatcherSkipped = false;
+          results.push({
+            userId,
+            symbol,
+            tradeStatus: spreadGateOutcome.status,
+            result: gateReason,
+            spreadEvaluation: spreadGateOutcome.auditRecord
+          });
+          return;
+        }
+
         // === STAGE 5 HARDENING: ECONOMIC NEWS GATE ===
         const propFirmSettingsForNews = resolvedAccountType === 'prop' ? propFirmMap.get(userId) : null;
         const isPropNews = resolvedAccountType === 'prop';

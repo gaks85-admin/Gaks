@@ -47,13 +47,19 @@ CREATE TABLE IF NOT EXISTS public.trading_preferences (
   news_restriction_enabled BOOLEAN DEFAULT false NOT NULL,
   news_buffer_before_minutes INTEGER DEFAULT 30 NOT NULL CHECK (news_buffer_before_minutes >= 0 AND news_buffer_before_minutes <= 1440),
   news_buffer_after_minutes INTEGER DEFAULT 30 NOT NULL CHECK (news_buffer_after_minutes >= 0 AND news_buffer_after_minutes <= 1440),
+  high_spread_protection_enabled BOOLEAN DEFAULT false NOT NULL,
+  max_spread_pips NUMERIC(10, 4) DEFAULT 2.0 NOT NULL CHECK (max_spread_pips > 0 AND max_spread_pips <= 10000),
+  symbol_spread_limits JSONB DEFAULT '{}'::jsonb NOT NULL CHECK (jsonb_typeof(symbol_spread_limits) = 'object'),
   preferred_sessions TEXT[] DEFAULT ARRAY['London', 'New York', 'Tokyo']::TEXT[],
   preferred_timeframes TEXT[] DEFAULT ARRAY['M15', 'H1']::TEXT[],
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
--- Ensure strategy_summary column exists on existing tables
+-- Ensure strategy_summary and high spread protection columns exist on existing tables
 ALTER TABLE public.trading_preferences ADD COLUMN IF NOT EXISTS strategy_summary TEXT;
+ALTER TABLE public.trading_preferences ADD COLUMN IF NOT EXISTS high_spread_protection_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.trading_preferences ADD COLUMN IF NOT EXISTS max_spread_pips NUMERIC(10, 4) NOT NULL DEFAULT 2.0;
+ALTER TABLE public.trading_preferences ADD COLUMN IF NOT EXISTS symbol_spread_limits JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- Enable Row Level Security (RLS) for trading_preferences
 ALTER TABLE public.trading_preferences ENABLE ROW LEVEL SECURITY;

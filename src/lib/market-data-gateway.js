@@ -59,8 +59,14 @@ const MARKET_DATA_PROVIDER_LIMITS = {
     "MN1": 30 * 86400 * 1e3
     // 30 days
   },
-  priceTtlMs: 30 * 1e3
+  priceTtlMs: 30 * 1e3,
   // 30 seconds for spot price
+  quoteTtlMs: 15 * 1e3,
+  // 15 seconds positive cache for live bid/ask quotes
+  unavailableQuoteCooldownMs: 45 * 1e3,
+  // 45s cooldown when bid/ask is missing or provider errors
+  defaultMaxQuoteAgeMs: 30 * 1e3
+  // Quotes older than 30s are rejected as stale
 };
 const KNOWN_CANONICAL_SYMBOLS = /* @__PURE__ */ new Set([
   "EURUSD",
@@ -208,10 +214,12 @@ class MarketDataGateway {
   // Server-side cache storage (Provider agnostic, shared across cron, manual scans, watchers)
   candleCache = /* @__PURE__ */ new Map();
   priceCache = /* @__PURE__ */ new Map();
+  quoteCache = /* @__PURE__ */ new Map();
   symbolCache = /* @__PURE__ */ new Map();
   // In-flight request deduplication map (prevents duplicate simultaneous requests)
   inFlightCandleRequests = /* @__PURE__ */ new Map();
   inFlightPriceRequests = /* @__PURE__ */ new Map();
+  inFlightQuoteRequests = /* @__PURE__ */ new Map();
   inFlightSymbolRequests = /* @__PURE__ */ new Map();
   // Minute rate tracking
   currentMinuteWindowStart = Math.floor(Date.now() / 6e4) * 6e4;
@@ -575,6 +583,216 @@ class MarketDataGateway {
       return await promise;
     } finally {
       this.inFlightPriceRequests.delete(canonical);
+    }
+  }
+  /**
+   * Fetches live bid/ask quote from Twelve Data /quote with strict validation,
+   * freshness verification, negative cooldown caching, and in-flight deduplication.
+   * Never fabricates bid/ask values or infers spread from candle high/low ranges.
+   */
+  async fetchLiveQuote(symbol, options) {
+    const canonical = toCanonicalSymbol(symbol);
+    const display = toDisplaySymbol(symbol);
+    const maxQuoteAgeMs = typeof options?.maxQuoteAgeMs === "number" && Number.isFinite(options.maxQuoteAgeMs) && options.maxQuoteAgeMs > 0 ? options.maxQuoteAgeMs : MARKET_DATA_PROVIDER_LIMITS.defaultMaxQuoteAgeMs;
+    const now = typeof options?.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const schedule = getMarketSchedule(canonical);
+    if (!schedule.isOpen && schedule.closesOnWeekends) {
+      return {
+        available: false,
+        symbol: canonical,
+        bid: null,
+        ask: null,
+        quoteTimestampMs: null,
+        source: "Twelve Data /quote",
+        errorType: "MARKET_CLOSED",
+        reason: `Market closed for weekend (${schedule.reasonWat || schedule.reason}).`
+      };
+    }
+    const cached = this.quoteCache.get(canonical);
+    if (cached && now < cached.expiresAt) {
+      if (cached.result.available && cached.result.quoteTimestampMs !== null) {
+        const ageMs = now - cached.result.quoteTimestampMs;
+        if (ageMs <= maxQuoteAgeMs && ageMs >= -6e4) {
+          this.healthState.cacheHits++;
+          this.healthState.requestsSaved++;
+          return { ...cached.result, fromCache: true };
+        }
+      } else if (!cached.result.available) {
+        this.healthState.cacheHits++;
+        this.healthState.requestsSaved++;
+        return { ...cached.result, fromCache: true };
+      }
+    }
+    if (this.inFlightQuoteRequests.has(canonical)) {
+      this.healthState.deduplicatedRequests++;
+      this.healthState.requestsSaved++;
+      return this.inFlightQuoteRequests.get(canonical);
+    }
+    const quotaCheck = this.checkQuotaBudget({ symbol: display });
+    if (!quotaCheck.allowed) {
+      const blockedResult = {
+        available: false,
+        symbol: canonical,
+        bid: null,
+        ask: null,
+        quoteTimestampMs: null,
+        source: "Twelve Data /quote",
+        errorType: "QUOTA_EXHAUSTED",
+        reason: quotaCheck.reason || "Market data quota temporarily unavailable"
+      };
+      this.quoteCache.set(canonical, {
+        cachedAt: now,
+        expiresAt: now + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+        result: blockedResult
+      });
+      return blockedResult;
+    }
+    const key = options?.apiKeyOverride || this.primaryApiKey;
+    if (!key) {
+      const missingKeyResult = {
+        available: false,
+        symbol: canonical,
+        bid: null,
+        ask: null,
+        quoteTimestampMs: null,
+        source: "Twelve Data /quote",
+        errorType: "INVALID_CREDENTIAL",
+        reason: "Market data API key is not configured."
+      };
+      this.quoteCache.set(canonical, {
+        cachedAt: now,
+        expiresAt: now + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+        result: missingKeyResult
+      });
+      return missingKeyResult;
+    }
+    const promise = (async () => {
+      const quoteUrl = `https://api.twelvedata.com/quote?symbol=${encodeURIComponent(display)}`;
+      const reqNow = typeof options?.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+      try {
+        const response = await fetch(quoteUrl, {
+          headers: { Authorization: `apikey ${key}` },
+          signal: AbortSignal.timeout(MARKET_DATA_PROVIDER_LIMITS.requestTimeoutMs)
+        });
+        this.inspectQuotaHeaders(response.headers);
+        if (response.status === 429) {
+          this.recordRequestFailure(429, "Rate limit", response.headers);
+          const rateRes = {
+            available: false,
+            symbol: canonical,
+            bid: null,
+            ask: null,
+            quoteTimestampMs: null,
+            source: "Twelve Data /quote",
+            errorType: "RATE_LIMITED",
+            reason: "Market data quote rate limit reached."
+          };
+          this.quoteCache.set(canonical, {
+            cachedAt: reqNow,
+            expiresAt: reqNow + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+            result: rateRes
+          });
+          return rateRes;
+        }
+        if (response.status === 401 || response.status === 403) {
+          this.recordRequestFailure(response.status, "Authentication Error", response.headers);
+          const authRes = {
+            available: false,
+            symbol: canonical,
+            bid: null,
+            ask: null,
+            quoteTimestampMs: null,
+            source: "Twelve Data /quote",
+            errorType: "INVALID_CREDENTIAL",
+            reason: "Market data provider authentication failed."
+          };
+          this.quoteCache.set(canonical, {
+            cachedAt: reqNow,
+            expiresAt: reqNow + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+            result: authRes
+          });
+          return authRes;
+        }
+        const data = await response.json();
+        if (data?.status === "error") {
+          const safeMsg = redactSecretsInText(data.message || "Quote request failed");
+          const isRateErr = data.code === 429 || safeMsg.toLowerCase().includes("limit") || safeMsg.toLowerCase().includes("credits");
+          this.recordRequestFailure(isRateErr ? 429 : response.status, safeMsg, response.headers);
+          const errRes = {
+            available: false,
+            symbol: canonical,
+            bid: null,
+            ask: null,
+            quoteTimestampMs: null,
+            source: "Twelve Data /quote",
+            errorType: isRateErr ? "RATE_LIMITED" : "UNAVAILABLE",
+            reason: safeMsg
+          };
+          this.quoteCache.set(canonical, {
+            cachedAt: reqNow,
+            expiresAt: reqNow + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+            result: errRes
+          });
+          return errRes;
+        }
+        if (!response.ok) {
+          this.recordRequestFailure(response.status, `HTTP ${response.status}`, response.headers);
+          const httpErrRes = {
+            available: false,
+            symbol: canonical,
+            bid: null,
+            ask: null,
+            quoteTimestampMs: null,
+            source: "Twelve Data /quote",
+            errorType: "UNAVAILABLE",
+            reason: `Quote provider returned status ${response.status}.`
+          };
+          this.quoteCache.set(canonical, {
+            cachedAt: reqNow,
+            expiresAt: reqNow + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+            result: httpErrRes
+          });
+          return httpErrRes;
+        }
+        this.recordRequestSuccess(response.headers);
+        const parsed = parseTwelveDataQuotePayload(data, canonical, {
+          nowMs: Date.now(),
+          maxQuoteAgeMs
+        });
+        const ttlMs = parsed.available ? MARKET_DATA_PROVIDER_LIMITS.quoteTtlMs : MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs;
+        this.quoteCache.set(canonical, {
+          cachedAt: reqNow,
+          expiresAt: reqNow + ttlMs,
+          result: parsed
+        });
+        return parsed;
+      } catch (err) {
+        const safeErr = sanitizeErrorMessage(err, "Live quote request failed");
+        const isTimeout = err?.name === "TimeoutError" || err?.name === "AbortError" || safeErr.toLowerCase().includes("timeout");
+        this.recordRequestFailure(null, isTimeout ? "TWELVE_DATA_QUOTE_TIMEOUT" : safeErr);
+        const failRes = {
+          available: false,
+          symbol: canonical,
+          bid: null,
+          ask: null,
+          quoteTimestampMs: null,
+          source: "Twelve Data /quote",
+          errorType: isTimeout ? "NETWORK_TIMEOUT" : "UNAVAILABLE",
+          reason: safeErr
+        };
+        this.quoteCache.set(canonical, {
+          cachedAt: reqNow,
+          expiresAt: reqNow + MARKET_DATA_PROVIDER_LIMITS.unavailableQuoteCooldownMs,
+          result: failRes
+        });
+        return failRes;
+      }
+    })();
+    this.inFlightQuoteRequests.set(canonical, promise);
+    try {
+      return await promise;
+    } finally {
+      this.inFlightQuoteRequests.delete(canonical);
     }
   }
   /**
@@ -943,6 +1161,105 @@ Duration: ${durationMs}ms`);
     }
   }
 }
+function parseTwelveDataQuotePayload(data, canonicalSymbol, options) {
+  const canonical = toCanonicalSymbol(canonicalSymbol);
+  const nowMs = typeof options?.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const maxQuoteAgeMs = typeof options?.maxQuoteAgeMs === "number" && Number.isFinite(options.maxQuoteAgeMs) && options.maxQuoteAgeMs > 0 ? options.maxQuoteAgeMs : MARKET_DATA_PROVIDER_LIMITS.defaultMaxQuoteAgeMs;
+  if (!data || typeof data !== "object") {
+    return {
+      available: false,
+      symbol: canonical,
+      bid: null,
+      ask: null,
+      quoteTimestampMs: null,
+      source: "Twelve Data /quote",
+      errorType: "UNAVAILABLE",
+      reason: "Empty or non-object quote payload."
+    };
+  }
+  const hasRawBid = data.bid !== void 0 && data.bid !== null && String(data.bid).trim() !== "";
+  const hasRawAsk = data.ask !== void 0 && data.ask !== null && String(data.ask).trim() !== "";
+  if (!hasRawBid || !hasRawAsk) {
+    return {
+      available: false,
+      symbol: canonical,
+      bid: null,
+      ask: null,
+      quoteTimestampMs: null,
+      source: "Twelve Data /quote",
+      errorType: "BID_ASK_UNAVAILABLE",
+      reason: "Provider quote payload did not supply live bid/ask prices."
+    };
+  }
+  const bid = Number(data.bid);
+  const ask = Number(data.ask);
+  if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0 || ask <= bid) {
+    return {
+      available: false,
+      symbol: canonical,
+      bid: Number.isFinite(bid) ? bid : null,
+      ask: Number.isFinite(ask) ? ask : null,
+      quoteTimestampMs: null,
+      source: "Twelve Data /quote",
+      errorType: "INVALID_QUOTE",
+      reason: "Live quote failed bid/ask integrity validation (bid > 0, ask > 0, ask > bid)."
+    };
+  }
+  let quoteTimestampMs = null;
+  if (data.timestamp !== void 0 && data.timestamp !== null && String(data.timestamp).trim() !== "") {
+    const rawTs = Number(data.timestamp);
+    if (Number.isFinite(rawTs) && rawTs > 0) {
+      quoteTimestampMs = rawTs < 1e12 ? rawTs * 1e3 : rawTs;
+    }
+  }
+  if (quoteTimestampMs === null && data.datetime) {
+    let dtStr = String(data.datetime).trim();
+    if (dtStr.includes(" ") && !dtStr.includes("T")) {
+      dtStr = dtStr.replace(" ", "T");
+    }
+    if (!dtStr.endsWith("Z") && !/[+-]\d{2}:?\d{2}$/.test(dtStr)) {
+      dtStr += "Z";
+    }
+    const parsedDt = Date.parse(dtStr);
+    if (Number.isFinite(parsedDt)) {
+      quoteTimestampMs = parsedDt;
+    }
+  }
+  if (quoteTimestampMs === null || !Number.isFinite(quoteTimestampMs)) {
+    return {
+      available: false,
+      symbol: canonical,
+      bid,
+      ask,
+      quoteTimestampMs: null,
+      source: "Twelve Data /quote",
+      errorType: "INVALID_QUOTE",
+      reason: "Live quote missing reliable timestamp."
+    };
+  }
+  const ageMs = nowMs - quoteTimestampMs;
+  if (ageMs > maxQuoteAgeMs || ageMs < -6e4) {
+    return {
+      available: false,
+      symbol: canonical,
+      bid,
+      ask,
+      quoteTimestampMs,
+      source: "Twelve Data /quote",
+      errorType: "STALE_QUOTE",
+      reason: `Live quote timestamp is stale (age: ${Math.round(ageMs / 1e3)}s, limit: ${Math.round(maxQuoteAgeMs / 1e3)}s).`
+    };
+  }
+  return {
+    available: true,
+    symbol: canonical,
+    bid,
+    ask,
+    quoteTimestampMs,
+    source: "Twelve Data /quote",
+    fromCache: false
+  };
+}
 const marketDataGateway = new MarketDataGateway();
 export {
   MARKET_DATA_PROVIDER_LIMITS,
@@ -950,6 +1267,7 @@ export {
   isKnownStandardSymbol,
   mapTimeframeToInterval,
   marketDataGateway,
+  parseTwelveDataQuotePayload,
   toCanonicalSymbol,
   toDisplaySymbol
 };

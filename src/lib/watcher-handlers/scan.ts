@@ -42,6 +42,7 @@ import {
 import { resolveHigherTimeframeTrend } from "../htf-trend-engine.js";
 import { evaluateWatcherPropFirmGate, WatcherPropFirmGateResult } from "../prop-firm-watcher-gate.js";
 import { evaluateEconomicNewsGate } from "../economic-news-gate.js";
+import { evaluateHighSpreadGate, HighSpreadGateOutcome } from "../spread-protection.js";
 import { redactSecretsInText, sanitizeErrorMessage } from "../secret-sanitizer.js";
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
@@ -1902,6 +1903,88 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       }
     }
 
+    // === AUTHORITATIVE HIGH SPREAD PROTECTION GATE ===
+    let spreadGateOutcome: HighSpreadGateOutcome | null = null;
+    if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
+      const scanPriceHint =
+        Number(candleData[candleData.length - 1]?.close) || Number(analysis.entryPrice) || undefined;
+      spreadGateOutcome = await evaluateHighSpreadGate({
+        userId,
+        watcherId: watcher.id,
+        symbol,
+        prefsRecord,
+        priceHint: scanPriceHint
+      });
+
+      if (!spreadGateOutcome.allowed) {
+        const gateReason =
+          spreadGateOutcome.userMessage ||
+          spreadGateOutcome.auditRecord?.reason ||
+          'Blocked by High Spread Protection.';
+        console.log(
+          `[HIGH SPREAD GATE] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): ${spreadGateOutcome.status} — ${spreadGateOutcome.auditRecord?.reason || gateReason}. Preserving zone and monitoring.`
+        );
+
+        analysis.signal = 'NO_TRADE';
+        (analysis as any).accepted = false;
+        (analysis as any).skipReason = gateReason;
+        (analysis as any).spreadGateStatus = spreadGateOutcome.status;
+        (analysis as any).spreadEvaluation = spreadGateOutcome.auditRecord;
+        riskResult = { accepted: false, skipReason: gateReason };
+
+        // Preserve zone_data / zone_status / activeZonesMemoryMap completely intact!
+        try {
+          await supabase
+            .from("watchers")
+            .update({
+              last_scan_at: new Date().toISOString(),
+              updated_at: new Date().toISOString()
+            })
+            .eq("id", watcher.id);
+        } catch (scanTsErr) {
+          console.warn('[High Spread Gate] Failed updating last_scan_at:', scanTsErr);
+        }
+
+        const scanDurationMs = Date.now() - scanStart;
+        try {
+          await recordEvaluation(supabase, {
+            user_id: userId,
+            watcher_id: watcher.id,
+            pair: symbol,
+            timeframe: selectedTimeframe,
+            strategy_mode: compiledStrategy.strategy_mode,
+            decision_score: decisionResult.decision_score,
+            matched_weight: decisionResult.matched_weight,
+            possible_weight: decisionResult.possible_weight,
+            recommendation: decisionResult.recommendation,
+            mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+            matched_rules: decisionResult.matched_rules,
+            failed_rules: [...(decisionResult.failed_rules || []), spreadGateOutcome.status],
+            gemini_used: geminiCalled,
+            gemini_result: geminiTextResult || null,
+            trade_sent: false,
+            trade_reason: `${spreadGateOutcome.status}: ${gateReason}`,
+            scan_duration_ms: scanDurationMs,
+            gemini_duration_ms: geminiDuration,
+            decision_snapshot: {
+              spreadEvaluation: spreadGateOutcome.auditRecord
+            }
+          });
+        } catch (evalErr) {
+          console.warn(`[Explainability Engine Warning] Failed to log spread gate evaluation:`, evalErr);
+        }
+
+        return res.json({
+          success: true,
+          status: spreadGateOutcome.status,
+          spreadGateStatus: spreadGateOutcome.status,
+          spreadEvaluation: spreadGateOutcome.auditRecord,
+          zone: currentZone,
+          analysis
+        });
+      }
+    }
+
     // === ECONOMIC NEWS GATE (Personal & Prop Firm) ===
     let newsGateOutcome: any = null;
     if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
@@ -2101,6 +2184,9 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
 
     const decisionSnapshot: Record<string, any> = {
       attribution,
+      ...(spreadGateOutcome?.auditRecord
+        ? { spreadEvaluation: spreadGateOutcome.auditRecord }
+        : {}),
       ...(propFirmGateOutcome
         ? {
             propFirmEvaluation: {

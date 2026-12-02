@@ -35,6 +35,12 @@ export interface PersonalNewsProtectionSettings {
   news_buffer_after_minutes: number;
 }
 
+export interface SpreadProtectionSettings {
+  high_spread_protection_enabled: boolean;
+  max_spread_pips: number;
+  symbol_spread_limits: Record<string, number>;
+}
+
 export interface TradingPreferences {
   user_id?: string;
   strategy_text?: string;
@@ -56,6 +62,9 @@ export interface TradingPreferences {
   news_restriction_enabled?: boolean;
   news_buffer_before_minutes?: number;
   news_buffer_after_minutes?: number;
+  high_spread_protection_enabled?: boolean;
+  max_spread_pips?: number;
+  symbol_spread_limits?: Record<string, number>;
   updated_at?: string;
 }
 

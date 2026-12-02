@@ -3,6 +3,7 @@ import watcherStopHandler from '../src/lib/watcher-handlers/stop.js';
 import watcherScanHandler from '../src/lib/watcher-handlers/scan.js';
 import watcherResolveTradeHandler from '../src/lib/watcher-handlers/resolve-trade.js';
 import watcherReplayHandler from '../src/lib/watcher-handlers/replay.js';
+import watcherSpreadSettingsHandler from '../src/lib/watcher-handlers/spread-settings.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
 
 export default async function handler(req: any, res: any) {
@@ -34,6 +35,9 @@ export default async function handler(req: any, res: any) {
   }
   if (urlPath.includes('/replay')) {
     return watcherReplayHandler(req, res);
+  }
+  if (urlPath.includes('/spread-settings')) {
+    return watcherSpreadSettingsHandler(req, res);
   }
   if (urlPath.includes('/test-rule-consistency')) {
     try {

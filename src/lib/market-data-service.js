@@ -76,6 +76,13 @@ class TwelveDataProvider {
   async fetchCurrentPrice(symbol) {
     return marketDataGateway.fetchCurrentPrice(symbol, this.apiKey);
   }
+  async fetchLiveQuote(symbol, options) {
+    return marketDataGateway.fetchLiveQuote(symbol, {
+      apiKeyOverride: this.apiKey,
+      maxQuoteAgeMs: options?.maxQuoteAgeMs,
+      nowMs: options?.nowMs
+    });
+  }
   async fetchMarketData(req) {
     return marketDataGateway.getMarketData(req, this.apiKey);
   }
@@ -103,6 +110,9 @@ class MarketDataService {
   }
   async fetchCurrentPrice(symbol, fallbackApiKey) {
     return marketDataGateway.fetchCurrentPrice(symbol, fallbackApiKey);
+  }
+  async fetchLiveQuote(symbol, options) {
+    return marketDataGateway.fetchLiveQuote(symbol, options);
   }
   async getMarketData(req, fallbackApiKey) {
     return marketDataGateway.getMarketData(req, fallbackApiKey);

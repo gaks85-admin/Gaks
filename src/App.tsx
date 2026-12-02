@@ -6,6 +6,11 @@ import { getPropFirmSettings, savePropFirmSettings, PropFirmSettings } from './l
 import { toCanonicalSymbol, toDisplaySymbol, normalizeSymbol } from '../lib/market-utils';
 import { parseUserStrategy } from "./lib/strategy-parser";
 import { compileStrategy } from './lib/strategy-compiler';
+import {
+  formatSpreadNumber,
+  normalizeSpreadProtectionSettings,
+  validateSpreadProtectionSettingsInput
+} from './lib/spread-units';
 
 import Auth, { AuthSkeleton } from './components/Auth';
 import ResetPassword from './components/ResetPassword';
@@ -270,6 +275,11 @@ export default function App() {
   const [personalNewsBufferBefore, setPersonalNewsBufferBefore] = useState<string>('30');
   const [personalNewsBufferAfter, setPersonalNewsBufferAfter] = useState<string>('30');
 
+  // High Spread Protection States (defaults to disabled for existing users)
+  const [highSpreadProtectionEnabled, setHighSpreadProtectionEnabled] = useState<boolean>(false);
+  const [maxSpreadPips, setMaxSpreadPips] = useState<string>('2.0');
+  const [symbolSpreadLimits, setSymbolSpreadLimits] = useState<Record<string, number>>({});
+
   // Prop Firm Form States
   const [propFirmName, setPropFirmName] = useState('');
   const [propFirmAccountPhase, setPropFirmAccountPhase] = useState('Phase 1');
@@ -427,6 +437,9 @@ export default function App() {
     personalNewsRestriction: boolean;
     personalNewsBufferBefore: string;
     personalNewsBufferAfter: string;
+    highSpreadProtectionEnabled: boolean;
+    maxSpreadPips: string;
+    symbolSpreadLimits: Record<string, number>;
   }>({
     capital: '$1,000',
     customCapital: '',
@@ -441,7 +454,10 @@ export default function App() {
     preferredTimeframes: ['M15', 'H1'],
     personalNewsRestriction: false,
     personalNewsBufferBefore: '30',
-    personalNewsBufferAfter: '30'
+    personalNewsBufferAfter: '30',
+    highSpreadProtectionEnabled: false,
+    maxSpreadPips: '2.0',
+    symbolSpreadLimits: {}
   });
 
   const isPrefsDirty = useMemo(() => {
@@ -465,6 +481,16 @@ export default function App() {
     const sortedTimeframes = [...preferredTimeframes].sort();
     const sortedInitialTimeframes = [...initialPrefs.preferredTimeframes].sort();
     if (sortedTimeframes.some((t, idx) => t !== sortedInitialTimeframes[idx])) return true;
+
+    // High Spread Protection dirty check (applies to both personal & prop accounts)
+    if (highSpreadProtectionEnabled !== initialPrefs.highSpreadProtectionEnabled) return true;
+    if (maxSpreadPips.trim() !== initialPrefs.maxSpreadPips.trim()) return true;
+    const currentSpreadKeys = Object.keys(symbolSpreadLimits).sort();
+    const initialSpreadKeys = Object.keys(initialPrefs.symbolSpreadLimits).sort();
+    if (currentSpreadKeys.length !== initialSpreadKeys.length) return true;
+    if (currentSpreadKeys.some((k, idx) => k !== initialSpreadKeys[idx] || symbolSpreadLimits[k] !== initialPrefs.symbolSpreadLimits[k])) {
+      return true;
+    }
 
     // Personal Account News Protection dirty check
     if (accountType === 'personal' || accountType === null) {
@@ -499,6 +525,7 @@ export default function App() {
     return false;
   }, [
     capital, customCapital, preferredRisk, maxDailyLoss, riskReward, accountType, positionMode, fixedLotSize, analysisMode, preferredSessions, preferredTimeframes,
+    highSpreadProtectionEnabled, maxSpreadPips, symbolSpreadLimits,
     personalNewsRestriction, personalNewsBufferBefore, personalNewsBufferAfter, initialPrefs,
     propFirmName, propFirmAccountPhase, propFirmAccountSize, propFirmProfitTarget, propFirmProfitTargetType,
     propFirmDailyLossLimit, propFirmDailyLossLimitType, propFirmDailyLossCalcBasis, propFirmDailyResetTime,
@@ -905,6 +932,19 @@ export default function App() {
       setPersonalNewsBufferBefore(savedNewsBefore);
       setPersonalNewsBufferAfter(savedNewsAfter);
 
+      const savedSpreadRaw = {
+        high_spread_protection_enabled: localStorage.getItem('gaks_high_spread_protection_enabled') === 'true',
+        max_spread_pips: localStorage.getItem('gaks_max_spread_pips') || '2.0',
+        symbol_spread_limits: localStorage.getItem('gaks_symbol_spread_limits')
+          ? JSON.parse(localStorage.getItem('gaks_symbol_spread_limits')!)
+          : {}
+      };
+      const normalizedSpread = normalizeSpreadProtectionSettings(savedSpreadRaw);
+      const savedMaxSpreadStr = formatSpreadNumber(normalizedSpread.defaultMaxSpread);
+      setHighSpreadProtectionEnabled(normalizedSpread.enabled);
+      setMaxSpreadPips(savedMaxSpreadStr);
+      setSymbolSpreadLimits(normalizedSpread.symbolSpreadLimits);
+
       setInitialPrefs({
         capital: savedCapital,
         customCapital: savedCustomCapital,
@@ -919,7 +959,10 @@ export default function App() {
         preferredTimeframes: savedTimeframes,
         personalNewsRestriction: savedNewsRest,
         personalNewsBufferBefore: savedNewsBefore,
-        personalNewsBufferAfter: savedNewsAfter
+        personalNewsBufferAfter: savedNewsAfter,
+        highSpreadProtectionEnabled: normalizedSpread.enabled,
+        maxSpreadPips: savedMaxSpreadStr,
+        symbolSpreadLimits: normalizedSpread.symbolSpreadLimits
       });
 
       const savedWatchlist = localStorage.getItem('gaks_watchlist');
@@ -1411,6 +1454,9 @@ export default function App() {
         const newsBeforeVal = data.news_buffer_before_minutes !== null && data.news_buffer_before_minutes !== undefined ? String(data.news_buffer_before_minutes) : '30';
         const newsAfterVal = data.news_buffer_after_minutes !== null && data.news_buffer_after_minutes !== undefined ? String(data.news_buffer_after_minutes) : '30';
 
+        const spreadSettings = normalizeSpreadProtectionSettings(data);
+        const spreadMaxStr = formatSpreadNumber(spreadSettings.defaultMaxSpread);
+
         setCapital(capVal);
         setCustomCapital(customCapVal);
         setPreferredRisk(riskVal);
@@ -1422,6 +1468,9 @@ export default function App() {
         setPersonalNewsRestriction(Boolean(newsRestVal));
         setPersonalNewsBufferBefore(newsBeforeVal);
         setPersonalNewsBufferAfter(newsAfterVal);
+        setHighSpreadProtectionEnabled(spreadSettings.enabled);
+        setMaxSpreadPips(spreadMaxStr);
+        setSymbolSpreadLimits(spreadSettings.symbolSpreadLimits);
         if (data.preferred_sessions) setPreferredSessions(data.preferred_sessions);
         if (data.preferred_timeframes) setPreferredTimeframes(data.preferred_timeframes);
 
@@ -1444,7 +1493,10 @@ export default function App() {
           preferredTimeframes: timeframesVal,
           personalNewsRestriction: Boolean(newsRestVal),
           personalNewsBufferBefore: newsBeforeVal,
-          personalNewsBufferAfter: newsAfterVal
+          personalNewsBufferAfter: newsAfterVal,
+          highSpreadProtectionEnabled: spreadSettings.enabled,
+          maxSpreadPips: spreadMaxStr,
+          symbolSpreadLimits: spreadSettings.symbolSpreadLimits
         });
 
         localStorage.setItem('gaks_capital', capVal);
@@ -1458,6 +1510,9 @@ export default function App() {
         localStorage.setItem('gaks_personal_news_restriction', String(Boolean(newsRestVal)));
         localStorage.setItem('gaks_personal_news_buffer_before', newsBeforeVal);
         localStorage.setItem('gaks_personal_news_buffer_after', newsAfterVal);
+        localStorage.setItem('gaks_high_spread_protection_enabled', String(spreadSettings.enabled));
+        localStorage.setItem('gaks_max_spread_pips', spreadMaxStr);
+        localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(spreadSettings.symbolSpreadLimits));
         localStorage.setItem('gaks_sessions', JSON.stringify(sessionsVal));
         localStorage.setItem('gaks_timeframes', JSON.stringify(timeframesVal));
       }
@@ -1823,6 +1878,11 @@ export default function App() {
       
       // Save playbooks & preferences to Supabase first so the backend validation doesn't fail on stale cache
       const encodedAccountType = accountType ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}` : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
+      const spreadSyncValidation = validateSpreadProtectionSettingsInput({
+        high_spread_protection_enabled: highSpreadProtectionEnabled,
+        max_spread_pips: Number(maxSpreadPips),
+        symbol_spread_limits: symbolSpreadLimits
+      });
       const { error: playbookErr } = await supabase
         .from('trading_preferences')
         .upsert({
@@ -1838,6 +1898,9 @@ export default function App() {
           news_restriction_enabled: personalNewsRestriction,
           news_buffer_before_minutes: parseInt(personalNewsBufferBefore, 10) || 30,
           news_buffer_after_minutes: parseInt(personalNewsBufferAfter, 10) || 30,
+          ...(spreadSyncValidation.valid && spreadSyncValidation.normalized
+            ? spreadSyncValidation.normalized
+            : {}),
           updated_at: new Date().toISOString()
         }, { onConflict: 'user_id' });
 
@@ -2083,6 +2146,18 @@ export default function App() {
       }
     }
 
+    const spreadValidation = validateSpreadProtectionSettingsInput({
+      high_spread_protection_enabled: highSpreadProtectionEnabled,
+      max_spread_pips: Number(maxSpreadPips),
+      symbol_spread_limits: symbolSpreadLimits
+    });
+    if (!spreadValidation.valid || !spreadValidation.normalized) {
+      triggerNotification(spreadValidation.error || "Please enter a valid spread threshold.", "info");
+      return;
+    }
+    const normalizedSpreadPayload = spreadValidation.normalized;
+    const normalizedSpreadMaxStr = formatSpreadNumber(normalizedSpreadPayload.max_spread_pips);
+
     const encodedAccountType = accountType ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}` : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
     
     if (session?.user) {
@@ -2103,6 +2178,9 @@ export default function App() {
           news_restriction_enabled: personalNewsRestriction,
           news_buffer_before_minutes: Number.isFinite(beforeMinutesVal) && beforeMinutesVal >= 0 && beforeMinutesVal <= 1440 ? beforeMinutesVal : 30,
           news_buffer_after_minutes: Number.isFinite(afterMinutesVal) && afterMinutesVal >= 0 && afterMinutesVal <= 1440 ? afterMinutesVal : 30,
+          high_spread_protection_enabled: normalizedSpreadPayload.high_spread_protection_enabled,
+          max_spread_pips: normalizedSpreadPayload.max_spread_pips,
+          symbol_spread_limits: normalizedSpreadPayload.symbol_spread_limits,
           updated_at: new Date().toISOString()
         };
 
@@ -2133,6 +2211,18 @@ export default function App() {
           }
         }
 
+        // Also mirror spread settings through the server-validated spread-settings API route when online
+        if (syncSuccess && session?.access_token) {
+          fetch('/api/watcher/spread-settings', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${session.access_token}`
+            },
+            body: JSON.stringify(normalizedSpreadPayload)
+          }).catch(() => {});
+        }
+
         // Persist locally in all cases so user settings are never lost
         localStorage.setItem('gaks_capital', capital);
         localStorage.setItem('gaks_custom_capital', customCapital);
@@ -2145,8 +2235,14 @@ export default function App() {
         localStorage.setItem('gaks_personal_news_restriction', String(personalNewsRestriction));
         localStorage.setItem('gaks_personal_news_buffer_before', personalNewsBufferBefore);
         localStorage.setItem('gaks_personal_news_buffer_after', personalNewsBufferAfter);
+        localStorage.setItem('gaks_high_spread_protection_enabled', String(normalizedSpreadPayload.high_spread_protection_enabled));
+        localStorage.setItem('gaks_max_spread_pips', normalizedSpreadMaxStr);
+        localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(normalizedSpreadPayload.symbol_spread_limits));
         localStorage.setItem('gaks_sessions', JSON.stringify(preferredSessions));
         localStorage.setItem('gaks_timeframes', JSON.stringify(preferredTimeframes));
+
+        setMaxSpreadPips(normalizedSpreadMaxStr);
+        setSymbolSpreadLimits(normalizedSpreadPayload.symbol_spread_limits);
 
         setInitialPrefs({
           capital,
@@ -2162,7 +2258,10 @@ export default function App() {
           preferredTimeframes,
           personalNewsRestriction,
           personalNewsBufferBefore,
-          personalNewsBufferAfter
+          personalNewsBufferAfter,
+          highSpreadProtectionEnabled: normalizedSpreadPayload.high_spread_protection_enabled,
+          maxSpreadPips: normalizedSpreadMaxStr,
+          symbolSpreadLimits: normalizedSpreadPayload.symbol_spread_limits
         });
 
         if (syncSuccess) {
@@ -2235,6 +2334,9 @@ export default function App() {
         triggerNotification("Preferences saved locally.", "info");
       }
     } else {
+      setMaxSpreadPips(normalizedSpreadMaxStr);
+      setSymbolSpreadLimits(normalizedSpreadPayload.symbol_spread_limits);
+
       setInitialPrefs({
         capital,
         customCapital,
@@ -2249,7 +2351,10 @@ export default function App() {
         preferredTimeframes,
         personalNewsRestriction,
         personalNewsBufferBefore,
-        personalNewsBufferAfter
+        personalNewsBufferAfter,
+        highSpreadProtectionEnabled: normalizedSpreadPayload.high_spread_protection_enabled,
+        maxSpreadPips: normalizedSpreadMaxStr,
+        symbolSpreadLimits: normalizedSpreadPayload.symbol_spread_limits
       });
 
       setInitialPropFirmPrefs({
@@ -2281,6 +2386,9 @@ export default function App() {
       localStorage.setItem('gaks_account_type', accountType);
       localStorage.setItem('gaks_position_mode', positionMode);
       localStorage.setItem('gaks_fixed_lot_size', fixedLotSize);
+      localStorage.setItem('gaks_high_spread_protection_enabled', String(normalizedSpreadPayload.high_spread_protection_enabled));
+      localStorage.setItem('gaks_max_spread_pips', normalizedSpreadMaxStr);
+      localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(normalizedSpreadPayload.symbol_spread_limits));
       localStorage.setItem('gaks_sessions', JSON.stringify(preferredSessions));
       localStorage.setItem('gaks_timeframes', JSON.stringify(preferredTimeframes));
 
@@ -2997,6 +3105,12 @@ export default function App() {
               setPersonalNewsBufferBefore={setPersonalNewsBufferBefore}
               personalNewsBufferAfter={personalNewsBufferAfter}
               setPersonalNewsBufferAfter={setPersonalNewsBufferAfter}
+              highSpreadProtectionEnabled={highSpreadProtectionEnabled}
+              setHighSpreadProtectionEnabled={setHighSpreadProtectionEnabled}
+              maxSpreadPips={maxSpreadPips}
+              setMaxSpreadPips={setMaxSpreadPips}
+              symbolSpreadLimits={symbolSpreadLimits}
+              setSymbolSpreadLimits={setSymbolSpreadLimits}
               preferredSessions={preferredSessions}
               toggleSession={toggleSession}
               preferredTimeframes={preferredTimeframes}

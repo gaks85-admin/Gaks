@@ -4,11 +4,14 @@ import {
   MarketDataRequest as GatewayRequest,
   MarketDataResult as GatewayResult,
   GatewayHealthState,
+  LiveQuoteResult,
   MARKET_DATA_PROVIDER_LIMITS,
   toCanonicalSymbol,
   toDisplaySymbol,
   mapTimeframeToInterval
 } from "./market-data-gateway.js";
+
+export type { LiveQuoteResult };
 
 export interface MarketDataRequest {
   symbol: string;
@@ -52,6 +55,7 @@ export interface MarketDataProvider {
   fetchMarketData(req: MarketDataRequest): Promise<MarketDataResult>;
   validateSymbol(symbol: string): Promise<{ isValid: boolean; matchedSymbol?: string; instrumentType?: string; reason?: string }>;
   fetchCurrentPrice(symbol: string): Promise<number | null>;
+  fetchLiveQuote?(symbol: string, options?: { maxQuoteAgeMs?: number; nowMs?: number }): Promise<LiveQuoteResult>;
   resetHealth(): void;
 }
 
@@ -142,6 +146,14 @@ export class TwelveDataProvider implements MarketDataProvider {
     return marketDataGateway.fetchCurrentPrice(symbol, this.apiKey);
   }
 
+  async fetchLiveQuote(symbol: string, options?: { maxQuoteAgeMs?: number; nowMs?: number }): Promise<LiveQuoteResult> {
+    return marketDataGateway.fetchLiveQuote(symbol, {
+      apiKeyOverride: this.apiKey,
+      maxQuoteAgeMs: options?.maxQuoteAgeMs,
+      nowMs: options?.nowMs
+    });
+  }
+
   async fetchMarketData(req: MarketDataRequest): Promise<MarketDataResult> {
     return marketDataGateway.getMarketData(req, this.apiKey);
   }
@@ -175,6 +187,13 @@ export class MarketDataService {
 
   public async fetchCurrentPrice(symbol: string, fallbackApiKey?: string): Promise<number | null> {
     return marketDataGateway.fetchCurrentPrice(symbol, fallbackApiKey);
+  }
+
+  public async fetchLiveQuote(
+    symbol: string,
+    options?: { apiKeyOverride?: string; maxQuoteAgeMs?: number; nowMs?: number }
+  ): Promise<LiveQuoteResult> {
+    return marketDataGateway.fetchLiveQuote(symbol, options);
   }
 
   public async getMarketData(req: MarketDataRequest, fallbackApiKey?: string): Promise<MarketDataResult> {

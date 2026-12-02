@@ -11,6 +11,11 @@ import { extractMarketStructure } from "../market-structure-engine.js";
 import { resolveHigherTimeframeTrend } from "../htf-trend-engine.js";
 import { identifyMarkedZone } from "../zone-engine.js";
 import { redactSecretsInText, sanitizeErrorMessage, sanitizeObjectForLog } from "../secret-sanitizer.js";
+import {
+  formatSpreadNumber,
+  normalizeSpreadProtectionSettings,
+  resolveEffectiveMaxSpread
+} from "../spread-units.js";
 const getSupabase = (token) => {
   const url = process.env.VITE_SUPABASE_URL || "https://wkujrqmxivljnuvumfau.supabase.co";
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
@@ -289,6 +294,11 @@ Step 5 Error: ${errReason}`
       console.warn("[Watcher Start] Trading preferences query error:", prefsError.message);
     }
     console.log("[Watcher Start] Trading preferences result:", JSON.stringify(prefsRecord, null, 2));
+    const spreadSettings = normalizeSpreadProtectionSettings(prefsRecord);
+    const effectiveSpreadPolicy = resolveEffectiveMaxSpread(selectedPair, spreadSettings);
+    console.log(
+      `[Watcher Start] High Spread Protection: ${spreadSettings.enabled ? "ENABLED" : "DISABLED"} | Max Allowed (${effectiveSpreadPolicy.unitSpec.canonicalSymbol}): ${formatSpreadNumber(effectiveSpreadPolicy.maxAllowedSpread)} ${effectiveSpreadPolicy.unitSpec.unitLabel}${effectiveSpreadPolicy.usedSymbolSpecificLimit ? " (symbol override)" : " (default limit)"}`
+    );
     const strategyDetails = extractActiveStrategyDetails(prefsRecord?.strategy_text || "");
     const activeStrategyText = strategyDetails.text;
     console.log("[Watcher Start] Strategy extracted:", strategyDetails.name, "ID:", strategyDetails.id);
@@ -658,6 +668,8 @@ Reason: Failed to write watcher state to DB: ${watchersError.message}`);
 *Market Status:*
 \u26A1 ${displayPair} trades 24/7 in Nigeria (WAT). Real-time monitoring and candle scanning are running.`;
     }
+    const spreadNoticeTelegram = spreadSettings.enabled ? `
+*Spread Protection:* Enabled (Max ${formatSpreadNumber(effectiveSpreadPolicy.maxAllowedSpread)} ${effectiveSpreadPolicy.unitSpec.unitLabel})` : "";
     const telegramSuccess = await sendTelegramMessage(
       telegramChatId,
       `\u2705 *Gaks AI Market Watcher Activated*
@@ -667,13 +679,19 @@ Reason: Failed to write watcher state to DB: ${watchersError.message}`);
 *Strategy:* ${strategyDetails.name} (${strategyDetails.isDefault ? "Default" : "Custom"})
 *Account Size:* $${accountSize || "Not set"}
 *Risk:* ${riskPercentage ? riskPercentage + "%" : "Not set"}
-*Scan Interval:* Every ${computedInterval} minutes` + initialTrendNotice + marketNoticeTelegram + `
+*Scan Interval:* Every ${computedInterval} minutes` + spreadNoticeTelegram + initialTrendNotice + marketNoticeTelegram + `
 
 I will now monitor the markets and alert you when price retests your marked zone.`
     );
     return res.json({
       success: true,
       message: activationMessage,
+      spread_protection: {
+        enabled: spreadSettings.enabled,
+        max_allowed_spread: effectiveSpreadPolicy.maxAllowedSpread,
+        unit: effectiveSpreadPolicy.unitSpec.unitLabel,
+        symbol_specific_applied: effectiveSpreadPolicy.usedSymbolSpecificLimit
+      },
       market_status: {
         is_open: marketSchedule.isOpen,
         closes_on_weekends: marketSchedule.closesOnWeekends,

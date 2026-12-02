@@ -37,6 +37,7 @@ import {
 import { resolveHigherTimeframeTrend } from "../htf-trend-engine.js";
 import { evaluateWatcherPropFirmGate } from "../prop-firm-watcher-gate.js";
 import { evaluateEconomicNewsGate } from "../economic-news-gate.js";
+import { evaluateHighSpreadGate } from "../spread-protection.js";
 import { redactSecretsInText, sanitizeErrorMessage } from "../secret-sanitizer.js";
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE = null;
 const activeZonesMemoryMap = globalThis.__activeWatcherZones || /* @__PURE__ */ new Map();
@@ -1638,6 +1639,73 @@ ATR Multiplier: 1.5` : ""}
         analysis.signal = "NO_TRADE";
       }
     }
+    let spreadGateOutcome = null;
+    if (analysis.signal === "BUY" || analysis.signal === "SELL") {
+      const scanPriceHint = Number(candleData[candleData.length - 1]?.close) || Number(analysis.entryPrice) || void 0;
+      spreadGateOutcome = await evaluateHighSpreadGate({
+        userId,
+        watcherId: watcher.id,
+        symbol,
+        prefsRecord,
+        priceHint: scanPriceHint
+      });
+      if (!spreadGateOutcome.allowed) {
+        const gateReason = spreadGateOutcome.userMessage || spreadGateOutcome.auditRecord?.reason || "Blocked by High Spread Protection.";
+        console.log(
+          `[HIGH SPREAD GATE] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): ${spreadGateOutcome.status} \u2014 ${spreadGateOutcome.auditRecord?.reason || gateReason}. Preserving zone and monitoring.`
+        );
+        analysis.signal = "NO_TRADE";
+        analysis.accepted = false;
+        analysis.skipReason = gateReason;
+        analysis.spreadGateStatus = spreadGateOutcome.status;
+        analysis.spreadEvaluation = spreadGateOutcome.auditRecord;
+        riskResult = { accepted: false, skipReason: gateReason };
+        try {
+          await supabase.from("watchers").update({
+            last_scan_at: (/* @__PURE__ */ new Date()).toISOString(),
+            updated_at: (/* @__PURE__ */ new Date()).toISOString()
+          }).eq("id", watcher.id);
+        } catch (scanTsErr) {
+          console.warn("[High Spread Gate] Failed updating last_scan_at:", scanTsErr);
+        }
+        const scanDurationMs2 = Date.now() - scanStart;
+        try {
+          await recordEvaluation(supabase, {
+            user_id: userId,
+            watcher_id: watcher.id,
+            pair: symbol,
+            timeframe: selectedTimeframe,
+            strategy_mode: compiledStrategy.strategy_mode,
+            decision_score: decisionResult.decision_score,
+            matched_weight: decisionResult.matched_weight,
+            possible_weight: decisionResult.possible_weight,
+            recommendation: decisionResult.recommendation,
+            mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+            matched_rules: decisionResult.matched_rules,
+            failed_rules: [...decisionResult.failed_rules || [], spreadGateOutcome.status],
+            gemini_used: geminiCalled,
+            gemini_result: geminiTextResult || null,
+            trade_sent: false,
+            trade_reason: `${spreadGateOutcome.status}: ${gateReason}`,
+            scan_duration_ms: scanDurationMs2,
+            gemini_duration_ms: geminiDuration,
+            decision_snapshot: {
+              spreadEvaluation: spreadGateOutcome.auditRecord
+            }
+          });
+        } catch (evalErr) {
+          console.warn(`[Explainability Engine Warning] Failed to log spread gate evaluation:`, evalErr);
+        }
+        return res.json({
+          success: true,
+          status: spreadGateOutcome.status,
+          spreadGateStatus: spreadGateOutcome.status,
+          spreadEvaluation: spreadGateOutcome.auditRecord,
+          zone: currentZone,
+          analysis
+        });
+      }
+    }
     let newsGateOutcome = null;
     if (analysis.signal === "BUY" || analysis.signal === "SELL") {
       const rawAccType = prefsRecord?.account_type ? String(prefsRecord.account_type).toLowerCase() : "personal";
@@ -1818,6 +1886,7 @@ ATR Multiplier: 1.5` : ""}
     });
     const decisionSnapshot = {
       attribution,
+      ...spreadGateOutcome?.auditRecord ? { spreadEvaluation: spreadGateOutcome.auditRecord } : {},
       ...propFirmGateOutcome ? {
         propFirmEvaluation: {
           allowed: propFirmGateOutcome.allowed,
