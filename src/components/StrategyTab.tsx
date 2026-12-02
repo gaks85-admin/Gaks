@@ -4,9 +4,9 @@ import { Strategy } from '../types';
 import {
   COMMON_SPREAD_SYMBOL_PRESETS,
   formatSpreadNumber,
-  getSpreadUnitSpec,
   MAX_SPREAD_THRESHOLD,
-  sanitizeSpreadSymbolKey
+  sanitizeSpreadSymbolKey,
+  tryGetSpreadUnitSpec
 } from '../lib/spread-units';
 import ProfitGoalOptimizer from './ProfitGoalOptimizer';
 
@@ -202,23 +202,23 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   const hasValidDefaultSpread = Number.isFinite(parsedDefaultMaxSpread) && parsedDefaultMaxSpread > 0 && parsedDefaultMaxSpread <= MAX_SPREAD_THRESHOLD;
   const formattedDefaultSpread = hasValidDefaultSpread ? formatSpreadNumber(parsedDefaultMaxSpread) : maxSpreadPips || '2.0';
   const symbolOverrideEntries = Object.entries(symbolSpreadLimits).sort(([a], [b]) => a.localeCompare(b));
-  const selectedPresetSpec = getSpreadUnitSpec(newSpreadSymbol || 'EURUSD');
+  const selectedPresetSpec = tryGetSpreadUnitSpec(newSpreadSymbol || 'EURUSD');
 
   const handleAddSymbolSpreadLimit = () => {
-    const canonical = sanitizeSpreadSymbolKey(newSpreadSymbol);
-    if (canonical.length < 2 || canonical.length > 12 || !/^[A-Z0-9]+$/.test(canonical)) {
-      setSpreadLimitError('Enter a valid symbol such as EURUSD, USDJPY, XAUUSD, or NAS100.');
+    const spec = tryGetSpreadUnitSpec(newSpreadSymbol);
+    if (!spec) {
+      setSpreadLimitError('Enter a supported trading symbol such as EURUSD, GBPUSD, USDJPY, XAUUSD, XAGUSD, NAS100, US30, BTCUSD, or ETHUSD.');
       return;
     }
-    const parsedVal = Number(newSpreadLimit || selectedPresetSpec.recommendedDefaultMax);
+    const parsedVal = Number(newSpreadLimit || spec.recommendedDefaultMax);
     if (!Number.isFinite(parsedVal) || parsedVal <= 0 || parsedVal > MAX_SPREAD_THRESHOLD) {
-      setSpreadLimitError(`Enter a positive max spread up to ${MAX_SPREAD_THRESHOLD}.`);
+      setSpreadLimitError(`Enter a positive max spread up to ${MAX_SPREAD_THRESHOLD} ${spec.unitLabel}.`);
       return;
     }
     const roundedVal = Math.round(parsedVal * 10000) / 10000;
     setSymbolSpreadLimits(prev => ({
       ...prev,
-      [canonical]: roundedVal
+      [spec.canonicalSymbol]: roundedVal
     }));
     setNewSpreadLimit('');
     setSpreadLimitError(null);
@@ -1020,11 +1020,11 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                                 setNewSpreadLimit(e.target.value);
                                 setSpreadLimitError(null);
                               }}
-                              placeholder={formatSpreadNumber(selectedPresetSpec.recommendedDefaultMax)}
+                              placeholder={selectedPresetSpec ? formatSpreadNumber(selectedPresetSpec.recommendedDefaultMax) : '2.0'}
                               className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl pl-3 pr-10 py-2 text-xs font-semibold tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
                             />
                             <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-semibold text-zinc-400">
-                              {selectedPresetSpec.unitLabel}
+                              {selectedPresetSpec?.unitLabel || 'pips'}
                             </span>
                           </div>
 
@@ -1045,7 +1045,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                         {symbolOverrideEntries.length > 0 && (
                           <div className="space-y-1.5 pt-1">
                             {symbolOverrideEntries.map(([sym, limitVal]) => {
-                              const spec = getSpreadUnitSpec(sym);
+                              const spec = tryGetSpreadUnitSpec(sym);
                               return (
                                 <div
                                   key={sym}
@@ -1053,7 +1053,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
                                     <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">{sym}</span>
-                                    <span className="text-[10px] text-zinc-400 uppercase">{spec.category.replace('_', ' ')}</span>
+                                    <span className="text-[10px] text-zinc-400 uppercase">{(spec?.category || 'CUSTOM').replace('_', ' ')}</span>
                                   </div>
                                   <div className="flex items-center gap-2 shrink-0">
                                     <div className="relative w-24">
@@ -1068,7 +1068,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                                         className="w-full bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg pl-2 pr-8 py-1 text-xs font-semibold tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
                                       />
                                       <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-zinc-400">
-                                        {spec.unitLabel}
+                                        {spec?.unitLabel || 'pips'}
                                       </span>
                                     </div>
                                     <button

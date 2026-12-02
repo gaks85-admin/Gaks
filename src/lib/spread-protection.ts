@@ -14,6 +14,7 @@ import {
   SpreadCalculationInput,
   SpreadCalculationResult,
   SpreadUnitSpec,
+  tryGetSpreadUnitSpec,
   validateSpreadProtectionSettingsInput
 } from './spread-units.js';
 
@@ -27,6 +28,7 @@ export {
   normalizeSpreadProtectionSettings,
   resolveEffectiveMaxSpread,
   sanitizeSpreadSymbolKey,
+  tryGetSpreadUnitSpec,
   validateSpreadProtectionSettingsInput
 };
 
@@ -93,9 +95,10 @@ export interface EvaluateHighSpreadGateParams {
  *
  * - Reads settings solely from persisted server preferences (`prefsRecord`).
  * - When disabled, preserves existing behavior with zero extra quote requests.
- * - When enabled, verifies real-time bid/ask quote freshness and blocks entries
- *   when spread > maxAllowedSpread (`BLOCKED_HIGH_SPREAD`) or when reliable
- *   bid/ask data is missing/invalid/stale (`SPREAD_DATA_UNAVAILABLE`).
+ * - When enabled, establishes verified instrument unit precision, verifies real-time
+ *   bid/ask quote freshness, and blocks entries when spread > maxAllowedSpread
+ *   (`BLOCKED_HIGH_SPREAD`) or when reliable bid/ask data / unit metadata is missing
+ *   or invalid (`SPREAD_DATA_UNAVAILABLE`).
  * - Never suppresses zone discovery or clears unmitigated zones.
  */
 export async function evaluateHighSpreadGate(
@@ -113,6 +116,35 @@ export async function evaluateHighSpreadGate(
       userMessage: null,
       auditRecord: null,
       settings
+    };
+  }
+
+  const establishedSpec = tryGetSpreadUnitSpec(params.symbol);
+  if (!establishedSpec) {
+    const canonicalFallback = sanitizeSpreadSymbolKey(params.symbol) || String(params.symbol || '').toUpperCase().trim();
+    return {
+      status: 'SPREAD_DATA_UNAVAILABLE',
+      allowed: false,
+      userMessage: buildSpreadDataUnavailableMessage(),
+      settings,
+      auditRecord: {
+        status: 'SPREAD_DATA_UNAVAILABLE',
+        symbol: params.symbol,
+        canonicalSymbol: canonicalFallback,
+        bid: null,
+        ask: null,
+        spread: null,
+        spreadUnit: 'pips',
+        rawSpread: null,
+        maxAllowedSpread: settings.defaultMaxSpread,
+        usedSymbolSpecificLimit: false,
+        timestamp: timestampIso,
+        quoteTimestamp: null,
+        watcherId: params.watcherId,
+        userId: params.userId,
+        reason: `Unable to establish reliable spread unit for symbol "${params.symbol}".`,
+        quoteSource: null
+      }
     };
   }
 
@@ -235,16 +267,43 @@ export async function evaluateHighSpreadGate(
     };
   }
 
-  const effectiveUnitSpec = getSpreadUnitSpec(params.symbol, calc.bid ?? params.priceHint);
+  // Unit consistency safeguard: never silently compare values expressed in different units
+  if (calc.unitSize !== unitSpec.unitSize || calc.unitLabel !== unitSpec.unitLabel) {
+    return {
+      status: 'SPREAD_DATA_UNAVAILABLE',
+      allowed: false,
+      userMessage: buildSpreadDataUnavailableMessage(),
+      settings,
+      auditRecord: {
+        status: 'SPREAD_DATA_UNAVAILABLE',
+        symbol: params.symbol,
+        canonicalSymbol: unitSpec.canonicalSymbol,
+        bid: calc.bid,
+        ask: calc.ask,
+        spread: null,
+        spreadUnit: unitSpec.unitLabel,
+        rawSpread: calc.rawSpread,
+        maxAllowedSpread,
+        usedSymbolSpecificLimit,
+        timestamp: timestampIso,
+        quoteTimestamp: calc.quoteTimestampMs ? new Date(calc.quoteTimestampMs).toISOString() : null,
+        watcherId: params.watcherId,
+        userId: params.userId,
+        reason: `Spread unit mismatch between quote (${calc.unitSize} ${calc.unitLabel}) and threshold (${unitSpec.unitSize} ${unitSpec.unitLabel}).`,
+        quoteSource: quoteResult.source || null
+      }
+    };
+  }
+
   const quoteTsIso = calc.quoteTimestampMs ? new Date(calc.quoteTimestampMs).toISOString() : null;
 
   if (calc.convertedSpread > maxAllowedSpread) {
     const userMessage = buildHighSpreadBlockedMessage(
       calc.convertedSpread,
       maxAllowedSpread,
-      effectiveUnitSpec
+      unitSpec
     );
-    const reason = `Live spread ${formatSpreadNumber(calc.convertedSpread)} ${effectiveUnitSpec.unitLabel} exceeds configured limit ${formatSpreadNumber(maxAllowedSpread)} ${effectiveUnitSpec.unitLabel}.`;
+    const reason = `Live spread ${formatSpreadNumber(calc.convertedSpread)} ${unitSpec.unitLabel} exceeds configured limit ${formatSpreadNumber(maxAllowedSpread)} ${unitSpec.unitLabel}.`;
     return {
       status: 'BLOCKED_HIGH_SPREAD',
       allowed: false,
@@ -257,7 +316,7 @@ export async function evaluateHighSpreadGate(
         bid: calc.bid,
         ask: calc.ask,
         spread: calc.convertedSpread,
-        spreadUnit: effectiveUnitSpec.unitLabel,
+        spreadUnit: unitSpec.unitLabel,
         rawSpread: calc.rawSpread,
         maxAllowedSpread,
         usedSymbolSpecificLimit,
@@ -283,7 +342,7 @@ export async function evaluateHighSpreadGate(
       bid: calc.bid,
       ask: calc.ask,
       spread: calc.convertedSpread,
-      spreadUnit: effectiveUnitSpec.unitLabel,
+      spreadUnit: unitSpec.unitLabel,
       rawSpread: calc.rawSpread,
       maxAllowedSpread,
       usedSymbolSpecificLimit,
@@ -291,7 +350,7 @@ export async function evaluateHighSpreadGate(
       quoteTimestamp: quoteTsIso,
       watcherId: params.watcherId,
       userId: params.userId,
-      reason: `Live spread ${formatSpreadNumber(calc.convertedSpread)} ${effectiveUnitSpec.unitLabel} is within configured limit ${formatSpreadNumber(maxAllowedSpread)} ${effectiveUnitSpec.unitLabel}.`,
+      reason: `Live spread ${formatSpreadNumber(calc.convertedSpread)} ${unitSpec.unitLabel} is within configured limit ${formatSpreadNumber(maxAllowedSpread)} ${unitSpec.unitLabel}.`,
       quoteSource: quoteResult.source || null
     }
   };

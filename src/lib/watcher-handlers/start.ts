@@ -14,7 +14,8 @@ import { redactSecretsInText, sanitizeErrorMessage, sanitizeObjectForLog } from 
 import {
   formatSpreadNumber,
   normalizeSpreadProtectionSettings,
-  resolveEffectiveMaxSpread
+  resolveEffectiveMaxSpread,
+  tryGetSpreadUnitSpec
 } from '../spread-units.js';
 
 /**
@@ -368,10 +369,19 @@ export default async function handler(req: any, res: any) {
     console.log("[Watcher Start] Trading preferences result:", JSON.stringify(prefsRecord, null, 2));
 
     const spreadSettings = normalizeSpreadProtectionSettings(prefsRecord);
-    const effectiveSpreadPolicy = resolveEffectiveMaxSpread(selectedPair, spreadSettings);
-    console.log(
-      `[Watcher Start] High Spread Protection: ${spreadSettings.enabled ? 'ENABLED' : 'DISABLED'} | Max Allowed (${effectiveSpreadPolicy.unitSpec.canonicalSymbol}): ${formatSpreadNumber(effectiveSpreadPolicy.maxAllowedSpread)} ${effectiveSpreadPolicy.unitSpec.unitLabel}${effectiveSpreadPolicy.usedSymbolSpecificLimit ? ' (symbol override)' : ' (default limit)'}`
-    );
+    const pairUnitSpec = tryGetSpreadUnitSpec(selectedPair);
+    const effectiveSpreadPolicy = pairUnitSpec
+      ? resolveEffectiveMaxSpread(selectedPair, spreadSettings)
+      : null;
+    if (effectiveSpreadPolicy) {
+      console.log(
+        `[Watcher Start] High Spread Protection: ${spreadSettings.enabled ? 'ENABLED' : 'DISABLED'} | Max Allowed (${effectiveSpreadPolicy.unitSpec.canonicalSymbol}): ${formatSpreadNumber(effectiveSpreadPolicy.maxAllowedSpread)} ${effectiveSpreadPolicy.unitSpec.unitLabel}${effectiveSpreadPolicy.usedSymbolSpecificLimit ? ' (symbol override)' : ' (default limit)'}`
+      );
+    } else {
+      console.warn(
+        `[Watcher Start] High Spread Protection: ${spreadSettings.enabled ? 'ENABLED' : 'DISABLED'} | Unrecognized spread unit for ${selectedPair} (entries will remain blocked until instrument precision is established).`
+      );
+    }
 
     const strategyDetails = extractActiveStrategyDetails(prefsRecord?.strategy_text || '');
     const activeStrategyText = strategyDetails.text;
@@ -769,7 +779,9 @@ export default async function handler(req: any, res: any) {
     }
 
     const spreadNoticeTelegram = spreadSettings.enabled
-      ? `\n*Spread Protection:* Enabled (Max ${formatSpreadNumber(effectiveSpreadPolicy.maxAllowedSpread)} ${effectiveSpreadPolicy.unitSpec.unitLabel})`
+      ? (effectiveSpreadPolicy
+          ? `\n*Spread Protection:* Enabled (Max ${formatSpreadNumber(effectiveSpreadPolicy.maxAllowedSpread)} ${effectiveSpreadPolicy.unitSpec.unitLabel})`
+          : `\n*Spread Protection:* Enabled (Unrecognized unit for ${displayPair} — new entries blocked safely)`)
       : '';
 
     const telegramSuccess = await sendTelegramMessage(telegramChatId, `✅ *Gaks AI Market Watcher Activated*\n\n` +
@@ -790,9 +802,9 @@ export default async function handler(req: any, res: any) {
       message: activationMessage,
       spread_protection: {
         enabled: spreadSettings.enabled,
-        max_allowed_spread: effectiveSpreadPolicy.maxAllowedSpread,
-        unit: effectiveSpreadPolicy.unitSpec.unitLabel,
-        symbol_specific_applied: effectiveSpreadPolicy.usedSymbolSpecificLimit
+        max_allowed_spread: effectiveSpreadPolicy?.maxAllowedSpread ?? null,
+        unit: effectiveSpreadPolicy?.unitSpec.unitLabel ?? null,
+        symbol_specific_applied: effectiveSpreadPolicy?.usedSymbolSpecificLimit ?? false
       },
       market_status: {
         is_open: marketSchedule.isOpen,

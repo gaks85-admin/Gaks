@@ -10,10 +10,12 @@ import {
   getSpreadUnitSpec,
   normalizeSpreadProtectionSettings,
   resolveEffectiveMaxSpread,
+  tryGetSpreadUnitSpec,
   validateSpreadProtectionSettingsInput
 } from '../src/lib/spread-units.js';
 import {
   MarketDataGateway,
+  normalizeProviderTimestampMs,
   parseTwelveDataQuotePayload
 } from '../src/lib/market-data-gateway.js';
 import { identifyMarkedZone } from '../src/lib/zone-engine.js';
@@ -287,7 +289,7 @@ test('7. Stale quote: entry is blocked as SPREAD_DATA_UNAVAILABLE', async () => 
       symbol: 'EUR/USD',
       bid: '1.08500',
       ask: '1.08510',
-      timestamp: Math.floor((nowMs - staleAgeMs) / 1000)
+      last_update_at: Math.floor((nowMs - staleAgeMs) / 1000)
     },
     'EURUSD',
     { nowMs, maxQuoteAgeMs: 30_000 }
@@ -636,8 +638,341 @@ test('15. Gemini quotas are unaffected and spread checking invokes zero Gemini c
   assert.equal(blocked11.maxLimit, 10);
 });
 
+// ---------------------------------------------------------------------------
+// 16. Fresh quote with valid update timestamp (ISO UTC, offset, Unix s/ms, WS tick)
+// ---------------------------------------------------------------------------
+test('16. Quote freshness: accepts verified last_update_at across UTC, offset, and Unix formats + WS price tick', async () => {
+  const nowMs = Date.parse('2026-12-02T12:00:30.000Z');
+  const fiveSecondsAgoIso = '2026-12-02 12:00:25';
+  const fiveSecondsAgoOffset = '2026-12-02T13:00:25+01:00'; // same UTC instant
+  const fiveSecondsAgoUnixSec = Math.floor((nowMs - 5_000) / 1000);
+  const fiveSecondsAgoUnixMs = nowMs - 5_000;
+
+  assert.equal(normalizeProviderTimestampMs(fiveSecondsAgoIso), nowMs - 5_000);
+  assert.equal(normalizeProviderTimestampMs(fiveSecondsAgoOffset), nowMs - 5_000);
+  assert.equal(normalizeProviderTimestampMs(fiveSecondsAgoUnixSec), nowMs - 5_000);
+  assert.equal(normalizeProviderTimestampMs(fiveSecondsAgoUnixMs), nowMs - 5_000);
+
+  for (const tsVal of [fiveSecondsAgoIso, fiveSecondsAgoOffset, fiveSecondsAgoUnixSec, fiveSecondsAgoUnixMs]) {
+    const parsed = parseTwelveDataQuotePayload(
+      { symbol: 'EUR/USD', bid: '1.08500', ask: '1.08515', last_update_at: tsVal },
+      'EURUSD',
+      { nowMs }
+    );
+    assert.equal(parsed.available, true);
+    assert.equal(parsed.quoteTimestampSource, 'last_update_at');
+    assert.equal(parsed.quoteTimestampMs, nowMs - 5_000);
+  }
+
+  // Verified WebSocket price tick event without OHLC bar fields is accepted
+  const wsTick = parseTwelveDataQuotePayload(
+    { event: 'price', symbol: 'EUR/USD', bid: 1.0850, ask: 1.08514, timestamp: fiveSecondsAgoUnixSec },
+    'EURUSD',
+    { nowMs }
+  );
+  assert.equal(wsTick.available, true);
+  assert.equal(wsTick.quoteTimestampSource, 'timestamp');
+});
+
+// ---------------------------------------------------------------------------
+// 17. Stale quote with verified update timestamp > 30s
+// ---------------------------------------------------------------------------
+test('17. Quote freshness: rejects stale last_update_at (> 30s) safely as STALE_QUOTE', async () => {
+  const nowMs = Date.parse('2026-12-02T12:01:00.000Z');
+  const parsed = parseTwelveDataQuotePayload(
+    {
+      symbol: 'GBP/USD',
+      bid: '1.31500',
+      ask: '1.31512',
+      last_update_at: '2026-12-02 12:00:10' // 50s old > 30s limit
+    },
+    'GBPUSD',
+    { nowMs, maxQuoteAgeMs: 30_000 }
+  );
+
+  assert.equal(parsed.available, false);
+  assert.equal(parsed.errorType, 'STALE_QUOTE');
+  assert.ok(parsed.reason?.includes('stale'));
+
+  const gate = await evaluateHighSpreadGate({
+    userId: 'user-stale-rep',
+    watcherId: 'w-stale-rep',
+    symbol: 'GBPUSD',
+    prefsRecord: { high_spread_protection_enabled: true, max_spread_pips: 2.0 },
+    nowMs,
+    quoteFetcher: async () => parsed
+  });
+  assert.equal(gate.status, 'SPREAD_DATA_UNAVAILABLE');
+  assert.equal(gate.allowed, false);
+});
+
+// ---------------------------------------------------------------------------
+// 18. Missing update timestamp (only REST candle/interval timestamp present)
+// ---------------------------------------------------------------------------
+test('18. Quote freshness: rejects REST /quote having ONLY candle/interval timestamp without update timestamp', async () => {
+  const nowMs = Date.parse('2026-12-02T12:00:15.000Z');
+  const parsed = parseTwelveDataQuotePayload(
+    {
+      symbol: 'EUR/USD',
+      bid: '1.08500',
+      ask: '1.08510',
+      open: '1.08480',
+      high: '1.08550',
+      low: '1.08450',
+      close: '1.08505',
+      timestamp: Math.floor((nowMs - 2_000) / 1000),
+      datetime: '2026-12-02 12:00:00'
+    },
+    'EURUSD',
+    { nowMs }
+  );
+
+  assert.equal(parsed.available, false);
+  assert.equal(parsed.errorType, 'INVALID_QUOTE');
+  assert.ok(parsed.reason?.includes('candle/interval timestamp'));
+
+  const gate = await evaluateHighSpreadGate({
+    userId: 'user-missing-upd',
+    watcherId: 'w-missing-upd',
+    symbol: 'EURUSD',
+    prefsRecord: { high_spread_protection_enabled: true, max_spread_pips: 2.0 },
+    nowMs,
+    quoteFetcher: async () => parsed
+  });
+  assert.equal(gate.status, 'SPREAD_DATA_UNAVAILABLE');
+  assert.equal(gate.allowed, false);
+});
+
+// ---------------------------------------------------------------------------
+// 19. Invalid quote-update timestamps (malformed, date-only, zero, negative)
+// ---------------------------------------------------------------------------
+test('19. Quote freshness: rejects malformed, date-only, zero, and negative update timestamps', () => {
+  const nowMs = Date.parse('2026-12-02T12:00:30.000Z');
+  const badTimestamps: unknown[] = ['not-a-timestamp', '2026-12-02', 0, -1760000000, '9999-99-99 00:00:00'];
+
+  for (const badTs of badTimestamps) {
+    assert.equal(normalizeProviderTimestampMs(badTs), null, `Expected invalid timestamp to normalize null: ${String(badTs)}`);
+    const parsed = parseTwelveDataQuotePayload(
+      { symbol: 'EUR/USD', bid: '1.08500', ask: '1.08510', last_update_at: badTs },
+      'EURUSD',
+      { nowMs }
+    );
+    assert.equal(parsed.available, false);
+    assert.equal(parsed.errorType, 'INVALID_QUOTE');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 20. Future-dated quote-update timestamp
+// ---------------------------------------------------------------------------
+test('20. Quote freshness: rejects future-dated quote timestamps safely in both parser and spread calc', async () => {
+  const nowMs = Date.parse('2026-12-02T12:00:00.000Z');
+  const futureIso = '2026-12-02T12:00:20.000Z'; // +20s ahead > 1s clock skew allowance
+
+  const parsed = parseTwelveDataQuotePayload(
+    { symbol: 'USD/JPY', bid: '150.000', ask: '150.015', last_update_at: futureIso },
+    'USDJPY',
+    { nowMs }
+  );
+  assert.equal(parsed.available, false);
+  assert.equal(parsed.errorType, 'INVALID_QUOTE');
+  assert.ok(parsed.reason?.includes('future-dated'));
+
+  const directCalc = calculateLiveSpread({
+    symbol: 'USDJPY',
+    bid: 150.0,
+    ask: 150.015,
+    quoteTimestampMs: nowMs + 10_000,
+    nowMs
+  });
+  assert.equal(directCalc.valid, false);
+  assert.equal(directCalc.errorType, 'INVALID_QUOTE');
+  assert.ok(directCalc.reason?.includes('future-dated'));
+});
+
+// ---------------------------------------------------------------------------
+// 21. Old candle timestamp paired with newer verified quote-update timestamp
+// ---------------------------------------------------------------------------
+test('21. Quote freshness: accepts quote with 4h-old candle timestamp when last_update_at is 2s fresh', async () => {
+  const nowMs = Date.parse('2026-12-02T12:00:30.000Z');
+  const candle4hAgoSec = Math.floor((nowMs - 4 * 3600 * 1000) / 1000);
+
+  const parsed = parseTwelveDataQuotePayload(
+    {
+      symbol: 'EUR/USD',
+      bid: '1.08500',
+      ask: '1.08514',
+      open: '1.08400',
+      high: '1.08900',
+      low: '1.08300',
+      close: '1.08510',
+      datetime: '2026-12-02',
+      timestamp: candle4hAgoSec,
+      last_update_at: '2026-12-02 12:00:28'
+    },
+    'EURUSD',
+    { nowMs, maxQuoteAgeMs: 30_000 }
+  );
+
+  assert.equal(parsed.available, true);
+  assert.equal(parsed.quoteTimestampSource, 'last_update_at');
+  assert.equal(parsed.quoteTimestampMs, nowMs - 2_000);
+
+  const gate = await evaluateHighSpreadGate({
+    userId: 'user-candle-vs-quote',
+    watcherId: 'w-candle-vs-quote',
+    symbol: 'EURUSD',
+    prefsRecord: { high_spread_protection_enabled: true, max_spread_pips: 2.0 },
+    nowMs,
+    quoteFetcher: async () => parsed
+  });
+  assert.equal(gate.status, 'ALLOWED');
+  assert.equal(gate.auditRecord?.spread, 1.4);
+});
+
+// ---------------------------------------------------------------------------
+// 22. Explicit instrument unit precision & broker alias normalization (all 9 required pairs)
+// ---------------------------------------------------------------------------
+test('22. Spread units: explicit precision for EURUSD, GBPUSD, USDJPY, XAUUSD, XAGUSD, NAS100, US30, BTCUSD, ETHUSD & broker aliases', () => {
+  const nowMs = Date.parse('2026-12-02T12:00:30.000Z');
+
+  const cases: Array<{
+    symbol: string;
+    expectedCanonical: string;
+    expectedPipSize: number | null;
+    expectedTickSize: number;
+    expectedPointSize: number;
+    expectedUnitSize: number;
+    expectedUnitLabel: 'pips' | 'pts';
+    bid: number;
+    ask: number;
+    expectedSpread: number;
+  }> = [
+    { symbol: 'EURUSD', expectedCanonical: 'EURUSD', expectedPipSize: 0.0001, expectedTickSize: 0.00001, expectedPointSize: 0.0001, expectedUnitSize: 0.0001, expectedUnitLabel: 'pips', bid: 1.08500, ask: 1.08528, expectedSpread: 2.8 },
+    { symbol: 'GBPUSD', expectedCanonical: 'GBPUSD', expectedPipSize: 0.0001, expectedTickSize: 0.00001, expectedPointSize: 0.0001, expectedUnitSize: 0.0001, expectedUnitLabel: 'pips', bid: 1.31500, ask: 1.31528, expectedSpread: 2.8 },
+    { symbol: 'USDJPY', expectedCanonical: 'USDJPY', expectedPipSize: 0.01, expectedTickSize: 0.001, expectedPointSize: 0.01, expectedUnitSize: 0.01, expectedUnitLabel: 'pips', bid: 150.000, ask: 150.025, expectedSpread: 2.5 },
+    { symbol: 'XAUUSD', expectedCanonical: 'XAUUSD', expectedPipSize: 0.01, expectedTickSize: 0.01, expectedPointSize: 0.01, expectedUnitSize: 0.01, expectedUnitLabel: 'pips', bid: 2650.10, ask: 2650.45, expectedSpread: 35.0 },
+    { symbol: 'XAGUSD', expectedCanonical: 'XAGUSD', expectedPipSize: 0.01, expectedTickSize: 0.001, expectedPointSize: 0.01, expectedUnitSize: 0.01, expectedUnitLabel: 'pips', bid: 30.500, ask: 30.525, expectedSpread: 2.5 },
+    { symbol: 'NAS100', expectedCanonical: 'NAS100', expectedPipSize: null, expectedTickSize: 0.1, expectedPointSize: 1.0, expectedUnitSize: 1.0, expectedUnitLabel: 'pts', bid: 20100.0, ask: 20104.5, expectedSpread: 4.5 },
+    { symbol: 'US30', expectedCanonical: 'US30', expectedPipSize: null, expectedTickSize: 1.0, expectedPointSize: 1.0, expectedUnitSize: 1.0, expectedUnitLabel: 'pts', bid: 44001.0, ask: 44006.0, expectedSpread: 5.0 },
+    { symbol: 'BTCUSD', expectedCanonical: 'BTCUSD', expectedPipSize: null, expectedTickSize: 0.01, expectedPointSize: 1.0, expectedUnitSize: 1.0, expectedUnitLabel: 'pts', bid: 95000.0, ask: 95025.5, expectedSpread: 25.5 },
+    { symbol: 'ETHUSD', expectedCanonical: 'ETHUSD', expectedPipSize: null, expectedTickSize: 0.01, expectedPointSize: 1.0, expectedUnitSize: 1.0, expectedUnitLabel: 'pts', bid: 3200.00, ask: 3201.75, expectedSpread: 1.75 }
+  ];
+
+  for (const c of cases) {
+    const spec = getSpreadUnitSpec(c.symbol);
+    assert.equal(spec.canonicalSymbol, c.expectedCanonical);
+    assert.equal(spec.pipSize, c.expectedPipSize);
+    assert.equal(spec.tickSize, c.expectedTickSize);
+    assert.equal(spec.pointSize, c.expectedPointSize);
+    assert.equal(spec.unitSize, c.expectedUnitSize);
+    assert.equal(spec.unitLabel, c.expectedUnitLabel);
+
+    const calc = calculateLiveSpread({
+      symbol: c.symbol,
+      bid: c.bid,
+      ask: c.ask,
+      quoteTimestampMs: nowMs - 1_000,
+      nowMs
+    });
+    assert.equal(calc.valid, true);
+    assert.equal(calc.convertedSpread, c.expectedSpread);
+    assert.equal(calc.unitSize, c.expectedUnitSize);
+    assert.equal(calc.unitLabel, c.expectedUnitLabel);
+  }
+
+  // Broker/provider variations resolve deterministically without unit drift
+  assert.equal(getSpreadUnitSpec('EURUSD.raw').canonicalSymbol, 'EURUSD');
+  assert.equal(getSpreadUnitSpec('USDJPYm').unitSize, 0.01);
+  assert.equal(getSpreadUnitSpec('XAUUSD.ecn').canonicalSymbol, 'XAUUSD');
+  assert.equal(getSpreadUnitSpec('GC=F').unitSize, 0.01);
+  assert.equal(getSpreadUnitSpec('USTEC').canonicalSymbol, 'NAS100');
+  assert.equal(getSpreadUnitSpec('DJ30').canonicalSymbol, 'US30');
+  assert.equal(getSpreadUnitSpec('ETH/USDT').unitSize, 1.0);
+});
+
+// ---------------------------------------------------------------------------
+// 23. Unrecognized instruments reject overrides & fail closed (never guess units)
+// ---------------------------------------------------------------------------
+test('23. Unrecognized instruments fail closed rather than guessing units', async () => {
+  const nowMs = Date.parse('2026-12-02T12:00:30.000Z');
+  assert.equal(tryGetSpreadUnitSpec('UNKNOWN99'), null);
+
+  const calc = calculateLiveSpread({
+    symbol: 'UNKNOWN99',
+    bid: 100.0,
+    ask: 100.5,
+    quoteTimestampMs: nowMs - 1_000,
+    nowMs
+  });
+  assert.equal(calc.valid, false);
+  assert.equal(calc.errorType, 'UNSUPPORTED_INSTRUMENT');
+
+  const valRes = validateSpreadProtectionSettingsInput({
+    high_spread_protection_enabled: true,
+    max_spread_pips: 2.0,
+    symbol_spread_limits: { UNKNOWN99: 5.0 }
+  });
+  assert.equal(valRes.valid, false);
+
+  const gate = await evaluateHighSpreadGate({
+    userId: 'user-unknown',
+    watcherId: 'w-unknown',
+    symbol: 'UNKNOWN99',
+    prefsRecord: { high_spread_protection_enabled: true, max_spread_pips: 2.0 },
+    nowMs,
+    quoteFetcher: async () => makeFreshQuote(100.0, 100.5, nowMs)
+  });
+  assert.equal(gate.status, 'SPREAD_DATA_UNAVAILABLE');
+  assert.equal(gate.allowed, false);
+});
+
+// ---------------------------------------------------------------------------
+// 24. Duplicate .js artifact removal & Vercel api/ route-collision check
+// ---------------------------------------------------------------------------
+test('24. Duplicate .js build artifacts removed and api/ has zero route collisions', () => {
+  const cleanedModules = [
+    'src/lib/spread-units',
+    'src/lib/spread-protection',
+    'src/lib/market-data-gateway',
+    'src/lib/market-data-service',
+    'src/lib/watcher-handlers/spread-settings',
+    'src/lib/watcher-handlers/start',
+    'src/lib/watcher-handlers/scan'
+  ];
+
+  for (const mod of cleanedModules) {
+    assert.equal(fs.existsSync(path.join(process.cwd(), `${mod}.ts`)), true, `Missing authoritative ${mod}.ts`);
+    assert.equal(fs.existsSync(path.join(process.cwd(), `${mod}.js`)), false, `Duplicate ${mod}.js must be removed`);
+  }
+
+  const tsconfig = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'tsconfig.json'), 'utf8'));
+  assert.equal(tsconfig.compilerOptions?.noEmit, true);
+
+  const apiFiles: string[] = [];
+  const walkApi = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkApi(full);
+      else apiFiles.push(path.relative(process.cwd(), full).replace(/\\/g, '/'));
+    }
+  };
+  walkApi(path.join(process.cwd(), 'api'));
+
+  const jsApiFiles = apiFiles.filter((f) => f.endsWith('.js'));
+  assert.deepEqual(jsApiFiles, [], 'No .js route files allowed alongside .ts routes in api/');
+
+  const routeBasenames = new Set<string>();
+  for (const f of apiFiles) {
+    const noExt = f.replace(/\.(ts|js|mjs|cjs)$/, '');
+    assert.equal(routeBasenames.has(noExt), false, `Duplicate Vercel route collision: ${noExt}`);
+    routeBasenames.add(noExt);
+  }
+  assert.equal(apiFiles.length, 7);
+});
+
 async function main() {
-  console.log('=== HIGH SPREAD PROTECTION REGRESSION SUITE (15 TESTS) ===');
+  console.log(`=== HIGH SPREAD PROTECTION REGRESSION SUITE (${tests.length} TESTS) ===`);
   let passed = 0;
   let failed = 0;
 

@@ -40,6 +40,7 @@ export interface LiveQuoteResult {
   bid: number | null;
   ask: number | null;
   quoteTimestampMs: number | null;
+  quoteTimestampSource?: string | null;
   source: string;
   reason?: string;
   fromCache?: boolean;
@@ -852,7 +853,7 @@ export class MarketDataGateway {
 
         this.recordRequestSuccess(response.headers);
         const parsed = parseTwelveDataQuotePayload(data, canonical, {
-          nowMs: Date.now(),
+          nowMs: reqNow,
           maxQuoteAgeMs
         });
 
@@ -1298,14 +1299,60 @@ export class MarketDataGateway {
   }
 }
 
+const MAX_FUTURE_QUOTE_SKEW_MS = 1_000;
+
+/**
+ * Normalizes a provider timestamp value (Unix seconds, Unix milliseconds,
+ * ISO 8601 with Z/offset, or UTC string "YYYY-MM-DD HH:mm:ss") to epoch milliseconds.
+ * Date-only strings ("YYYY-MM-DD") are rejected because they carry no live intraday quote time.
+ */
+export function normalizeProviderTimestampMs(rawValue: unknown): number | null {
+  if (rawValue === undefined || rawValue === null) return null;
+
+  if (typeof rawValue === 'number') {
+    if (!Number.isFinite(rawValue) || rawValue <= 0) return null;
+    return rawValue < 1e12 ? Math.round(rawValue * 1000) : Math.round(rawValue);
+  }
+
+  const trimmed = String(rawValue).trim();
+  if (!trimmed) return null;
+
+  // Pure numeric string (Unix seconds or milliseconds)
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+  }
+
+  // Reject date-only strings (no time-of-day component cannot establish 30s live quote freshness)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return null;
+  }
+
+  // Normalize "YYYY-MM-DD HH:mm:ss(.sss)?" -> ISO UTC unless explicit offset/Z already exists
+  let isoCandidate = trimmed;
+  if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(isoCandidate)) {
+    isoCandidate = isoCandidate.replace(/\s+/, 'T') + 'Z';
+  } else if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(isoCandidate)) {
+    isoCandidate = isoCandidate.replace(/\s+/, 'T');
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(isoCandidate)) {
+    isoCandidate = isoCandidate + 'Z';
+  }
+
+  const parsedMs = Date.parse(isoCandidate);
+  if (!Number.isFinite(parsedMs) || parsedMs <= 0) return null;
+  return parsedMs;
+}
+
 /**
  * Strictly validates a Twelve Data /quote JSON response for reliable live bid/ask prices.
  * Never falls back to OHLC candle high/low ranges or synthetic spot prices.
+ * Never treats REST /quote candle/interval `timestamp` or `datetime` as a live quote-update timestamp.
  */
 export function parseTwelveDataQuotePayload(
   data: any,
   canonicalSymbol: string,
-  options?: { nowMs?: number; maxQuoteAgeMs?: number }
+  options?: { nowMs?: number; maxQuoteAgeMs?: number; maxFutureSkewMs?: number }
 ): LiveQuoteResult {
   const canonical = toCanonicalSymbol(canonicalSymbol);
   const nowMs = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
@@ -1313,6 +1360,10 @@ export function parseTwelveDataQuotePayload(
     typeof options?.maxQuoteAgeMs === 'number' && Number.isFinite(options.maxQuoteAgeMs) && options.maxQuoteAgeMs > 0
       ? options.maxQuoteAgeMs
       : MARKET_DATA_PROVIDER_LIMITS.defaultMaxQuoteAgeMs;
+  const maxFutureSkewMs =
+    typeof options?.maxFutureSkewMs === 'number' && Number.isFinite(options.maxFutureSkewMs) && options.maxFutureSkewMs >= 0
+      ? options.maxFutureSkewMs
+      : MAX_FUTURE_QUOTE_SKEW_MS;
 
   if (!data || typeof data !== 'object') {
     return {
@@ -1321,6 +1372,7 @@ export function parseTwelveDataQuotePayload(
       bid: null,
       ask: null,
       quoteTimestampMs: null,
+      quoteTimestampSource: null,
       source: 'Twelve Data /quote',
       errorType: 'UNAVAILABLE',
       reason: 'Empty or non-object quote payload.'
@@ -1337,6 +1389,7 @@ export function parseTwelveDataQuotePayload(
       bid: null,
       ask: null,
       quoteTimestampMs: null,
+      quoteTimestampSource: null,
       source: 'Twelve Data /quote',
       errorType: 'BID_ASK_UNAVAILABLE',
       reason: 'Provider quote payload did not supply live bid/ask prices.'
@@ -1353,57 +1406,110 @@ export function parseTwelveDataQuotePayload(
       bid: Number.isFinite(bid) ? bid : null,
       ask: Number.isFinite(ask) ? ask : null,
       quoteTimestampMs: null,
+      quoteTimestampSource: null,
       source: 'Twelve Data /quote',
       errorType: 'INVALID_QUOTE',
       reason: 'Live quote failed bid/ask integrity validation (bid > 0, ask > 0, ask > bid).'
     };
   }
 
-  let quoteTimestampMs: number | null = null;
-  if (data.timestamp !== undefined && data.timestamp !== null && String(data.timestamp).trim() !== '') {
-    const rawTs = Number(data.timestamp);
-    if (Number.isFinite(rawTs) && rawTs > 0) {
-      quoteTimestampMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
-    }
+  // Prefer verified quote-update timestamps (`last_update_at`, `last_quote_at`, `quote_timestamp`, `updated_at`).
+  // On REST /quote summaries, `timestamp` / `datetime` represent the bar/interval start and MUST NOT be treated
+  // as the live quote-update timestamp. Only WebSocket tick events (`event === 'price'`) define `timestamp` as tick time.
+  const quoteUpdateFields: Array<[string, unknown]> = [
+    ['last_update_at', data.last_update_at],
+    ['last_quote_at', data.last_quote_at],
+    ['quote_timestamp', data.quote_timestamp],
+    ['updated_at', data.updated_at]
+  ];
+
+  const isWebSocketPriceTick =
+    data.event === 'price' &&
+    data.open === undefined &&
+    data.high === undefined &&
+    data.low === undefined &&
+    data.close === undefined &&
+    data.previous_close === undefined;
+
+  if (isWebSocketPriceTick) {
+    quoteUpdateFields.push(['timestamp', data.timestamp]);
   }
-  if (quoteTimestampMs === null && data.datetime) {
-    let dtStr = String(data.datetime).trim();
-    if (dtStr.includes(' ') && !dtStr.includes('T')) {
-      dtStr = dtStr.replace(' ', 'T');
-    }
-    if (!dtStr.endsWith('Z') && !/[+-]\d{2}:?\d{2}$/.test(dtStr)) {
-      dtStr += 'Z';
-    }
-    const parsedDt = Date.parse(dtStr);
-    if (Number.isFinite(parsedDt)) {
-      quoteTimestampMs = parsedDt;
+
+  let quoteTimestampMs: number | null = null;
+  let quoteTimestampSource: string | null = null;
+  let sawMalformedQuoteUpdateField: string | null = null;
+
+  for (const [fieldName, rawVal] of quoteUpdateFields) {
+    if (rawVal !== undefined && rawVal !== null && String(rawVal).trim() !== '') {
+      const normalizedMs = normalizeProviderTimestampMs(rawVal);
+      if (normalizedMs !== null) {
+        quoteTimestampMs = normalizedMs;
+        quoteTimestampSource = fieldName;
+        break;
+      }
+      sawMalformedQuoteUpdateField = fieldName;
+      break;
     }
   }
 
-  if (quoteTimestampMs === null || !Number.isFinite(quoteTimestampMs)) {
+  if (sawMalformedQuoteUpdateField) {
     return {
       available: false,
       symbol: canonical,
       bid,
       ask,
       quoteTimestampMs: null,
+      quoteTimestampSource: sawMalformedQuoteUpdateField,
       source: 'Twelve Data /quote',
       errorType: 'INVALID_QUOTE',
-      reason: 'Live quote missing reliable timestamp.'
+      reason: `Provider quote-update timestamp (${sawMalformedQuoteUpdateField}) has invalid format.`
+    };
+  }
+
+  if (quoteTimestampMs === null || !Number.isFinite(quoteTimestampMs)) {
+    const hasOnlyIntervalTs =
+      data.timestamp !== undefined || data.datetime !== undefined;
+    return {
+      available: false,
+      symbol: canonical,
+      bid,
+      ask,
+      quoteTimestampMs: null,
+      quoteTimestampSource: null,
+      source: 'Twelve Data /quote',
+      errorType: 'INVALID_QUOTE',
+      reason: hasOnlyIntervalTs
+        ? 'Provider quote omitted verified quote-update timestamp (candle/interval timestamp alone cannot establish live quote freshness).'
+        : 'Live quote missing verified quote-update timestamp.'
     };
   }
 
   const ageMs = nowMs - quoteTimestampMs;
-  if (ageMs > maxQuoteAgeMs || ageMs < -60_000) {
+  if (ageMs < -maxFutureSkewMs) {
     return {
       available: false,
       symbol: canonical,
       bid,
       ask,
       quoteTimestampMs,
+      quoteTimestampSource,
+      source: 'Twelve Data /quote',
+      errorType: 'INVALID_QUOTE',
+      reason: `Live quote timestamp (${quoteTimestampSource}) is future-dated by ${Math.round((-ageMs) / 1000)}s.`
+    };
+  }
+
+  if (ageMs > maxQuoteAgeMs) {
+    return {
+      available: false,
+      symbol: canonical,
+      bid,
+      ask,
+      quoteTimestampMs,
+      quoteTimestampSource,
       source: 'Twelve Data /quote',
       errorType: 'STALE_QUOTE',
-      reason: `Live quote timestamp is stale (age: ${Math.round(ageMs / 1000)}s, limit: ${Math.round(maxQuoteAgeMs / 1000)}s).`
+      reason: `Live quote timestamp (${quoteTimestampSource}) is stale (age: ${Math.round(ageMs / 1000)}s > ${Math.round(maxQuoteAgeMs / 1000)}s limit).`
     };
   }
 
@@ -1413,6 +1519,7 @@ export function parseTwelveDataQuotePayload(
     bid,
     ask,
     quoteTimestampMs,
+    quoteTimestampSource,
     source: 'Twelve Data /quote',
     fromCache: false
   };
