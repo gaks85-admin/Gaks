@@ -7,10 +7,14 @@ import { toCanonicalSymbol, toDisplaySymbol, normalizeSymbol } from '../lib/mark
 import { parseUserStrategy } from "./lib/strategy-parser";
 import { compileStrategy } from './lib/strategy-compiler';
 import {
+  encodeAccountTypeWithSpread,
   formatSpreadNumber,
   normalizeSpreadProtectionSettings,
   validateSpreadProtectionSettingsInput
 } from './lib/spread-units';
+import {
+  saveTradingPreferencesRemote
+} from './lib/preferences-persistence';
 
 import Auth, { AuthSkeleton } from './components/Auth';
 import ResetPassword from './components/ResetPassword';
@@ -279,6 +283,9 @@ export default function App() {
   const [highSpreadProtectionEnabled, setHighSpreadProtectionEnabled] = useState<boolean>(false);
   const [maxSpreadPips, setMaxSpreadPips] = useState<string>('2.0');
   const [symbolSpreadLimits, setSymbolSpreadLimits] = useState<Record<string, number>>({});
+  const [isSavingPrefs, setIsSavingPrefs] = useState<boolean>(false);
+  const [prefsSaveStatus, setPrefsSaveStatus] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
+  const isSavingPrefsRef = useRef<boolean>(false);
 
   // Prop Firm Form States
   const [propFirmName, setPropFirmName] = useState('');
@@ -1129,17 +1136,17 @@ export default function App() {
           
         if (error) {
           console.error("Error saving strategy to Supabase:", error.message);
-          triggerNotification("Saved locally. Supabase sync failed.", "info");
+          triggerNotification(`Saved locally. Remote save failed: ${error.message}`, "error");
         } else {
           triggerNotification("Strategy playbook saved & synchronized successfully!");
           syncStrategySummary(serialized, session.user.id);
         }
       } catch (err: any) {
         console.error("Exception saving strategy to Supabase:", err);
-        triggerNotification("Saved locally.", "info");
+        triggerNotification(`Saved locally. Remote save failed: ${err?.message || 'Unexpected error'}`, "error");
       }
     } else {
-      triggerNotification("Strategy playbook saved successfully!");
+      triggerNotification("Not signed in. Strategy saved locally only.", "info");
     }
   };
 
@@ -1382,6 +1389,125 @@ export default function App() {
     }
   };
 
+  const syncPrefsStateAndLocalStorage = (data: any) => {
+    if (!data) return;
+
+    const capVal = data.capital || '$1,000';
+    const customCapVal = data.custom_capital || '';
+    const riskVal = data.preferred_risk || '1%';
+    const rrVal = data.risk_reward || '1:2';
+
+    const rawAccountType = data.account_type ? String(data.account_type) : '';
+    let accountVal: 'personal' | 'prop' | null = null;
+    if (rawAccountType) {
+      accountVal = rawAccountType.startsWith('prop') ? 'prop' : 'personal';
+    }
+
+    let maxDailyVal = data.max_daily_loss;
+    if (rawAccountType && rawAccountType.includes('|MAXLOSS:')) {
+      const mlMatch = rawAccountType.match(/\|MAXLOSS:([0-9.]+)/);
+      if (mlMatch) maxDailyVal = `${mlMatch[1]}`;
+    }
+    if (!maxDailyVal) maxDailyVal = localStorage.getItem('gaks_max_daily_loss') || '$100';
+
+    let modeVal: 'AUTO_RISK' | 'FIXED_LOT' = 'AUTO_RISK';
+    if (
+      data.position_mode === 'FIXED_LOT' ||
+      data.position_size_mode === 'FIXED_LOT' ||
+      rawAccountType.includes('MODE:FIXED_LOT')
+    ) {
+      modeVal = 'FIXED_LOT';
+    }
+
+    let amVal: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY' = 'HYBRID';
+    const amMatch = rawAccountType.match(/ANALYSIS:([^|]+)/);
+    if (amMatch) {
+      const parsed = amMatch[1];
+      if (parsed === 'HYBRID' || parsed === 'RULE_ONLY' || parsed === 'AI_ONLY') amVal = parsed as any;
+    }
+    setAnalysisMode(amVal);
+
+    let lotVal = data.preferred_lot_size || data.fixed_lot_size || data.custom_lot_size;
+    if (!lotVal && rawAccountType.includes('|LOT:')) {
+      const match = rawAccountType.match(/\|LOT:([0-9.]+)/);
+      if (match) lotVal = match[1];
+    }
+    if (!lotVal) lotVal = '0.01';
+
+    const sessionsVal = Array.isArray(data.preferred_sessions)
+      ? data.preferred_sessions
+      : ['London', 'New York', 'Tokyo'];
+    const timeframesVal = Array.isArray(data.preferred_timeframes)
+      ? data.preferred_timeframes
+      : ['M15', 'H1'];
+    const newsRestVal = data.news_restriction_enabled ?? false;
+    const newsBeforeVal =
+      data.news_buffer_before_minutes !== null && data.news_buffer_before_minutes !== undefined
+        ? String(data.news_buffer_before_minutes)
+        : '30';
+    const newsAfterVal =
+      data.news_buffer_after_minutes !== null && data.news_buffer_after_minutes !== undefined
+        ? String(data.news_buffer_after_minutes)
+        : '30';
+
+    const spreadSettings = normalizeSpreadProtectionSettings(data);
+    const spreadMaxStr = formatSpreadNumber(spreadSettings.defaultMaxSpread);
+
+    setCapital(capVal);
+    setCustomCapital(customCapVal);
+    setPreferredRisk(riskVal);
+    setMaxDailyLoss(String(maxDailyVal));
+    setRiskReward(rrVal);
+    setAccountType(accountVal);
+    setPositionMode(modeVal);
+    setFixedLotSize(String(lotVal));
+    setPersonalNewsRestriction(Boolean(newsRestVal));
+    setPersonalNewsBufferBefore(newsBeforeVal);
+    setPersonalNewsBufferAfter(newsAfterVal);
+    setHighSpreadProtectionEnabled(spreadSettings.enabled);
+    setMaxSpreadPips(spreadMaxStr);
+    setSymbolSpreadLimits(spreadSettings.symbolSpreadLimits);
+    setPreferredSessions(sessionsVal);
+    setPreferredTimeframes(timeframesVal);
+
+    setInitialPrefs({
+      capital: capVal,
+      customCapital: customCapVal,
+      preferredRisk: riskVal,
+      maxDailyLoss: String(maxDailyVal),
+      riskReward: rrVal,
+      accountType: accountVal,
+      positionMode: modeVal,
+      fixedLotSize: String(lotVal),
+      analysisMode: amVal,
+      preferredSessions: sessionsVal,
+      preferredTimeframes: timeframesVal,
+      personalNewsRestriction: Boolean(newsRestVal),
+      personalNewsBufferBefore: newsBeforeVal,
+      personalNewsBufferAfter: newsAfterVal,
+      highSpreadProtectionEnabled: spreadSettings.enabled,
+      maxSpreadPips: spreadMaxStr,
+      symbolSpreadLimits: spreadSettings.symbolSpreadLimits
+    });
+
+    localStorage.setItem('gaks_capital', capVal);
+    localStorage.setItem('gaks_custom_capital', customCapVal);
+    localStorage.setItem('gaks_preferred_risk', riskVal);
+    localStorage.setItem('gaks_max_daily_loss', String(maxDailyVal));
+    localStorage.setItem('gaks_risk_reward', rrVal);
+    if (accountVal) localStorage.setItem('gaks_account_type', accountVal);
+    localStorage.setItem('gaks_position_mode', modeVal);
+    localStorage.setItem('gaks_fixed_lot_size', String(lotVal));
+    localStorage.setItem('gaks_personal_news_restriction', String(Boolean(newsRestVal)));
+    localStorage.setItem('gaks_personal_news_buffer_before', newsBeforeVal);
+    localStorage.setItem('gaks_personal_news_buffer_after', newsAfterVal);
+    localStorage.setItem('gaks_high_spread_protection_enabled', String(spreadSettings.enabled));
+    localStorage.setItem('gaks_max_spread_pips', spreadMaxStr);
+    localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(spreadSettings.symbolSpreadLimits));
+    localStorage.setItem('gaks_sessions', JSON.stringify(sessionsVal));
+    localStorage.setItem('gaks_timeframes', JSON.stringify(timeframesVal));
+  };
+
   const loadTradingPreferences = async (userId: string) => {
     try {
       const { data, error } = await supabase
@@ -1398,6 +1524,7 @@ export default function App() {
       if (data) {
         if (data.strategy_text) {
           setStrategyText(data.strategy_text);
+          localStorage.setItem('gaks_strategy_text', data.strategy_text);
           const parsed = parseStrategyText(data.strategy_text);
           setStrategies(parsed.strategies);
           setActiveStrategyId(parsed.activeId);
@@ -1408,113 +1535,14 @@ export default function App() {
             setLastSavedStrategyText(activeStrat.text);
           }
         }
-        const capVal = data.capital || '$1,000';
-        const customCapVal = data.custom_capital || '';
-        const riskVal = data.preferred_risk || '1%';
-        const rrVal = data.risk_reward || '1:2';
-        
-        const rawAccountType = data.account_type;
-        let accountVal: 'personal' | 'prop' | null = null;
-        
-        if (rawAccountType) {
-          const rawStr = String(rawAccountType);
-          accountVal = rawStr.startsWith('prop') ? 'prop' : 'personal';
-        }
 
-        let maxDailyVal = data.max_daily_loss;
-        if (rawAccountType && String(rawAccountType).includes('|MAXLOSS:')) {
-          const mlMatch = String(rawAccountType).match(/\|MAXLOSS:([0-9.]+)/);
-          if (mlMatch) maxDailyVal = `${mlMatch[1]}`;
-        }
-        if (!maxDailyVal) maxDailyVal = localStorage.getItem('gaks_max_daily_loss') || '$100';
-
-        let modeVal: 'AUTO_RISK' | 'FIXED_LOT' = 'AUTO_RISK';
-        if (data.position_mode === 'FIXED_LOT' || data.position_size_mode === 'FIXED_LOT' || rawAccountType.includes('MODE:FIXED_LOT')) {
-          modeVal = 'FIXED_LOT';
-        }
-
-        let amVal: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY' = 'HYBRID';
-        const amMatch = rawAccountType.match(/ANALYSIS:([^|]+)/);
-        if (amMatch) {
-          const parsed = amMatch[1];
-          if (parsed === 'HYBRID' || parsed === 'RULE_ONLY' || parsed === 'AI_ONLY') amVal = parsed as any;
-        }
-        setAnalysisMode(amVal);
-
-        let lotVal = data.preferred_lot_size || data.fixed_lot_size || data.custom_lot_size;
-        if (!lotVal && rawAccountType.includes('|LOT:')) {
-          const match = rawAccountType.match(/\|LOT:([0-9.]+)/);
-          if (match) lotVal = match[1];
-        }
-        if (!lotVal) lotVal = '0.01';
-
-        const sessionsVal = data.preferred_sessions || ['London', 'New York', 'Tokyo'];
-        const timeframesVal = data.preferred_timeframes || ['M15', 'H1'];
-        const newsRestVal = data.news_restriction_enabled ?? false;
-        const newsBeforeVal = data.news_buffer_before_minutes !== null && data.news_buffer_before_minutes !== undefined ? String(data.news_buffer_before_minutes) : '30';
-        const newsAfterVal = data.news_buffer_after_minutes !== null && data.news_buffer_after_minutes !== undefined ? String(data.news_buffer_after_minutes) : '30';
-
-        const spreadSettings = normalizeSpreadProtectionSettings(data);
-        const spreadMaxStr = formatSpreadNumber(spreadSettings.defaultMaxSpread);
-
-        setCapital(capVal);
-        setCustomCapital(customCapVal);
-        setPreferredRisk(riskVal);
-        setMaxDailyLoss(String(maxDailyVal));
-        setRiskReward(rrVal);
-        setAccountType(accountVal);
-        setPositionMode(modeVal);
-        setFixedLotSize(String(lotVal));
-        setPersonalNewsRestriction(Boolean(newsRestVal));
-        setPersonalNewsBufferBefore(newsBeforeVal);
-        setPersonalNewsBufferAfter(newsAfterVal);
-        setHighSpreadProtectionEnabled(spreadSettings.enabled);
-        setMaxSpreadPips(spreadMaxStr);
-        setSymbolSpreadLimits(spreadSettings.symbolSpreadLimits);
-        if (data.preferred_sessions) setPreferredSessions(data.preferred_sessions);
-        if (data.preferred_timeframes) setPreferredTimeframes(data.preferred_timeframes);
+        syncPrefsStateAndLocalStorage(data);
+        setPrefsSaveStatus(null);
 
         const pfData = await getPropFirmSettings(supabase, userId);
         if (pfData) {
           applyPropFirmSettings(pfData);
         }
-
-        setInitialPrefs({
-          capital: capVal,
-          customCapital: customCapVal,
-          preferredRisk: riskVal,
-          maxDailyLoss: String(maxDailyVal),
-          riskReward: rrVal,
-          accountType: accountVal,
-          positionMode: modeVal,
-          fixedLotSize: String(lotVal),
-          analysisMode: amVal,
-          preferredSessions: sessionsVal,
-          preferredTimeframes: timeframesVal,
-          personalNewsRestriction: Boolean(newsRestVal),
-          personalNewsBufferBefore: newsBeforeVal,
-          personalNewsBufferAfter: newsAfterVal,
-          highSpreadProtectionEnabled: spreadSettings.enabled,
-          maxSpreadPips: spreadMaxStr,
-          symbolSpreadLimits: spreadSettings.symbolSpreadLimits
-        });
-
-        localStorage.setItem('gaks_capital', capVal);
-        localStorage.setItem('gaks_custom_capital', customCapVal);
-        localStorage.setItem('gaks_preferred_risk', riskVal);
-        localStorage.setItem('gaks_max_daily_loss', String(maxDailyVal));
-        localStorage.setItem('gaks_risk_reward', rrVal);
-        localStorage.setItem('gaks_account_type', accountVal);
-        localStorage.setItem('gaks_position_mode', modeVal);
-        localStorage.setItem('gaks_fixed_lot_size', String(lotVal));
-        localStorage.setItem('gaks_personal_news_restriction', String(Boolean(newsRestVal)));
-        localStorage.setItem('gaks_personal_news_buffer_before', newsBeforeVal);
-        localStorage.setItem('gaks_personal_news_buffer_after', newsAfterVal);
-        localStorage.setItem('gaks_high_spread_protection_enabled', String(spreadSettings.enabled));
-        localStorage.setItem('gaks_max_spread_pips', spreadMaxStr);
-        localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(spreadSettings.symbolSpreadLimits));
-        localStorage.setItem('gaks_sessions', JSON.stringify(sessionsVal));
-        localStorage.setItem('gaks_timeframes', JSON.stringify(timeframesVal));
       }
     } catch (err: any) {
       console.error("Exception loading trading preferences:", err);
@@ -1877,16 +1905,20 @@ export default function App() {
       triggerNotification("Synchronizing local setup with Gaks AI...", "info");
       
       // Save playbooks & preferences to Supabase first so the backend validation doesn't fail on stale cache
-      const encodedAccountType = accountType ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}` : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
+      const baseAccountTypeStr = accountType
+        ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`
+        : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
       const spreadSyncValidation = validateSpreadProtectionSettingsInput({
         high_spread_protection_enabled: highSpreadProtectionEnabled,
         max_spread_pips: Number(maxSpreadPips),
         symbol_spread_limits: symbolSpreadLimits
       });
-      const { error: playbookErr } = await supabase
-        .from('trading_preferences')
-        .upsert({
-          user_id: session.user.id,
+      const encodedAccountType = spreadSyncValidation.valid && spreadSyncValidation.normalized
+        ? encodeAccountTypeWithSpread(baseAccountTypeStr, spreadSyncValidation.normalized)
+        : baseAccountTypeStr;
+      const syncPreRes = await saveTradingPreferencesRemote(supabase, {
+        userId: session.user.id,
+        payload: {
           strategy_text: strategyText,
           capital: capital,
           custom_capital: customCapital,
@@ -1898,14 +1930,15 @@ export default function App() {
           news_restriction_enabled: personalNewsRestriction,
           news_buffer_before_minutes: parseInt(personalNewsBufferBefore, 10) || 30,
           news_buffer_after_minutes: parseInt(personalNewsBufferAfter, 10) || 30,
-          ...(spreadSyncValidation.valid && spreadSyncValidation.normalized
-            ? spreadSyncValidation.normalized
-            : {}),
           updated_at: new Date().toISOString()
-        }, { onConflict: 'user_id' });
+        },
+        spreadSettings: spreadSyncValidation.valid && spreadSyncValidation.normalized
+          ? spreadSyncValidation.normalized
+          : undefined
+      });
 
-      if (playbookErr) {
-        console.warn("Could not auto-sync trading preferences to Supabase:", playbookErr.message);
+      if (!syncPreRes.success) {
+        console.warn("Could not auto-sync trading preferences to Supabase:", syncPreRes.errorMessage);
       }
 
       console.log(`[WATCHER LIFECYCLE] Frontend payload sent to backend for ${targetSymbol} / ${targetTimeframe}`);
@@ -2055,62 +2088,116 @@ export default function App() {
     }
   }, [session]);
 
+  const persistLocalPreferencesBackup = (
+    normalizedSpreadPayload: {
+      high_spread_protection_enabled: boolean;
+      max_spread_pips: number;
+      symbol_spread_limits: Record<string, number>;
+    },
+    normalizedSpreadMaxStr: string
+  ) => {
+    localStorage.setItem('gaks_capital', capital);
+    localStorage.setItem('gaks_custom_capital', customCapital);
+    localStorage.setItem('gaks_preferred_risk', preferredRisk);
+    localStorage.setItem('gaks_max_daily_loss', maxDailyLoss);
+    localStorage.setItem('gaks_risk_reward', riskReward);
+    if (accountType) localStorage.setItem('gaks_account_type', accountType);
+    localStorage.setItem('gaks_position_mode', positionMode);
+    localStorage.setItem('gaks_fixed_lot_size', fixedLotSize);
+    localStorage.setItem('gaks_personal_news_restriction', String(personalNewsRestriction));
+    localStorage.setItem('gaks_personal_news_buffer_before', personalNewsBufferBefore);
+    localStorage.setItem('gaks_personal_news_buffer_after', personalNewsBufferAfter);
+    localStorage.setItem('gaks_high_spread_protection_enabled', String(normalizedSpreadPayload.high_spread_protection_enabled));
+    localStorage.setItem('gaks_max_spread_pips', normalizedSpreadMaxStr);
+    localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(normalizedSpreadPayload.symbol_spread_limits));
+    localStorage.setItem('gaks_sessions', JSON.stringify(preferredSessions));
+    localStorage.setItem('gaks_timeframes', JSON.stringify(preferredTimeframes));
+  };
+
+  useEffect(() => {
+    if (isPrefsDirty && prefsSaveStatus?.type === 'success') {
+      setPrefsSaveStatus(null);
+    }
+  }, [isPrefsDirty, prefsSaveStatus?.type]);
+
   const savePreferences = async () => {
+    if (isSavingPrefsRef.current) return;
+
     // Client-side validation
     if (positionMode === 'FIXED_LOT') {
       const parsedLot = parseFloat(fixedLotSize);
       if (isNaN(parsedLot) || parsedLot <= 0) {
-        triggerNotification("Please enter a valid fixed lot size greater than 0.", "info");
+        const msg = "Please enter a valid fixed lot size greater than 0.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
     }
     if (capital === 'Custom') {
       const parsedCustomCap = parseFloat(customCapital.replace(/[^0-9.]/g, ''));
       if (isNaN(parsedCustomCap) || parsedCustomCap <= 0) {
-        triggerNotification("Please enter a valid custom account capital.", "info");
+        const msg = "Please enter a valid custom account capital.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
     }
     if (accountType === 'prop') {
       if (!propFirmName.trim()) {
-        triggerNotification("Please enter a Prop Firm Name.", "info");
+        const msg = "Please enter a Prop Firm Name.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       if (!propFirmAccountPhase.trim()) {
-        triggerNotification("Please enter an Account Phase.", "info");
+        const msg = "Please enter an Account Phase.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       const parsedSize = parseFloat(propFirmAccountSize);
       if (isNaN(parsedSize) || parsedSize <= 0) {
-        triggerNotification("Please enter a valid Account Size greater than 0.", "info");
+        const msg = "Please enter a valid Account Size greater than 0.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       const parsedDailyLoss = parseFloat(propFirmDailyLossLimit);
       if (isNaN(parsedDailyLoss) || parsedDailyLoss < 0) {
-        triggerNotification("Please enter a valid Daily Loss Limit (>= 0).", "info");
+        const msg = "Please enter a valid Daily Loss Limit (>= 0).";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       const parsedDrawdown = parseFloat(propFirmMaxDrawdown);
       if (isNaN(parsedDrawdown) || parsedDrawdown < 0) {
-        triggerNotification("Please enter a valid Maximum Drawdown (>= 0).", "info");
+        const msg = "Please enter a valid Maximum Drawdown (>= 0).";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       const parsedRisk = parseFloat(propFirmRiskPerTrade);
       if (isNaN(parsedRisk) || parsedRisk <= 0) {
-        triggerNotification("Please enter a valid Risk Per Trade greater than 0.", "info");
+        const msg = "Please enter a valid Risk Per Trade greater than 0.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       if (propFirmProfitTarget) {
         const parsedTarget = parseFloat(propFirmProfitTarget);
         if (isNaN(parsedTarget) || parsedTarget < 0) {
-          triggerNotification("Please enter a valid Profit Target (>= 0).", "info");
+          const msg = "Please enter a valid Profit Target (>= 0).";
+          setPrefsSaveStatus({ type: 'error', message: msg });
+          triggerNotification(msg, "error");
           return;
         }
       }
       if (propFirmMaxTradesPerDay) {
         const parsedMaxTrades = parseInt(propFirmMaxTradesPerDay, 10);
         if (isNaN(parsedMaxTrades) || parsedMaxTrades < 0) {
-          triggerNotification("Please enter a valid Maximum Trades Per Day (>= 0).", "info");
+          const msg = "Please enter a valid Maximum Trades Per Day (>= 0).";
+          setPrefsSaveStatus({ type: 'error', message: msg });
+          triggerNotification(msg, "error");
           return;
         }
       }
@@ -2119,7 +2206,9 @@ export default function App() {
     // Validate Personal News Protection values
     if (accountType === 'personal' || accountType === null) {
       if (typeof personalNewsRestriction !== 'boolean') {
-        triggerNotification("Invalid news restriction configuration.", "info");
+        const msg = "Invalid news restriction configuration.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
       const beforeNum = Number(personalNewsBufferBefore);
@@ -2131,7 +2220,9 @@ export default function App() {
         beforeNum < 0 ||
         beforeNum > 1440
       ) {
-        triggerNotification("News Buffer Before must be an integer between 0 and 1440 minutes.", "info");
+        const msg = "News Buffer Before must be an integer between 0 and 1440 minutes.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
 
@@ -2141,7 +2232,9 @@ export default function App() {
         afterNum < 0 ||
         afterNum > 1440
       ) {
-        triggerNotification("News Buffer After must be an integer between 0 and 1440 minutes.", "info");
+        const msg = "News Buffer After must be an integer between 0 and 1440 minutes.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
         return;
       }
     }
@@ -2152,151 +2245,116 @@ export default function App() {
       symbol_spread_limits: symbolSpreadLimits
     });
     if (!spreadValidation.valid || !spreadValidation.normalized) {
-      triggerNotification(spreadValidation.error || "Please enter a valid spread threshold.", "info");
+      const msg = spreadValidation.error || "Please enter a valid spread threshold.";
+      setPrefsSaveStatus({ type: 'error', message: msg });
+      triggerNotification(msg, "error");
       return;
     }
+
     const normalizedSpreadPayload = spreadValidation.normalized;
     const normalizedSpreadMaxStr = formatSpreadNumber(normalizedSpreadPayload.max_spread_pips);
 
-    const encodedAccountType = accountType ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}` : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
-    
-    if (session?.user) {
-      try {
-        const beforeMinutesVal = parseInt(personalNewsBufferBefore, 10);
-        const afterMinutesVal = parseInt(personalNewsBufferAfter, 10);
+    const baseAccountType = accountType
+      ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`
+      : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
+    const encodedAccountType = encodeAccountTypeWithSpread(baseAccountType, normalizedSpreadPayload);
 
-        const payload = {
-          user_id: session.user.id,
-          capital: capital,
-          custom_capital: customCapital,
-          preferred_risk: preferredRisk,
-          risk_reward: riskReward,
-          account_type: encodedAccountType,
-          preferred_sessions: preferredSessions,
-          preferred_timeframes: preferredTimeframes,
-          strategy_text: strategyText,
-          news_restriction_enabled: personalNewsRestriction,
-          news_buffer_before_minutes: Number.isFinite(beforeMinutesVal) && beforeMinutesVal >= 0 && beforeMinutesVal <= 1440 ? beforeMinutesVal : 30,
-          news_buffer_after_minutes: Number.isFinite(afterMinutesVal) && afterMinutesVal >= 0 && afterMinutesVal <= 1440 ? afterMinutesVal : 30,
-          high_spread_protection_enabled: normalizedSpreadPayload.high_spread_protection_enabled,
-          max_spread_pips: normalizedSpreadPayload.max_spread_pips,
-          symbol_spread_limits: normalizedSpreadPayload.symbol_spread_limits,
-          updated_at: new Date().toISOString()
+    isSavingPrefsRef.current = true;
+    setIsSavingPrefs(true);
+    setPrefsSaveStatus(null);
+
+    try {
+      // Preserve a local backup so user edits are never lost if remote write fails
+      persistLocalPreferencesBackup(normalizedSpreadPayload, normalizedSpreadMaxStr);
+
+      let activeSession = session;
+      if (!activeSession?.user?.id) {
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          activeSession = sessionData?.session || null;
+        } catch {
+          activeSession = null;
+        }
+      }
+
+      if (!activeSession?.user?.id) {
+        const authMsg = "Not signed in. Local copy retained — please sign in to save preferences to the remote server.";
+        setPrefsSaveStatus({ type: 'error', message: authMsg });
+        triggerNotification(authMsg, "error");
+        return;
+      }
+
+      const userId = activeSession.user.id;
+      const beforeMinutesVal = parseInt(personalNewsBufferBefore, 10);
+      const afterMinutesVal = parseInt(personalNewsBufferAfter, 10);
+
+      const payload: Record<string, any> = {
+        user_id: userId,
+        capital: capital,
+        custom_capital: customCapital,
+        preferred_risk: preferredRisk,
+        risk_reward: riskReward,
+        account_type: encodedAccountType,
+        preferred_sessions: preferredSessions,
+        preferred_timeframes: preferredTimeframes,
+        news_restriction_enabled: personalNewsRestriction,
+        news_buffer_before_minutes: Number.isFinite(beforeMinutesVal) && beforeMinutesVal >= 0 && beforeMinutesVal <= 1440 ? beforeMinutesVal : 30,
+        news_buffer_after_minutes: Number.isFinite(afterMinutesVal) && afterMinutesVal >= 0 && afterMinutesVal <= 1440 ? afterMinutesVal : 30,
+        updated_at: new Date().toISOString()
+      };
+      if (strategyText && strategyText.trim()) {
+        payload.strategy_text = strategyText;
+      }
+
+      const remoteRes = await saveTradingPreferencesRemote(supabase, {
+        userId,
+        payload,
+        spreadSettings: normalizedSpreadPayload
+      });
+
+      if (!remoteRes.success || !remoteRes.data) {
+        const failMsg = remoteRes.errorMessage || "Could not save to remote server. Local copy retained.";
+        console.error(`[Preferences Sync]\nUser ID: ${userId}\nOperation: UPSERT\nStatus: FAILED\nError: ${failMsg}`);
+        // Retain local copy ONLY; do NOT reset initialPrefs so user can retry save
+        setPrefsSaveStatus({ type: 'error', message: failMsg });
+        triggerNotification(failMsg, "error");
+        return;
+      }
+
+      if (accountType === 'prop') {
+        const propPayload: Partial<PropFirmSettings> = {
+          firm_name: propFirmName.trim(),
+          account_phase: propFirmAccountPhase.trim(),
+          account_size: parseFloat(propFirmAccountSize) || 0,
+          profit_target: propFirmProfitTarget ? parseFloat(propFirmProfitTarget) : null,
+          profit_target_type: propFirmProfitTargetType,
+          daily_loss_limit: parseFloat(propFirmDailyLossLimit) || 0,
+          daily_loss_limit_type: propFirmDailyLossLimitType,
+          daily_loss_calculation_basis: propFirmDailyLossCalcBasis,
+          daily_reset_time: propFirmDailyResetTime.trim() || null,
+          daily_reset_timezone: propFirmDailyResetTimezone.trim() || null,
+          maximum_drawdown: parseFloat(propFirmMaxDrawdown) || 0,
+          drawdown_type: propFirmDrawdownType,
+          drawdown_calculation_basis: propFirmDrawdownCalcBasis,
+          risk_per_trade: parseFloat(propFirmRiskPerTrade) || 0,
+          risk_per_trade_type: propFirmRiskPerTradeType,
+          maximum_trades_per_day: propFirmMaxTradesPerDay ? parseInt(propFirmMaxTradesPerDay, 10) : null,
+          news_restriction_enabled: propFirmNewsRestriction,
+          news_buffer_before_minutes: parseInt(propFirmNewsBufferBefore, 10) || 5,
+          news_buffer_after_minutes: parseInt(propFirmNewsBufferAfter, 10) || 5,
         };
 
-        let syncSuccess = false;
-        let lastErrorMessage = '';
-        let isNetworkError = false;
-
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          try {
-            const { error } = await supabase
-              .from('trading_preferences')
-              .upsert(payload, { onConflict: 'user_id' });
-
-            if (error) {
-              lastErrorMessage = error.message;
-              console.warn(`[Preferences Sync Attempt ${attempt}] Database error:`, error.message);
-            } else {
-              syncSuccess = true;
-              break;
-            }
-          } catch (netErr: any) {
-            lastErrorMessage = netErr?.message || String(netErr);
-            isNetworkError = true;
-            console.warn(`[Preferences Sync Attempt ${attempt}] Network error:`, lastErrorMessage);
-            if (attempt < 2) {
-              await new Promise(r => setTimeout(r, 400));
-            }
-          }
+        const propRes = await savePropFirmSettings(supabase, userId, propPayload);
+        if (propRes.error) {
+          syncPrefsStateAndLocalStorage(remoteRes.data);
+          const propFailMsg = `Trading preferences synced, but Prop Firm settings failed: ${propRes.error?.message || propRes.error || 'Unknown database error'}`;
+          setPrefsSaveStatus({ type: 'error', message: propFailMsg });
+          triggerNotification(propFailMsg, "error");
+          return;
         }
-
-        // Also mirror spread settings through the server-validated spread-settings API route when online
-        if (syncSuccess && session?.access_token) {
-          fetch('/api/watcher/spread-settings', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${session.access_token}`
-            },
-            body: JSON.stringify(normalizedSpreadPayload)
-          }).catch(() => {});
-        }
-
-        // Persist locally in all cases so user settings are never lost
-        localStorage.setItem('gaks_capital', capital);
-        localStorage.setItem('gaks_custom_capital', customCapital);
-        localStorage.setItem('gaks_preferred_risk', preferredRisk);
-        localStorage.setItem('gaks_max_daily_loss', maxDailyLoss);
-        localStorage.setItem('gaks_risk_reward', riskReward);
-        localStorage.setItem('gaks_account_type', accountType);
-        localStorage.setItem('gaks_position_mode', positionMode);
-        localStorage.setItem('gaks_fixed_lot_size', fixedLotSize);
-        localStorage.setItem('gaks_personal_news_restriction', String(personalNewsRestriction));
-        localStorage.setItem('gaks_personal_news_buffer_before', personalNewsBufferBefore);
-        localStorage.setItem('gaks_personal_news_buffer_after', personalNewsBufferAfter);
-        localStorage.setItem('gaks_high_spread_protection_enabled', String(normalizedSpreadPayload.high_spread_protection_enabled));
-        localStorage.setItem('gaks_max_spread_pips', normalizedSpreadMaxStr);
-        localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(normalizedSpreadPayload.symbol_spread_limits));
-        localStorage.setItem('gaks_sessions', JSON.stringify(preferredSessions));
-        localStorage.setItem('gaks_timeframes', JSON.stringify(preferredTimeframes));
-
-        setMaxSpreadPips(normalizedSpreadMaxStr);
-        setSymbolSpreadLimits(normalizedSpreadPayload.symbol_spread_limits);
-
-        setInitialPrefs({
-          capital,
-          customCapital,
-          preferredRisk,
-          maxDailyLoss,
-          riskReward,
-          accountType,
-          positionMode,
-          fixedLotSize,
-          analysisMode,
-          preferredSessions,
-          preferredTimeframes,
-          personalNewsRestriction,
-          personalNewsBufferBefore,
-          personalNewsBufferAfter,
-          highSpreadProtectionEnabled: normalizedSpreadPayload.high_spread_protection_enabled,
-          maxSpreadPips: normalizedSpreadMaxStr,
-          symbolSpreadLimits: normalizedSpreadPayload.symbol_spread_limits
-        });
-
-        if (syncSuccess) {
-          console.log(`[Preferences Sync]\nUser ID: ${session.user.id}\nOperation: UPSERT\nStatus: SUCCESS`);
-          
-          if (accountType === 'prop') {
-            const propPayload: Partial<PropFirmSettings> = {
-              firm_name: propFirmName.trim(),
-              account_phase: propFirmAccountPhase.trim(),
-              account_size: parseFloat(propFirmAccountSize) || 0,
-              profit_target: propFirmProfitTarget ? parseFloat(propFirmProfitTarget) : null,
-              profit_target_type: propFirmProfitTargetType,
-              daily_loss_limit: parseFloat(propFirmDailyLossLimit) || 0,
-              daily_loss_limit_type: propFirmDailyLossLimitType,
-              daily_loss_calculation_basis: propFirmDailyLossCalcBasis,
-              daily_reset_time: propFirmDailyResetTime.trim() || null,
-              daily_reset_timezone: propFirmDailyResetTimezone.trim() || null,
-              maximum_drawdown: parseFloat(propFirmMaxDrawdown) || 0,
-              drawdown_type: propFirmDrawdownType,
-              drawdown_calculation_basis: propFirmDrawdownCalcBasis,
-              risk_per_trade: parseFloat(propFirmRiskPerTrade) || 0,
-              risk_per_trade_type: propFirmRiskPerTradeType,
-              maximum_trades_per_day: propFirmMaxTradesPerDay ? parseInt(propFirmMaxTradesPerDay, 10) : null,
-              news_restriction_enabled: propFirmNewsRestriction,
-              news_buffer_before_minutes: parseInt(propFirmNewsBufferBefore, 10) || 5,
-              news_buffer_after_minutes: parseInt(propFirmNewsBufferAfter, 10) || 5,
-            };
-
-            const propRes = await savePropFirmSettings(supabase, session.user.id, propPayload);
-            if (propRes.error) {
-              triggerNotification(`Preferences saved, but Prop Firm settings failed: ${propRes.error || 'Unknown error'}`, "info");
-              return;
-            }
-          }
-
+        if (propRes.data) {
+          applyPropFirmSettings(propRes.data);
+        } else {
           setInitialPropFirmPrefs({
             propFirmName,
             propFirmAccountPhase,
@@ -2318,81 +2376,23 @@ export default function App() {
             propFirmNewsBufferBefore,
             propFirmNewsBufferAfter
           });
-
-          triggerNotification("Preferences saved.");
-        } else {
-          if (isNetworkError) {
-            console.warn(`[Preferences Sync]\nUser ID: ${session.user.id}\nOperation: UPSERT\nStatus: OFFLINE_CACHED\nNote: Saved to local storage.`);
-            triggerNotification("Preferences saved locally (offline).", "info");
-          } else {
-            console.error(`[Preferences Sync]\nUser ID: ${session.user.id}\nOperation: UPSERT\nStatus: FAILED\nError: ${lastErrorMessage}`);
-            triggerNotification("Could not save to remote server. Saved locally.", "info");
-          }
         }
-      } catch (err: any) {
-        console.error(`[Preferences Sync]\nUser ID: ${session.user.id}\nOperation: UPSERT\nStatus: FAILED\nError: ${err?.message || err}`);
-        triggerNotification("Preferences saved locally.", "info");
       }
-    } else {
-      setMaxSpreadPips(normalizedSpreadMaxStr);
-      setSymbolSpreadLimits(normalizedSpreadPayload.symbol_spread_limits);
 
-      setInitialPrefs({
-        capital,
-        customCapital,
-        preferredRisk,
-        maxDailyLoss,
-        riskReward,
-        accountType,
-        positionMode,
-        fixedLotSize,
-        analysisMode,
-        preferredSessions,
-        preferredTimeframes,
-        personalNewsRestriction,
-        personalNewsBufferBefore,
-        personalNewsBufferAfter,
-        highSpreadProtectionEnabled: normalizedSpreadPayload.high_spread_protection_enabled,
-        maxSpreadPips: normalizedSpreadMaxStr,
-        symbolSpreadLimits: normalizedSpreadPayload.symbol_spread_limits
-      });
+      // Synchronize React state, localStorage, and baseline dirty snapshot with the confirmed remote row
+      syncPrefsStateAndLocalStorage(remoteRes.data);
+      console.log(`[Preferences Sync]\nUser ID: ${userId}\nOperation: UPSERT\nStatus: SUCCESS`);
 
-      setInitialPropFirmPrefs({
-        propFirmName,
-        propFirmAccountPhase,
-        propFirmAccountSize,
-        propFirmProfitTarget,
-        propFirmProfitTargetType,
-        propFirmDailyLossLimit,
-        propFirmDailyLossLimitType,
-        propFirmDailyLossCalcBasis,
-        propFirmDailyResetTime,
-        propFirmDailyResetTimezone,
-        propFirmMaxDrawdown,
-        propFirmDrawdownType,
-        propFirmDrawdownCalcBasis,
-        propFirmRiskPerTrade,
-        propFirmRiskPerTradeType,
-        propFirmMaxTradesPerDay,
-        propFirmNewsRestriction,
-        propFirmNewsBufferBefore,
-        propFirmNewsBufferAfter
-      });
-
-      localStorage.setItem('gaks_capital', capital);
-      localStorage.setItem('gaks_custom_capital', customCapital);
-      localStorage.setItem('gaks_preferred_risk', preferredRisk);
-      localStorage.setItem('gaks_risk_reward', riskReward);
-      localStorage.setItem('gaks_account_type', accountType);
-      localStorage.setItem('gaks_position_mode', positionMode);
-      localStorage.setItem('gaks_fixed_lot_size', fixedLotSize);
-      localStorage.setItem('gaks_high_spread_protection_enabled', String(normalizedSpreadPayload.high_spread_protection_enabled));
-      localStorage.setItem('gaks_max_spread_pips', normalizedSpreadMaxStr);
-      localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(normalizedSpreadPayload.symbol_spread_limits));
-      localStorage.setItem('gaks_sessions', JSON.stringify(preferredSessions));
-      localStorage.setItem('gaks_timeframes', JSON.stringify(preferredTimeframes));
-
-      triggerNotification("Preferences saved.");
+      setPrefsSaveStatus({ type: 'success', message: "Preferences saved successfully" });
+      triggerNotification("Preferences saved successfully", "success");
+    } catch (err: any) {
+      const errMsg = `Could not save to remote server (local copy retained): ${err?.message || 'Unexpected error'}`;
+      console.error(`[Preferences Sync]\nOperation: UPSERT\nStatus: FAILED\nError: ${err?.message || err}`);
+      setPrefsSaveStatus({ type: 'error', message: errMsg });
+      triggerNotification(errMsg, "error");
+    } finally {
+      isSavingPrefsRef.current = false;
+      setIsSavingPrefs(false);
     }
   };
 
@@ -2673,8 +2673,18 @@ export default function App() {
         {/* Global Floating Toast Notification */}
         {showNotification && (
           <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-sm px-4 py-3 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-2.5 shadow-xl animate-bounce">
-            <div className={`p-1 rounded-full ${showNotification.type === 'success' ? 'bg-zinc-800 text-zinc-200' : 'bg-blue-500/10 text-blue-400'}`}>
-              <Check className="w-4 h-4 stroke-[2.5]" />
+            <div className={`p-1 rounded-full ${
+              showNotification.type === 'success'
+                ? 'bg-emerald-500/20 text-emerald-400'
+                : showNotification.type === 'error'
+                ? 'bg-red-500/20 text-red-400'
+                : 'bg-blue-500/10 text-blue-400'
+            }`}>
+              {showNotification.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 stroke-[2.5]" />
+              ) : (
+                <Check className="w-4 h-4 stroke-[2.5]" />
+              )}
             </div>
             <span className="text-xs font-normal text-zinc-200">{showNotification.message}</span>
           </div>
@@ -3116,6 +3126,8 @@ export default function App() {
               preferredTimeframes={preferredTimeframes}
               toggleTimeframe={toggleTimeframe}
               isPrefsDirty={isPrefsDirty}
+              isSavingPrefs={isSavingPrefs}
+              prefsSaveStatus={prefsSaveStatus}
               savePreferences={savePreferences}
               triggerNotification={triggerNotification}
               isAdmin={isAdmin}
@@ -3172,6 +3184,8 @@ export default function App() {
               analysisMode={analysisMode}
               setAnalysisMode={setAnalysisMode}
               savePreferences={savePreferences}
+              isSavingPrefs={isSavingPrefs}
+              prefsSaveStatus={prefsSaveStatus}
               geminiKey={geminiKey}
               setGeminiKey={setGeminiKey}
               geminiKeyExists={geminiKeyExists}

@@ -1,8 +1,10 @@
 import { createClient } from '@supabase/supabase-js';
 import {
+  encodeAccountTypeWithSpread,
   normalizeSpreadProtectionSettings,
   validateSpreadProtectionSettingsInput
 } from '../spread-units.js';
+import { isMissingSpreadColumnsError } from '../preferences-persistence.js';
 import { sanitizeErrorMessage } from '../secret-sanitizer.js';
 
 const getSupabase = (token?: string) => {
@@ -73,7 +75,7 @@ export default async function handler(req: any, res: any) {
     if (req.method === 'GET') {
       const { data: prefs, error: fetchErr } = await userScopedSupabase
         .from('trading_preferences')
-        .select('high_spread_protection_enabled, max_spread_pips, symbol_spread_limits')
+        .select('*')
         .eq('user_id', authUser.id)
         .maybeSingle();
 
@@ -107,7 +109,7 @@ export default async function handler(req: any, res: any) {
       const nowIso = new Date().toISOString();
       const { data: existingRow, error: existingErr } = await userScopedSupabase
         .from('trading_preferences')
-        .select('user_id')
+        .select('user_id, account_type')
         .eq('user_id', authUser.id)
         .maybeSingle();
 
@@ -118,11 +120,17 @@ export default async function handler(req: any, res: any) {
         });
       }
 
+      const updatedAccountType = encodeAccountTypeWithSpread(
+        existingRow?.account_type || 'personal',
+        validation.normalized
+      );
+
       if (existingRow) {
-        // Update ONLY spread protection columns so no other user preferences are overwritten
+        // Update ONLY spread protection fields (+ account_type metadata) so no other user preferences are overwritten
         const { error: updateErr } = await userScopedSupabase
           .from('trading_preferences')
           .update({
+            account_type: updatedAccountType,
             high_spread_protection_enabled: validation.normalized.high_spread_protection_enabled,
             max_spread_pips: validation.normalized.max_spread_pips,
             symbol_spread_limits: validation.normalized.symbol_spread_limits,
@@ -131,16 +139,34 @@ export default async function handler(req: any, res: any) {
           .eq('user_id', authUser.id);
 
         if (updateErr) {
-          return res.status(500).json({
-            success: false,
-            error: sanitizeErrorMessage(updateErr, 'Failed to save spread protection settings.')
-          });
+          if (isMissingSpreadColumnsError(updateErr)) {
+            const { error: fallbackUpdateErr } = await userScopedSupabase
+              .from('trading_preferences')
+              .update({
+                account_type: updatedAccountType,
+                updated_at: nowIso
+              })
+              .eq('user_id', authUser.id);
+
+            if (fallbackUpdateErr) {
+              return res.status(500).json({
+                success: false,
+                error: sanitizeErrorMessage(fallbackUpdateErr, 'Failed to save spread protection settings.')
+              });
+            }
+          } else {
+            return res.status(500).json({
+              success: false,
+              error: sanitizeErrorMessage(updateErr, 'Failed to save spread protection settings.')
+            });
+          }
         }
       } else {
         const { error: insertErr } = await userScopedSupabase
           .from('trading_preferences')
           .insert({
             user_id: authUser.id,
+            account_type: updatedAccountType,
             high_spread_protection_enabled: validation.normalized.high_spread_protection_enabled,
             max_spread_pips: validation.normalized.max_spread_pips,
             symbol_spread_limits: validation.normalized.symbol_spread_limits,
@@ -148,10 +174,27 @@ export default async function handler(req: any, res: any) {
           });
 
         if (insertErr) {
-          return res.status(500).json({
-            success: false,
-            error: sanitizeErrorMessage(insertErr, 'Failed to create spread protection settings.')
-          });
+          if (isMissingSpreadColumnsError(insertErr)) {
+            const { error: fallbackInsertErr } = await userScopedSupabase
+              .from('trading_preferences')
+              .insert({
+                user_id: authUser.id,
+                account_type: updatedAccountType,
+                updated_at: nowIso
+              });
+
+            if (fallbackInsertErr) {
+              return res.status(500).json({
+                success: false,
+                error: sanitizeErrorMessage(fallbackInsertErr, 'Failed to create spread protection settings.')
+              });
+            }
+          } else {
+            return res.status(500).json({
+              success: false,
+              error: sanitizeErrorMessage(insertErr, 'Failed to create spread protection settings.')
+            });
+          }
         }
       }
 

@@ -95,8 +95,10 @@ export interface StrategyTabProps {
   preferredTimeframes: string[];
   toggleTimeframe: (tf: string) => void;
   isPrefsDirty: boolean;
+  isSavingPrefs?: boolean;
+  prefsSaveStatus?: { type: 'success' | 'error' | 'info'; message: string } | null;
   savePreferences: () => void;
-  triggerNotification: (msg: string, type?: 'success' | 'info') => void;
+  triggerNotification: (msg: string, type?: 'success' | 'info' | 'error') => void;
   isAdmin?: boolean;
 }
 
@@ -185,6 +187,8 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   preferredTimeframes,
   toggleTimeframe,
   isPrefsDirty,
+  isSavingPrefs = false,
+  prefsSaveStatus = null,
   savePreferences,
   triggerNotification,
   isAdmin = false,
@@ -1138,18 +1142,49 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                 </div>
               </div>
 
+              {prefsSaveStatus && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`mt-4 px-4 py-3 rounded-2xl border text-xs font-medium flex items-start gap-2 ${
+                    prefsSaveStatus.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300'
+                  }`}
+                >
+                  {prefsSaveStatus.type === 'success' ? (
+                    <Check className="w-4 h-4 shrink-0 mt-0.5 stroke-[2.5]" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <span>{prefsSaveStatus.message}</span>
+                </div>
+              )}
+
               {/* Save Preferences Trigger */}
               <button
-                disabled={!isPrefsDirty}
+                type="button"
+                disabled={!isPrefsDirty || isSavingPrefs}
                 onClick={savePreferences}
                 className={`w-full flex items-center justify-center gap-2 px-5 py-3 rounded-full transition-all shadow-md mt-4 ${
-                  isPrefsDirty
+                  isSavingPrefs
+                    ? 'bg-zinc-900 dark:bg-zinc-200 text-white dark:text-zinc-900 cursor-wait opacity-90'
+                    : isPrefsDirty
                     ? 'bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 cursor-pointer'
                     : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed opacity-70'
                 }`}
               >
-                <Check className={`w-3.5 h-3.5 stroke-[2.5] ${isPrefsDirty ? 'text-white dark:text-zinc-950' : 'text-zinc-400 dark:text-zinc-500'}`} />
-                <span>Save Preferences</span>
+                {isSavingPrefs ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-white dark:text-zinc-900" />
+                    <span>Saving...</span>
+                  </>
+                ) : (
+                  <>
+                    <Check className={`w-3.5 h-3.5 stroke-[2.5] ${isPrefsDirty ? 'text-white dark:text-zinc-950' : 'text-zinc-400 dark:text-zinc-500'}`} />
+                    <span>Save Preferences</span>
+                  </>
+                )}
               </button>
             </div>
           )}

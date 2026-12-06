@@ -14,7 +14,8 @@ import { Zap,
   Trash2,
   AlertTriangle,
   AlertCircle,
-  XCircle
+  XCircle,
+  RefreshCw
 } from 'lucide-react';
 import { GEMINI_API_KEY_URL, GeminiTestResult, classifyCredentialType } from '../lib/apiKeys.js';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -23,6 +24,8 @@ export interface SettingsTabProps {
   analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
   setAnalysisMode: (val: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY') => void;
   savePreferences: () => void;
+  isSavingPrefs?: boolean;
+  prefsSaveStatus?: { type: 'success' | 'error' | 'info'; message: string } | null;
   profileAvatarUrl: string;
   setProfileAvatarUrl: (val: string) => void;
   profileFullName: string;
@@ -54,6 +57,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   analysisMode,
   setAnalysisMode,
   savePreferences,
+  isSavingPrefs = false,
+  prefsSaveStatus = null,
   profileAvatarUrl,
   setProfileAvatarUrl,
   profileFullName,
@@ -303,11 +308,38 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </button>
           </div>
           
+          {prefsSaveStatus && (
+            <div
+              role="status"
+              className={`mb-4 px-4 py-2.5 rounded-xl border text-xs font-medium ${
+                prefsSaveStatus.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300'
+              }`}
+            >
+              {prefsSaveStatus.message}
+            </div>
+          )}
+
           <button
+            type="button"
+            disabled={isSavingPrefs}
             onClick={savePreferences}
-            className="w-full flex items-center justify-center gap-2 px-5 py-3 rounded-full transition-all shadow-md bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 cursor-pointer font-bold text-xs"
+            className={`w-full flex items-center justify-center gap-2 px-5 py-3 rounded-full transition-all shadow-md font-bold text-xs ${
+              isSavingPrefs
+                ? 'bg-zinc-800 dark:bg-zinc-200 text-white dark:text-zinc-900 cursor-wait opacity-90'
+                : 'bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 hover:bg-zinc-800 dark:hover:bg-zinc-200 cursor-pointer'
+            }`}
           >
-            <Check className="w-4 h-4" /> Save Configuration
+            {isSavingPrefs ? (
+              <>
+                <RefreshCw className="w-4 h-4 animate-spin" /> Saving...
+              </>
+            ) : (
+              <>
+                <Check className="w-4 h-4" /> Save Configuration
+              </>
+            )}
           </button>
         </div>
 

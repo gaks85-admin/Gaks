@@ -371,10 +371,130 @@ export function formatSpreadNumber(value: number): string {
 }
 
 /**
+ * Encodes normalized high spread protection settings into the existing trading_preferences.account_type
+ * token stream without altering account type prefixes ("personal" | "prop") or existing tokens
+ * (MODE, LOT, MAXLOSS, ANALYSIS).
+ */
+export function encodeAccountTypeWithSpread(
+  rawAccountType: string | null | undefined,
+  spreadSettings: {
+    high_spread_protection_enabled: boolean;
+    max_spread_pips: number;
+    symbol_spread_limits?: Record<string, number> | null;
+  }
+): string {
+  const segments = String(rawAccountType || 'personal')
+    .split('|')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0 && !s.toUpperCase().startsWith('SPREAD:'));
+  const base = segments.length > 0 ? segments.join('|') : 'personal';
+
+  const enabledFlag = spreadSettings.high_spread_protection_enabled === true ? '1' : '0';
+  const rawMax = Number(spreadSettings.max_spread_pips);
+  const maxVal =
+    Number.isFinite(rawMax) && rawMax > 0 && rawMax <= MAX_SPREAD_THRESHOLD
+      ? Math.round(rawMax * 10000) / 10000
+      : DEFAULT_MAX_SPREAD_PIPS;
+
+  const pairEntries: string[] = [];
+  if (spreadSettings.symbol_spread_limits && typeof spreadSettings.symbol_spread_limits === 'object') {
+    for (const [rawKey, rawVal] of Object.entries(spreadSettings.symbol_spread_limits).sort(([a], [b]) => a.localeCompare(b))) {
+      const spec = tryGetSpreadUnitSpec(rawKey);
+      const numVal = Number(rawVal);
+      if (spec && Number.isFinite(numVal) && numVal > 0 && numVal <= MAX_SPREAD_THRESHOLD) {
+        pairEntries.push(`${spec.canonicalSymbol}=${Math.round(numVal * 10000) / 10000}`);
+      }
+    }
+  }
+
+  return `${base}|SPREAD:${enabledFlag};${maxVal};${pairEntries.join(',')}`;
+}
+
+/**
+ * Extracts encoded spread protection settings from trading_preferences.account_type when present.
+ */
+export function parseSpreadFromAccountType(rawAccountType: unknown): {
+  found: boolean;
+  high_spread_protection_enabled: boolean;
+  max_spread_pips: number;
+  symbol_spread_limits: Record<string, number>;
+} {
+  if (typeof rawAccountType !== 'string' || !rawAccountType.trim()) {
+    return {
+      found: false,
+      high_spread_protection_enabled: false,
+      max_spread_pips: DEFAULT_MAX_SPREAD_PIPS,
+      symbol_spread_limits: {}
+    };
+  }
+
+  const spreadSegment = rawAccountType
+    .split('|')
+    .map((s) => s.trim())
+    .find((s) => s.toUpperCase().startsWith('SPREAD:'));
+
+  if (!spreadSegment) {
+    return {
+      found: false,
+      high_spread_protection_enabled: false,
+      max_spread_pips: DEFAULT_MAX_SPREAD_PIPS,
+      symbol_spread_limits: {}
+    };
+  }
+
+  const body = spreadSegment.slice('SPREAD:'.length);
+  const [rawEnabled = '0', rawMax = '', rawPairs = ''] = body.split(';');
+  const enabled = rawEnabled === '1' || rawEnabled.toLowerCase() === 'true';
+  const parsedMax = Number(rawMax);
+  const maxSpread =
+    Number.isFinite(parsedMax) && parsedMax > 0 && parsedMax <= MAX_SPREAD_THRESHOLD
+      ? Math.round(parsedMax * 10000) / 10000
+      : DEFAULT_MAX_SPREAD_PIPS;
+
+  const symbolSpreadLimits: Record<string, number> = {};
+  if (rawPairs.trim()) {
+    for (const pairToken of rawPairs.split(',')) {
+      const [rawKey, rawVal] = pairToken.split('=');
+      if (!rawKey || !rawVal) continue;
+      const spec = tryGetSpreadUnitSpec(rawKey);
+      const numVal = Number(rawVal);
+      if (spec && Number.isFinite(numVal) && numVal > 0 && numVal <= MAX_SPREAD_THRESHOLD) {
+        symbolSpreadLimits[spec.canonicalSymbol] = Math.round(numVal * 10000) / 10000;
+      }
+    }
+  }
+
+  return {
+    found: true,
+    high_spread_protection_enabled: enabled,
+    max_spread_pips: maxSpread,
+    symbol_spread_limits: symbolSpreadLimits
+  };
+}
+
+/**
  * Normalizes persisted trading_preferences fields into safe server-authoritative spread settings.
  * Feature strictly defaults to DISABLED (false) unless explicitly persisted as boolean true.
  */
 export function normalizeSpreadProtectionSettings(prefsRecord: any): NormalizedSpreadProtectionSettings {
+  const hasDedicatedSpreadCols =
+    typeof prefsRecord?.high_spread_protection_enabled === 'boolean' ||
+    (prefsRecord?.max_spread_pips !== undefined && prefsRecord?.max_spread_pips !== null) ||
+    (prefsRecord?.symbol_spread_limits !== undefined &&
+      prefsRecord?.symbol_spread_limits !== null &&
+      typeof prefsRecord?.symbol_spread_limits === 'object');
+
+  if (!hasDedicatedSpreadCols) {
+    const encoded = parseSpreadFromAccountType(prefsRecord?.account_type);
+    if (encoded.found) {
+      return {
+        enabled: encoded.high_spread_protection_enabled,
+        defaultMaxSpread: encoded.max_spread_pips,
+        symbolSpreadLimits: encoded.symbol_spread_limits
+      };
+    }
+  }
+
   const enabled = prefsRecord?.high_spread_protection_enabled === true;
 
   const rawDefault = Number(prefsRecord?.max_spread_pips);
