@@ -693,6 +693,27 @@ export default async function handler(req: any, res: any) {
       throw new Error(`Saved interval (${savedWatcherRow.scan_interval_minutes}) differs from computed interval (${computedInterval})`);
     }
 
+    // Best-effort reset of persistent spread alert state for a freshly started/restarted watcher.
+    try {
+      const { error: resetAlertErr } = await supabase
+        .from("watchers")
+        .update({
+          spread_alert_state: 'NORMAL',
+          spread_alert_reason: null,
+          spread_alert_blocked_at: null,
+          spread_alert_last_sent_at: null,
+          spread_alert_recovered_at: null,
+          spread_alert_delivery_status: 'NONE',
+          spread_alert_updated_at: nowString
+        })
+        .eq("id", savedWatcherRow.id);
+      if (resetAlertErr && !String(resetAlertErr.code || '').includes('42703') && !String(resetAlertErr.code || '').includes('PGRST204') && !String(resetAlertErr.message || '').includes('spread_alert_')) {
+        console.warn("[Watcher Start] Non-fatal spread_alert reset warning:", resetAlertErr.message);
+      }
+    } catch {
+      // Non-fatal if spread_alert_* migration not yet applied
+    }
+
     console.log("[Watcher Activation] Watcher created successfully");
 
     // Perform immediate initial trend resolution & structural zone markout upon watcher activation

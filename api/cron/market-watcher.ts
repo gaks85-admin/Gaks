@@ -71,7 +71,11 @@ import { resolveAuthoritativeAccountConfig } from '../../src/lib/account-config-
 import { resolveHigherTimeframeTrend } from '../../src/lib/htf-trend-engine.js';
 import { getMarketSchedule } from '../../src/lib/market-hours.js';
 import { getGlobalExecutionSettings, ExecutionMode } from '../../src/lib/execution-mode-resolver.js';
-import { evaluateHighSpreadGate, sendSpreadTelegramAlertOnce } from '../../src/lib/spread-protection.js';
+import {
+  evaluateHighSpreadGate,
+  needsSpreadRecoveryProbe,
+  processSpreadAlertLifecycle
+} from '../../src/lib/spread-protection.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -1977,6 +1981,42 @@ Reason: ${activeValidation.reason}`);
           skipped.push({ userId, reason: "Gemini API Key missing" });
           watchersSkippedCount++;
           return;
+        }
+
+        // === SPREAD ALERT LIFECYCLE RECOVERY PROBE (ONLY WHEN PREVIOUSLY BLOCKED) ===
+        // Ensures a BLOCKED watcher continues monitoring live spread every 5 minutes
+        // even on !isNewCandle or non-signal scans, suppresses duplicate pause alerts,
+        // and sends exactly ONE recovery notification once verified fresh bid/ask returns.
+        if (needsSpreadRecoveryProbe(watcher) && !twelveDataExhausted) {
+          try {
+            const probeOutcome = await evaluateHighSpreadGate({
+              userId,
+              watcherId: watcher.id,
+              symbol: selectedPair,
+              prefsRecord
+            });
+
+            if (probeOutcome.reasonCode === 'MARKET_DATA_QUOTA_EXHAUSTED') {
+              twelveDataExhausted = true;
+            }
+
+            const probeLifecycle = await processSpreadAlertLifecycle({
+              supabase,
+              watcher,
+              outcome: probeOutcome,
+              chatId: telegramChatId,
+              sendFn: sendTelegramMessage
+            });
+
+            if (probeLifecycle.sent) {
+              telegramMessagesSentCount++;
+              if (probeLifecycle.lifecycleEvent === 'RECOVERED') {
+                console.log(`[HIGH SPREAD RECOVERY] Watcher ID: ${watcher.id} (${selectedPair}): Verified live spread data restored (${probeOutcome.auditRecord?.spread ?? 'N/A'} ${probeOutcome.auditRecord?.spreadUnit || 'pips'}). Transitioned BLOCKED -> NORMAL.`);
+              }
+            }
+          } catch (probeErr: any) {
+            console.warn(`[HIGH SPREAD RECOVERY PROBE] Non-fatal error for watcher ${watcher.id}:`, probeErr?.message || probeErr);
+          }
         }
 
         // Candle Data Downloaded via MarketDataGateway
@@ -4237,15 +4277,17 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
             decision_snapshot: decisionSnapshot
           });
 
-          if (telegramChatId && spreadGateOutcome.userMessage && (spreadGateOutcome.status === 'BLOCKED_HIGH_SPREAD' || spreadGateOutcome.status === 'SPREAD_DATA_UNAVAILABLE')) {
-            await sendSpreadTelegramAlertOnce({
-              watcherId: watcher.id,
-              status: spreadGateOutcome.status,
-              candleTimestamp: latestClosedCandleTime,
+          if (spreadGateOutcome.status === 'BLOCKED_HIGH_SPREAD' || spreadGateOutcome.status === 'SPREAD_DATA_UNAVAILABLE') {
+            const spreadLifecycle = await processSpreadAlertLifecycle({
+              supabase,
+              watcher,
+              outcome: spreadGateOutcome,
               chatId: telegramChatId,
-              message: spreadGateOutcome.userMessage,
               sendFn: sendTelegramMessage
             });
+            if (spreadLifecycle.sent) {
+              telegramMessagesSentCount++;
+            }
           }
 
           watchersProcessedCount++;
@@ -4258,6 +4300,19 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
             spreadEvaluation: spreadGateOutcome.auditRecord
           });
           return;
+        }
+
+        if (spreadGateOutcome.status === 'ALLOWED' && needsSpreadRecoveryProbe(watcher)) {
+          const spreadRecovery = await processSpreadAlertLifecycle({
+            supabase,
+            watcher,
+            outcome: spreadGateOutcome,
+            chatId: telegramChatId,
+            sendFn: sendTelegramMessage
+          });
+          if (spreadRecovery.sent) {
+            telegramMessagesSentCount++;
+          }
         }
 
         // === STAGE 5 HARDENING: ECONOMIC NEWS GATE ===

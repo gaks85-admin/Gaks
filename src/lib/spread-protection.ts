@@ -1,4 +1,20 @@
+import { LiveQuoteErrorType } from './market-data-gateway.js';
 import { defaultMarketDataService, LiveQuoteResult } from './market-data-service.js';
+import {
+  applyLifecycleRecordToWatcherRow,
+  buildSpreadPauseAlertMessage,
+  buildSpreadRecoveryAlertMessage,
+  classifySpreadAlertReason,
+  hasVerifiedLiveQuoteForRecovery,
+  needsSpreadRecoveryProbe,
+  processSpreadAlertLifecycle,
+  readSpreadAlertStateFromRow,
+  SpreadAlertDeliveryStatus,
+  SpreadAlertLifecycleRecord,
+  SpreadAlertLifecycleResult,
+  SpreadAlertReason,
+  SpreadAlertState
+} from './spread-alert-lifecycle.js';
 import {
   buildHighSpreadBlockedMessage,
   buildSpreadDataUnavailableMessage,
@@ -19,13 +35,21 @@ import {
 } from './spread-units.js';
 
 export {
+  applyLifecycleRecordToWatcherRow,
   buildHighSpreadBlockedMessage,
   buildSpreadDataUnavailableMessage,
+  buildSpreadPauseAlertMessage,
+  buildSpreadRecoveryAlertMessage,
   calculateLiveSpread,
+  classifySpreadAlertReason,
   DEFAULT_MAX_QUOTE_AGE_MS,
   formatSpreadNumber,
   getSpreadUnitSpec,
+  hasVerifiedLiveQuoteForRecovery,
+  needsSpreadRecoveryProbe,
   normalizeSpreadProtectionSettings,
+  processSpreadAlertLifecycle,
+  readSpreadAlertStateFromRow,
   resolveEffectiveMaxSpread,
   sanitizeSpreadSymbolKey,
   tryGetSpreadUnitSpec,
@@ -34,6 +58,11 @@ export {
 
 export type {
   NormalizedSpreadProtectionSettings,
+  SpreadAlertDeliveryStatus,
+  SpreadAlertLifecycleRecord,
+  SpreadAlertLifecycleResult,
+  SpreadAlertReason,
+  SpreadAlertState,
   SpreadAssetCategory,
   SpreadCalculationInput,
   SpreadCalculationResult,
@@ -63,6 +92,8 @@ export interface SpreadAuditRecord {
   userId: string;
   reason: string;
   quoteSource: string | null;
+  reasonCode?: SpreadAlertReason;
+  quoteErrorType?: LiveQuoteErrorType | null;
 }
 
 export interface HighSpreadGateOutcome {
@@ -71,6 +102,8 @@ export interface HighSpreadGateOutcome {
   userMessage: string | null;
   auditRecord: SpreadAuditRecord | null;
   settings: NormalizedSpreadProtectionSettings;
+  reasonCode?: SpreadAlertReason;
+  quoteErrorType?: LiveQuoteErrorType | null;
 }
 
 export type LiveQuoteFetcher = (
@@ -127,6 +160,8 @@ export async function evaluateHighSpreadGate(
       allowed: false,
       userMessage: buildSpreadDataUnavailableMessage(),
       settings,
+      reasonCode: 'SPREAD_DATA_UNAVAILABLE',
+      quoteErrorType: null,
       auditRecord: {
         status: 'SPREAD_DATA_UNAVAILABLE',
         symbol: params.symbol,
@@ -143,7 +178,9 @@ export async function evaluateHighSpreadGate(
         watcherId: params.watcherId,
         userId: params.userId,
         reason: `Unable to establish reliable spread unit for symbol "${params.symbol}".`,
-        quoteSource: null
+        quoteSource: null,
+        reasonCode: 'SPREAD_DATA_UNAVAILABLE',
+        quoteErrorType: null
       }
     };
   }
@@ -174,6 +211,8 @@ export async function evaluateHighSpreadGate(
       allowed: false,
       userMessage: buildSpreadDataUnavailableMessage(),
       settings,
+      reasonCode: 'SPREAD_DATA_UNAVAILABLE',
+      quoteErrorType: 'UNAVAILABLE',
       auditRecord: {
         status: 'SPREAD_DATA_UNAVAILABLE',
         symbol: params.symbol,
@@ -190,18 +229,27 @@ export async function evaluateHighSpreadGate(
         watcherId: params.watcherId,
         userId: params.userId,
         reason,
-        quoteSource: null
+        quoteSource: null,
+        reasonCode: 'SPREAD_DATA_UNAVAILABLE',
+        quoteErrorType: 'UNAVAILABLE'
       }
     };
   }
 
   if (!quoteResult || !quoteResult.available) {
     const reason = quoteResult?.reason || 'Live bid/ask quote unavailable.';
+    const quoteErrorType = quoteResult?.errorType || 'UNAVAILABLE';
+    const reasonCode = classifySpreadAlertReason(
+      { status: 'SPREAD_DATA_UNAVAILABLE', quoteErrorType, auditRecord: { reason } as any },
+      quoteErrorType
+    );
     return {
       status: 'SPREAD_DATA_UNAVAILABLE',
       allowed: false,
       userMessage: buildSpreadDataUnavailableMessage(),
       settings,
+      reasonCode,
+      quoteErrorType,
       auditRecord: {
         status: 'SPREAD_DATA_UNAVAILABLE',
         symbol: params.symbol,
@@ -221,7 +269,9 @@ export async function evaluateHighSpreadGate(
         watcherId: params.watcherId,
         userId: params.userId,
         reason,
-        quoteSource: quoteResult?.source || null
+        quoteSource: quoteResult?.source || null,
+        reasonCode,
+        quoteErrorType
       }
     };
   }
@@ -238,11 +288,25 @@ export async function evaluateHighSpreadGate(
 
   if (!calc.valid || calc.convertedSpread === null || calc.rawSpread === null) {
     const reason = calc.reason || 'Live bid/ask quote failed validation.';
+    const calcErrType: LiveQuoteErrorType | null =
+      calc.errorType === 'STALE_QUOTE'
+        ? 'STALE_QUOTE'
+        : calc.errorType === 'BID_ASK_UNAVAILABLE'
+          ? 'BID_ASK_UNAVAILABLE'
+          : calc.errorType === 'INVALID_QUOTE'
+            ? 'INVALID_QUOTE'
+            : 'UNAVAILABLE';
+    const reasonCode = classifySpreadAlertReason(
+      { status: 'SPREAD_DATA_UNAVAILABLE', quoteErrorType: calcErrType, auditRecord: { reason } as any },
+      calcErrType
+    );
     return {
       status: 'SPREAD_DATA_UNAVAILABLE',
       allowed: false,
       userMessage: buildSpreadDataUnavailableMessage(),
       settings,
+      reasonCode,
+      quoteErrorType: calcErrType,
       auditRecord: {
         status: 'SPREAD_DATA_UNAVAILABLE',
         symbol: params.symbol,
@@ -262,7 +326,9 @@ export async function evaluateHighSpreadGate(
         watcherId: params.watcherId,
         userId: params.userId,
         reason,
-        quoteSource: quoteResult.source || null
+        quoteSource: quoteResult.source || null,
+        reasonCode,
+        quoteErrorType: calcErrType
       }
     };
   }
@@ -274,6 +340,8 @@ export async function evaluateHighSpreadGate(
       allowed: false,
       userMessage: buildSpreadDataUnavailableMessage(),
       settings,
+      reasonCode: 'SPREAD_DATA_UNAVAILABLE',
+      quoteErrorType: 'UNAVAILABLE',
       auditRecord: {
         status: 'SPREAD_DATA_UNAVAILABLE',
         symbol: params.symbol,
@@ -290,7 +358,9 @@ export async function evaluateHighSpreadGate(
         watcherId: params.watcherId,
         userId: params.userId,
         reason: `Spread unit mismatch between quote (${calc.unitSize} ${calc.unitLabel}) and threshold (${unitSpec.unitSize} ${unitSpec.unitLabel}).`,
-        quoteSource: quoteResult.source || null
+        quoteSource: quoteResult.source || null,
+        reasonCode: 'SPREAD_DATA_UNAVAILABLE',
+        quoteErrorType: 'UNAVAILABLE'
       }
     };
   }
@@ -309,6 +379,8 @@ export async function evaluateHighSpreadGate(
       allowed: false,
       userMessage,
       settings,
+      reasonCode: 'BLOCKED_HIGH_SPREAD',
+      quoteErrorType: null,
       auditRecord: {
         status: 'BLOCKED_HIGH_SPREAD',
         symbol: params.symbol,
@@ -325,7 +397,9 @@ export async function evaluateHighSpreadGate(
         watcherId: params.watcherId,
         userId: params.userId,
         reason,
-        quoteSource: quoteResult.source || null
+        quoteSource: quoteResult.source || null,
+        reasonCode: 'BLOCKED_HIGH_SPREAD',
+        quoteErrorType: null
       }
     };
   }
