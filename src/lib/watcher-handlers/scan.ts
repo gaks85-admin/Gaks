@@ -1,5 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { GoogleGenAI, Type } from "@google/genai";
+import { verifyAdminAuth } from '../auth-admin.js';
+import { assertWatcherStillActive } from '../admin-watcher-control.js';
 import { defaultMarketDataService, getMarketDataStats, getRequiredCandleCountForTimeframe } from '../market-data-service.js';
 import { analyzeMarket, Candle } from "../strategy-engine.js";
 import type { ParsedStrategy } from "../strategy-parser.js";
@@ -192,8 +194,8 @@ function extractStrategyTextById(strategyTextRaw: string, strategyId?: string): 
   return strategyTextRaw;
 }
 
-export default async function handler(req: any, res: any) {
-  const supabase = getSupabase();
+export default async function handler(req: any, res: any, supabaseOverride?: any) {
+  const supabase = supabaseOverride || getSupabase();
   // CORS configuration
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
@@ -211,45 +213,114 @@ export default async function handler(req: any, res: any) {
   const twelveDataKey = process.env.TWELVE_DATA_API_KEY;
   const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN;
 
-  let userId = req.body.userId;
-
-  // 2. Supabase Connection & Auth
+  // 2. Supabase Connection & Strict Auth
+  let authenticatedUserId: string | null = null;
   try {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.substring(7) : authHeader;
+    const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : authHeader.trim();
 
     if (token) {
       const { data: { user }, error: authError } = await supabase.auth.getUser(token);
-      if (user) userId = user.id;
+      if (!authError && user) {
+        authenticatedUserId = user.id;
+      }
     }
   } catch (err: any) {
     console.error("Supabase connection/auth failed");
     console.error(`Exception: ${err.message}`);
   }
 
-  if (!userId) {
+  if (!authenticatedUserId) {
     return res.status(401).json({
       success: false,
       error: "Authentication failed."
     });
   }
 
-  try {
-    // 3. Active Watchers Found
-    let watcherQuery = supabase
-      .from("watchers")
-      .select("*")
-      .eq("user_id", userId)
-      .eq("status", "active");
+  const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+  const requestedWatcherId = typeof req.body?.watcherId === 'string' ? req.body.watcherId.trim() : '';
 
-    if (req.body?.symbol || req.body?.selected_pair) {
-      watcherQuery = watcherQuery.eq("selected_pair", req.body?.symbol || req.body?.selected_pair);
+  if (requestedUserId && requestedUserId !== authenticatedUserId) {
+    const adminCheck = await verifyAdminAuth(req, supabase);
+    if (!adminCheck.isAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cannot trigger scan for another user."
+      });
     }
+  }
 
-    const { data: watcher, error: watcherError } = await watcherQuery.limit(1).maybeSingle();
+  const userId = requestedUserId || authenticatedUserId;
 
-    if (watcherError) throw watcherError;
-    if (!watcher) throw new Error("No watcher found.");
+  try {
+    // 3. Locate Target Watcher & Reject Stopped Watchers (Never Reactivate)
+    let watcher: any = null;
+    if (requestedWatcherId) {
+      const { data: targeted, error: targetErr } = await supabase
+        .from("watchers")
+        .select("*")
+        .eq("id", requestedWatcherId)
+        .maybeSingle();
+
+      if (targetErr) throw targetErr;
+      if (!targeted) {
+        return res.status(404).json({
+          success: false,
+          error: "Watcher not found."
+        });
+      }
+
+      if (targeted.user_id !== authenticatedUserId) {
+        const adminCheck = await verifyAdminAuth(req, supabase);
+        if (!adminCheck.isAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: "Forbidden: Cannot scan another user's watcher."
+          });
+        }
+      }
+
+      if (targeted.status !== 'active') {
+        return res.status(409).json({
+          success: false,
+          code: 'WATCHER_STOPPED',
+          status: targeted.status || 'stopped',
+          error: `Watcher is ${targeted.status || 'stopped'} and cannot be scanned or reactivated by a manual scan.`
+        });
+      }
+
+      watcher = targeted;
+    } else {
+      let watcherQuery = supabase
+        .from("watchers")
+        .select("*")
+        .eq("user_id", userId);
+
+      if (req.body?.symbol || req.body?.selected_pair) {
+        watcherQuery = watcherQuery.eq("selected_pair", req.body?.symbol || req.body?.selected_pair);
+      }
+
+      const { data: candidates, error: watcherError } = await watcherQuery;
+      if (watcherError) throw watcherError;
+
+      const list = candidates || [];
+      if (list.length === 0) {
+        throw new Error("No watcher found.");
+      }
+
+      const activeCandidate = list.find((w: any) => w.status === 'active');
+      if (!activeCandidate) {
+        const stoppedCandidate = list[0];
+        return res.status(409).json({
+          success: false,
+          code: 'WATCHER_STOPPED',
+          status: stoppedCandidate?.status || 'stopped',
+          error: `Watcher is ${stoppedCandidate?.status || 'stopped'} and cannot be scanned or reactivated by a manual scan.`
+        });
+      }
+
+      watcher = activeCandidate;
+    }
 
     // =====================================================================
     // STATE 2 — ACTIVE TRADE MONITORING (Parity with Cron Engine)
@@ -272,7 +343,7 @@ export default async function handler(req: any, res: any) {
           cooldown_until: null,
           last_scan_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
-        }).eq("id", watcher.id);
+        }).eq("id", watcher.id).eq("status", "active");
 
         return res.status(200).json({
           success: true,
@@ -477,7 +548,7 @@ export default async function handler(req: any, res: any) {
           cooldown_until: cooldownUntilIso,
           last_scan_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
-        }).eq("id", watcher.id);
+        }).eq("id", watcher.id).eq("status", "active");
 
         return res.status(200).json({
           success: true,
@@ -587,7 +658,7 @@ export default async function handler(req: any, res: any) {
           cooldown_until: cooldownUntilIso,
           last_scan_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
-        }).eq("id", watcher.id);
+        }).eq("id", watcher.id).eq("status", "active");
 
         return res.status(200).json({
           success: true,
@@ -629,7 +700,7 @@ export default async function handler(req: any, res: any) {
           trade_status: 'WAITING',
           cooldown_until: null,
           updated_at: new Date().toISOString()
-        }).eq("id", watcher.id);
+        }).eq("id", watcher.id).eq("status", "active");
         watcher.trade_status = 'WAITING';
       } else {
         const remainingSec = Math.max(0, Math.round((cooldownUntil - Date.now()) / 1000));
@@ -680,7 +751,8 @@ export default async function handler(req: any, res: any) {
             risk_percentage: accountConfig.riskPercentage,
             updated_at: new Date().toISOString()
           })
-          .eq("id", watcher.id);
+          .eq("id", watcher.id)
+          .eq("status", "active");
         watcher.account_size = accountConfig.accountSize;
         watcher.risk_percentage = accountConfig.riskPercentage;
       } catch (syncAcctErr) {
@@ -869,7 +941,7 @@ export default async function handler(req: any, res: any) {
           zone_invalidation_level: null,
           zone_tapped_at: null,
           updated_at: new Date().toISOString()
-        }).eq("id", watcher.id);
+        }).eq("id", watcher.id).eq("status", "active");
         currentZone = null;
       } else {
         // Only upgrade an un-tapped zone if an objectively stronger institutional zone is discovered
@@ -901,7 +973,7 @@ export default async function handler(req: any, res: any) {
             zone_type: null,
             zone_invalidation_level: null,
             updated_at: new Date().toISOString()
-          }).eq("id", watcher.id);
+          }).eq("id", watcher.id).eq("status", "active");
           currentZone = null; // Allows discovering fresh zone below in same cycle
         } else if (!zoneEval.isTapped) {
           // Zone is intact, but price has NOT tapped/retested the zone yet. Wait for retest!
@@ -913,7 +985,7 @@ export default async function handler(req: any, res: any) {
             zone_tapped_at: null,
             last_scan_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
-          }).eq("id", watcher.id);
+          }).eq("id", watcher.id).eq("status", "active");
 
           console.log(`[WAITING FOR ZONE TAP] Manual Scan - Watcher ${watcher.id} (${symbol}): Price ${activeCurrentPrice} is outside marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type} ${currentZone.direction}). Waiting for price retest to trigger reversal.`);
 
@@ -938,7 +1010,7 @@ export default async function handler(req: any, res: any) {
             zone_tapped_at: new Date().toISOString(),
             last_scan_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
-          }).eq("id", watcher.id);
+          }).eq("id", watcher.id).eq("status", "active");
           }
         }
       }
@@ -979,7 +1051,7 @@ export default async function handler(req: any, res: any) {
             zone_marked_at: new Date().toISOString(),
             zone_tapped_at: discoveredZone.tappedAt,
             updated_at: new Date().toISOString()
-          }).eq("id", watcher.id);
+          }).eq("id", watcher.id).eq("status", "active");
 
           console.log(`[ZONE MARKED & TAPPED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Newly discovered zone [${discoveredZone.low} - ${discoveredZone.high}] is already tapped by price (${activeCurrentPrice}). Proceeding to confirmation analysis in same cycle.`);
           currentZone = discoveredZone;
@@ -998,7 +1070,7 @@ export default async function handler(req: any, res: any) {
             zone_marked_at: new Date().toISOString(),
             zone_tapped_at: null,
             updated_at: new Date().toISOString()
-          }).eq("id", watcher.id);
+          }).eq("id", watcher.id).eq("status", "active");
 
           console.log(`[ZONE_IDENTIFIED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Newly discovered zone [${discoveredZone.low} - ${discoveredZone.high}]. Status: WAITING_FOR_TAP.`);
           return res.json({
@@ -1978,7 +2050,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
               last_scan_at: new Date().toISOString(),
               updated_at: new Date().toISOString()
             })
-            .eq("id", watcher.id);
+            .eq("id", watcher.id)
+            .eq("status", "active");
         } catch (scanTsErr) {
           console.warn('[High Spread Gate] Failed updating last_scan_at:', scanTsErr);
         }
@@ -2275,11 +2348,21 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           zone_tapped_at: null,
           last_scan_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
-        }).eq("id", watcher.id);
+        }).eq("id", watcher.id).eq("status", "active");
         currentZone = null;
       } catch (zoneClrErr) {
         console.warn('[Zone Clear Warning] Failed to clear rejected zone in database:', zoneClrErr);
       }
+    }
+
+    const postScanActiveCheck = await assertWatcherStillActive(supabase, watcher.id);
+    if (!postScanActiveCheck.active) {
+      return res.status(409).json({
+        success: false,
+        code: 'WATCHER_STOPPED',
+        status: postScanActiveCheck.currentStatus || 'stopped',
+        error: 'Watcher was stopped mid-scan by an administrator or user.'
+      });
     }
 
     // 10. Telegram Send Decision (No actual telegram sending in manual scan)

@@ -11,6 +11,14 @@ import { sendNotificationEmail } from '../src/lib/email-service.js';
 import { verifyAdminAuth } from '../src/lib/auth-admin.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
 import {
+  enrichAdminUsers,
+  enrichAdminWatchers,
+  stopMultipleWatchersAsAdmin,
+  stopUserWatchersAsAdmin,
+  stopWatcherAsAdmin,
+  updateWatcherStatusAsAdmin
+} from '../src/lib/admin-watcher-control.js';
+import {
   createBacktestDataset,
   listBacktestDatasets,
   getBacktestDatasetDetails,
@@ -312,18 +320,118 @@ async function performance_handler(req: any, res: any) {
   }
 }
 
-async function users_action_handler(req: any, res: any) {
-  return res.status(200).json({ success: true });
+async function users_action_handler(req: any, res: any, supabase: any) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method Not Allowed" });
+
+  // Defense-in-depth: re-verify server-side admin auth
+  const adminCheck = await verifyAdminAuth(req, supabase);
+  if (!adminCheck.isAdmin || !adminCheck.userId) {
+    return res.status(adminCheck.statusCode || 403).json({ success: false, error: adminCheck.error || "Forbidden" });
+  }
+
+  try {
+    const { userId, watcherId, action, reason } = req.body || {};
+    const normalizedAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+
+    if (!normalizedAction) {
+      return res.status(400).json({ success: false, error: "Action is required." });
+    }
+
+    if (normalizedAction === 'stop' || normalizedAction === 'pause') {
+      if (normalizedAction === 'pause' && watcherId) {
+        const paused = await updateWatcherStatusAsAdmin({
+          supabase,
+          watcherId,
+          targetStatus: 'paused',
+          adminUserId: adminCheck.userId,
+          adminEmail: adminCheck.email,
+        });
+        return res.status(paused.statusCode).json(
+          paused.ok ? { success: true, message: paused.message, watcher: paused.watcher } : { success: false, error: paused.error }
+        );
+      }
+
+      const stopRes = await stopUserWatchersAsAdmin({
+        supabase,
+        targetUserId: userId,
+        watcherId,
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email,
+        reason: reason || `Stopped via admin Users action (${normalizedAction})`,
+      });
+
+      if (!stopRes.ok) {
+        return res.status(stopRes.statusCode).json({
+          success: false,
+          error: stopRes.error || 'Failed to stop user watcher.',
+          failures: stopRes.failures,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: stopRes.message,
+        receipt: stopRes.receipts[0] || null,
+        receipts: stopRes.receipts,
+        failures: stopRes.failures,
+      });
+    }
+
+    if (normalizedAction === 'resume' || normalizedAction === 'restart') {
+      let targetWatcherId = typeof watcherId === 'string' ? watcherId.trim() : '';
+      if (!targetWatcherId && userId) {
+        const { data: userWatchers } = await supabase
+          .from('watchers')
+          .select('id')
+          .eq('user_id', userId)
+          .order('updated_at', { ascending: false })
+          .limit(1);
+        targetWatcherId = userWatchers?.[0]?.id || '';
+      }
+      if (!targetWatcherId) {
+        return res.status(404).json({ success: false, error: 'No watcher found for this user.' });
+      }
+      const resumed = await updateWatcherStatusAsAdmin({
+        supabase,
+        watcherId: targetWatcherId,
+        targetStatus: 'active',
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email,
+      });
+      return res.status(resumed.statusCode).json(
+        resumed.ok ? { success: true, message: resumed.message, watcher: resumed.watcher } : { success: false, error: resumed.error }
+      );
+    }
+
+    if (normalizedAction === 'delete') {
+      if (!userId && !watcherId) {
+        return res.status(400).json({ success: false, error: 'userId or watcherId is required.' });
+      }
+      let q = supabase.from('watchers').delete();
+      q = watcherId ? q.eq('id', watcherId) : q.eq('user_id', userId);
+      const { error: delErr } = await q;
+      if (delErr) {
+        return res.status(500).json({ success: false, error: sanitizeErrorMessage(delErr) });
+      }
+      return res.status(200).json({ success: true, message: 'Watcher deleted by administrator.' });
+    }
+
+    return res.status(400).json({ success: false, error: `Unsupported action: ${normalizedAction}` });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+  }
 }
 
-async function users_handler(req: any, res: any) {
-  const supabase = getSupabase();
+async function users_handler(req: any, res: any, supabase: any) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
-    const { data } = await supabase.from('profiles').select('*');
-    return res.status(200).json({ success: true, users: data || [] });
+    const users = await enrichAdminUsers(supabase);
+    return res.status(200).json({ success: true, users });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
   }
@@ -397,8 +505,176 @@ async function notifications_send_handler(req: any, res: any) {
   }
 }
 
-async function watchers_action_handler(req: any, res: any) {
-  return res.status(200).json({ success: true });
+async function watchers_action_handler(req: any, res: any, supabase: any) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method Not Allowed" });
+
+  // Defense-in-depth: re-verify server-side admin privileges
+  const adminCheck = await verifyAdminAuth(req, supabase);
+  if (!adminCheck.isAdmin || !adminCheck.userId) {
+    return res.status(adminCheck.statusCode || 403).json({
+      success: false,
+      error: adminCheck.error || "Forbidden"
+    });
+  }
+
+  try {
+    const { watcherId, watcherIds, action, email, symbol, timeframe, reason } = req.body || {};
+    const normalizedAction = typeof action === 'string' ? action.trim().toLowerCase() : '';
+
+    if (normalizedAction === 'stop') {
+      if (Array.isArray(watcherIds) && watcherIds.length > 0) {
+        const batchRes = await stopMultipleWatchersAsAdmin({
+          supabase,
+          watcherIds,
+          adminUserId: adminCheck.userId,
+          adminEmail: adminCheck.email,
+          reason
+        });
+
+        if (!batchRes.ok) {
+          return res.status(batchRes.statusCode).json({
+            success: false,
+            error: batchRes.error || 'Failed to stop selected watchers.',
+            failures: batchRes.failures
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          message: batchRes.message,
+          receipt: batchRes.receipts[0] || null,
+          receipts: batchRes.receipts,
+          failures: batchRes.failures
+        });
+      }
+
+      const stopRes = await stopWatcherAsAdmin({
+        supabase,
+        watcherId,
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email,
+        reason
+      });
+
+      if (!stopRes.ok) {
+        return res.status(stopRes.statusCode).json({
+          success: false,
+          error: stopRes.error || 'Failed to stop watcher.'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: stopRes.message,
+        receipt: stopRes.receipt,
+        receipts: stopRes.receipt ? [stopRes.receipt] : []
+      });
+    }
+
+    if (normalizedAction === 'stop_multiple') {
+      const ids = Array.isArray(watcherIds) ? watcherIds : (watcherId ? [watcherId] : []);
+      const batchRes = await stopMultipleWatchersAsAdmin({
+        supabase,
+        watcherIds: ids,
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email,
+        reason
+      });
+
+      if (!batchRes.ok) {
+        return res.status(batchRes.statusCode).json({
+          success: false,
+          error: batchRes.error || 'Failed to stop selected watchers.',
+          failures: batchRes.failures
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: batchRes.message,
+        receipt: batchRes.receipts[0] || null,
+        receipts: batchRes.receipts,
+        failures: batchRes.failures
+      });
+    }
+
+    if (normalizedAction === 'restart' || normalizedAction === 'resume') {
+      const resUpdate = await updateWatcherStatusAsAdmin({
+        supabase,
+        watcherId,
+        targetStatus: 'active',
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email
+      });
+      return res.status(resUpdate.statusCode).json(
+        resUpdate.ok
+          ? { success: true, message: resUpdate.message, watcher: resUpdate.watcher }
+          : { success: false, error: resUpdate.error }
+      );
+    }
+
+    if (normalizedAction === 'pause') {
+      const resUpdate = await updateWatcherStatusAsAdmin({
+        supabase,
+        watcherId,
+        targetStatus: 'paused',
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email
+      });
+      return res.status(resUpdate.statusCode).json(
+        resUpdate.ok
+          ? { success: true, message: resUpdate.message, watcher: resUpdate.watcher }
+          : { success: false, error: resUpdate.error }
+      );
+    }
+
+    if (normalizedAction === 'delete') {
+      if (!watcherId) {
+        return res.status(400).json({ success: false, error: 'Watcher ID is required for deletion.' });
+      }
+      const { error: delErr } = await supabase.from('watchers').delete().eq('id', watcherId);
+      if (delErr) {
+        return res.status(500).json({ success: false, error: sanitizeErrorMessage(delErr) });
+      }
+      return res.status(200).json({ success: true, message: 'Watcher deleted by administrator.' });
+    }
+
+    if (normalizedAction === 'add_pair') {
+      if (!email || !symbol) {
+        return res.status(400).json({ success: false, error: 'Email and trading pair symbol are required.' });
+      }
+      const { data: profile } = await supabase.from('profiles').select('id').eq('email', String(email).trim()).maybeSingle();
+      if (!profile?.id) {
+        return res.status(404).json({ success: false, error: `No user profile found for ${email}.` });
+      }
+      const nowIso = new Date().toISOString();
+      const { data: created, error: insertErr } = await supabase
+        .from('watchers')
+        .insert({
+          user_id: profile.id,
+          selected_pair: symbol,
+          selected_timeframe: timeframe || 'H1',
+          status: 'active',
+          updated_at: nowIso
+        })
+        .select()
+        .maybeSingle();
+
+      if (insertErr) {
+        return res.status(500).json({ success: false, error: sanitizeErrorMessage(insertErr) });
+      }
+      return res.status(200).json({ success: true, message: `Watcher added for ${email} (${symbol}).`, watcher: created });
+    }
+
+    return res.status(400).json({ success: false, error: `Unsupported watcher action: ${normalizedAction || 'none'}` });
+  } catch (err: any) {
+    const safeErr = sanitizeErrorMessage(err);
+    console.error('[Admin Watchers Action Error]:', safeErr);
+    return res.status(500).json({ success: false, error: safeErr });
+  }
 }
 
 async function zone_history_handler(req: any, res: any) {
@@ -502,14 +778,13 @@ async function zone_history_handler(req: any, res: any) {
   }
 }
 
-async function watchers_handler(req: any, res: any) {
-  const supabase = getSupabase();
+async function watchers_handler(req: any, res: any, supabase: any) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
-    const { data } = await supabase.from('watchers').select('*');
-    return res.status(200).json({ success: true, watchers: data || [] });
+    const watchers = await enrichAdminWatchers(supabase);
+    return res.status(200).json({ success: true, watchers });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
   }
@@ -869,7 +1144,7 @@ async function backtest_runs_handler(req: any, res: any) {
   }
 }
 
-export default async function handler(req: any, res: any) {
+export default async function handler(req: any, res: any, supabaseOverride?: any) {
   // CORS configuration
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
@@ -880,7 +1155,7 @@ export default async function handler(req: any, res: any) {
     return res.status(200).end();
   }
 
-  const supabase = getSupabase();
+  const supabase = supabaseOverride || getSupabase();
 
   const authResult = await verifyAdminAuth(req, supabase);
 
@@ -911,10 +1186,10 @@ export default async function handler(req: any, res: any) {
     if (pathname.endsWith('/users/search')) return users_search_handler(req, res);
     if (pathname.endsWith('/notifications/history')) return notifications_history_handler(req, res);
     if (pathname.endsWith('/notifications/send')) return notifications_send_handler(req, res);
-    if (pathname.endsWith('/users/action')) return users_action_handler(req, res);
-    if (pathname.endsWith('/users')) return users_handler(req, res);
-    if (pathname.endsWith('/watchers/action')) return watchers_action_handler(req, res);
-    if (pathname.endsWith('/watchers')) return watchers_handler(req, res);
+    if (pathname.endsWith('/users/action')) return users_action_handler(req, res, supabase);
+    if (pathname.endsWith('/users')) return users_handler(req, res, supabase);
+    if (pathname.endsWith('/watchers/action')) return watchers_action_handler(req, res, supabase);
+    if (pathname.endsWith('/watchers')) return watchers_handler(req, res, supabase);
     if (pathname.endsWith('/inspector/candles')) return inspector_candles_handler(req, res);
     if (pathname.endsWith('/inspector/watcher-details')) return inspector_watcher_details_handler(req, res);
     if (pathname.endsWith('/signals')) return signals_handler(req, res);

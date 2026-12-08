@@ -314,7 +314,7 @@ Institutional-grade multi-timeframe strategy for intraday trend capture.
 
       // CRON OVERLAP PROTECTION: Atomic CAS lock on watchers.last_scan_at
       const lockTime = new Date().toISOString();
-      let lockQuery = supabase.from("watchers").update({ last_scan_at: lockTime }).eq("id", watcher.id);
+      let lockQuery = supabase.from("watchers").update({ last_scan_at: lockTime }).eq("id", watcher.id).eq("status", "active");
       if (watcher.last_scan_at) {
         lockQuery = lockQuery.eq("last_scan_at", watcher.last_scan_at);
       } else {
@@ -507,12 +507,24 @@ Market Data: ${JSON.stringify(marketData)}`;
                 `*Confidence:* ${signal.confidenceScore}/100\n\n` +
                 `*AI Reasoning:* ${signal.aiReasoning}`;
 
+              const { data: latestStatusRow } = await supabase
+                .from("watchers")
+                .select("status")
+                .eq("id", watcher.id)
+                .maybeSingle();
+
+              if (!latestStatusRow || latestStatusRow.status !== "active") {
+                console.log(`[WATCHER STOPPED] Skipping Telegram alert for stopped watcher ${watcher.id}`);
+                break;
+              }
+
               await sendTelegramMessage(telegramChatId, alertMessage);
               
               await supabase
                 .from("watchers")
                 .update({ last_signal_data: signalHash })
-                .eq("id", watcher.id);
+                .eq("id", watcher.id)
+                .eq("status", "active");
 
               telegramSent = true;
             }

@@ -76,6 +76,7 @@ import {
   needsSpreadRecoveryProbe,
   processSpreadAlertLifecycle
 } from '../../src/lib/spread-protection.js';
+import { assertWatcherStillActive } from '../../src/lib/admin-watcher-control.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -335,7 +336,8 @@ export async function registerSignal(
       await supabase
         .from("watchers")
         .update(payload)
-        .eq("id", watcher.id);
+        .eq("id", watcher.id)
+        .eq("status", "active");
     } catch (updateErr: any) {
       console.warn(`[registerSignal] Watcher timestamp update notice:`, updateErr.message);
     }
@@ -566,7 +568,7 @@ function extractStrategyTextById(strategyTextRaw: string, strategyId?: string): 
   return strategyTextRaw;
 }
 
-export default async function handler(req: any, res: any) {
+export default async function handler(req: any, res: any, supabaseOverride?: any) {
   try {
     console.log("[CRON STEP 1] Handler entered");
     const startTime = Date.now();
@@ -592,17 +594,19 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    if (!supabaseUrl) {
-      console.error("[CRON ERROR] SUPABASE_URL_MISSING: The Supabase URL (SUPABASE_URL or VITE_SUPABASE_URL) is not set.");
-      return res.status(500).json({ success: false, error: "SUPABASE_URL_MISSING" });
-    }
-    if (!supabaseKey) {
-      console.error("[CRON ERROR] SUPABASE_KEY_MISSING: The Supabase key (SUPABASE_SERVICE_ROLE_KEY or VITE_SUPABASE_ANON_KEY) is not set.");
-      return res.status(500).json({ success: false, error: "SUPABASE_KEY_MISSING" });
+    if (!supabaseOverride) {
+      if (!supabaseUrl) {
+        console.error("[CRON ERROR] SUPABASE_URL_MISSING: The Supabase URL (SUPABASE_URL or VITE_SUPABASE_URL) is not set.");
+        return res.status(500).json({ success: false, error: "SUPABASE_URL_MISSING" });
+      }
+      if (!supabaseKey) {
+        console.error("[CRON ERROR] SUPABASE_KEY_MISSING: The Supabase key (SUPABASE_SERVICE_ROLE_KEY or VITE_SUPABASE_ANON_KEY) is not set.");
+        return res.status(500).json({ success: false, error: "SUPABASE_KEY_MISSING" });
+      }
     }
     
     // 2. Initialize Core Services Early (Stage 8 Scope Safety)
-    const supabase = createClient(supabaseUrl, supabaseKey);
+    const supabase = supabaseOverride || createClient(supabaseUrl, supabaseKey);
     const brokerProvider = getBrokerProvider();
 
     // Enforce JSON content type from the very beginning
@@ -1186,7 +1190,11 @@ export default async function handler(req: any, res: any) {
       // =====================================================================
       cronTimer.startStage("CAS Idempotency Lock", watcher.id);
       const lockTime = now.toISOString();
-      let lockQuery = supabase.from("watchers").update({ last_scan_at: lockTime }).eq("id", watcher.id);
+      let lockQuery = supabase
+        .from("watchers")
+        .update({ last_scan_at: lockTime })
+        .eq("id", watcher.id)
+        .eq("status", "active");
       if (watcher.last_scan_at) {
         lockQuery = lockQuery.eq("last_scan_at", watcher.last_scan_at);
       } else {
@@ -1195,8 +1203,14 @@ export default async function handler(req: any, res: any) {
       
       const { data: lockedData, error: lockErr } = await lockQuery.select();
       if (lockErr || !lockedData || lockedData.length === 0) {
-        console.log(`[Idempotency] Watcher ${watcher.id} already being processed by another cron. Skipping.`);
-        skipped.push({ userId, reason: "Duplicate execution protected" });
+        const freshCheck = await assertWatcherStillActive(supabase, watcher.id);
+        if (!freshCheck.active) {
+          console.log(`[WATCHER STOPPED] Watcher ${watcher.id} is no longer active (status=${freshCheck.currentStatus || 'unknown'}). Aborting cron scan.`);
+          skipped.push({ userId, reason: "Watcher stopped by administrator or user" });
+        } else {
+          console.log(`[Idempotency] Watcher ${watcher.id} already being processed by another cron. Skipping.`);
+          skipped.push({ userId, reason: "Duplicate execution protected" });
+        }
         watchersSkippedCount++;
         return;
       }
@@ -1254,6 +1268,7 @@ export default async function handler(req: any, res: any) {
             updated_at: new Date().toISOString()
           })
           .eq("id", watcher.id)
+          .eq("status", "active")
           .select();
 
         if (cooldownResetErr || !cooldownResetData || cooldownResetData.length === 0) {
@@ -1306,7 +1321,7 @@ Reason: ${activeValidation.reason}`);
             cooldown_until: null,
             last_scan_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
-          }).eq("id", watcher.id);
+          }).eq("id", watcher.id).eq("status", "active");
 
           if (invalidUpdateErr) {
             console.error(`[ACTIVE STATE INVALID UPDATE ERROR] Watcher ID: ${watcher.id} failed to transition to WAITING:`, invalidUpdateErr.message);
@@ -1374,7 +1389,7 @@ Reason: ${activeValidation.reason}`);
               closed_at: new Date().toISOString(),
               cooldown_until: new Date(Date.now() + 60 * 60 * 1000).toISOString(), // 1 hour cooldown
               updated_at: new Date().toISOString()
-            }).eq("id", watcher.id);
+            }).eq("id", watcher.id).eq("status", "active");
 
             if (telegramChatId) {
               await sendTelegramMessage(telegramChatId, `🔔 Broker Reconciliation\nTrade for ${selectedPair} was closed at broker. Database synchronized.`);
@@ -1489,6 +1504,13 @@ Reason: ${activeValidation.reason}`);
 
         // Handle SL Reached FIRST (conservative STOP_LOSS_FIRST tie-breaking)
         if (exitEval.exitStatus === 'SL_HIT') {
+          const slActiveCheck = await assertWatcherStillActive(supabase, watcher.id);
+          if (!slActiveCheck.active) {
+            console.log(`[WATCHER STOPPED] Aborting SL transition/notification for stopped watcher ${watcher.id}.`);
+            skipped.push({ userId, reason: 'Watcher stopped before SL transition' });
+            watchersSkippedCount++;
+            return;
+          }
           console.log(`[STATE 2 - ACTIVE] ❌ Stop loss hit for Watcher ID: ${watcher.id} (${selectedPair})! Trigger: ${exitEval.triggeredBy}${exitEval.triggerCandleTimestamp ? ` @ ${exitEval.triggerCandleTimestamp}` : ''}, Exit price: ${resolvedExitPrice}, Spot: ${currentPrice}, SL: ${stopLoss}`);
 
           // Record completed trade to Learning Engine
@@ -1619,6 +1641,7 @@ Reason: ${activeValidation.reason}`);
               updated_at: new Date().toISOString()
             })
             .eq("id", watcher.id)
+            .eq("status", "active")
             .select();
 
           if (slCooldownErr || !slCooldownData || slCooldownData.length === 0) {
@@ -1636,6 +1659,13 @@ Reason: ${activeValidation.reason}`);
 
         // Handle TP Reached
         if (exitEval.exitStatus === 'TP_HIT') {
+          const tpActiveCheck = await assertWatcherStillActive(supabase, watcher.id);
+          if (!tpActiveCheck.active) {
+            console.log(`[WATCHER STOPPED] Aborting TP transition/notification for stopped watcher ${watcher.id}.`);
+            skipped.push({ userId, reason: 'Watcher stopped before TP transition' });
+            watchersSkippedCount++;
+            return;
+          }
           console.log(`[STATE 2 - ACTIVE] ✅ Target reached for Watcher ID: ${watcher.id} (${selectedPair})! Trigger: ${exitEval.triggeredBy}${exitEval.triggerCandleTimestamp ? ` @ ${exitEval.triggerCandleTimestamp}` : ''}, Exit price: ${resolvedExitPrice}, TP: ${takeProfit}`);
 
           // Record completed trade to Learning Engine
@@ -1733,6 +1763,7 @@ Reason: ${activeValidation.reason}`);
               updated_at: new Date().toISOString()
             })
             .eq("id", watcher.id)
+            .eq("status", "active")
             .select();
 
           if (tpCooldownErr || !tpCooldownData || tpCooldownData.length === 0) {
@@ -1935,7 +1966,8 @@ Reason: ${activeValidation.reason}`);
                 risk_percentage: accountConfig.riskPercentage,
                 updated_at: new Date().toISOString()
               })
-              .eq('id', watcher.id);
+              .eq('id', watcher.id)
+              .eq('status', 'active');
             watcher.account_size = accountConfig.accountSize;
             watcher.risk_percentage = accountConfig.riskPercentage;
           } catch (syncAcctErr) {
@@ -2132,7 +2164,8 @@ Reason: ${activeValidation.reason}`);
                last_scan_at: new Date().toISOString(),
                updated_at: new Date().toISOString()
             })
-            .eq("id", watcher.id);
+            .eq("id", watcher.id)
+            .eq("status", "active");
 
           return;
         }
@@ -2252,11 +2285,11 @@ Reason: ${activeValidation.reason}`);
               zone_invalidation_level: null,
               zone_tapped_at: null,
               updated_at: new Date().toISOString()
-            }).eq("id", watcher.id);
+            }).eq("id", watcher.id).eq("status", "active");
             if (htfClrErr && htfClrErr.message?.includes('zone_')) {
               await supabase.from("watchers").update({
                 updated_at: new Date().toISOString()
-              }).eq("id", watcher.id);
+              }).eq("id", watcher.id).eq("status", "active");
             }
             currentZone = null;
           } else {
@@ -2299,12 +2332,12 @@ Reason: ${activeValidation.reason}`);
               zone_type: null,
               zone_invalidation_level: null,
               updated_at: new Date().toISOString()
-            }).eq("id", watcher.id);
+            }).eq("id", watcher.id).eq("status", "active");
 
             if (invalidErr && invalidErr.message?.includes('zone_')) {
               await supabase.from("watchers").update({
                 updated_at: new Date().toISOString()
-              }).eq("id", watcher.id);
+              }).eq("id", watcher.id).eq("status", "active");
             }
 
             currentZone = null; // Cleared from active status, allows discovering fresh zone below in same cycle
@@ -2355,7 +2388,8 @@ Reason: ${activeValidation.reason}`);
                 last_analyzed_closed_candle_time: latestClosedCandleTime,
                 updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
 
             if (waitErr && waitErr.message?.includes('zone_')) {
               await supabase
@@ -2365,7 +2399,8 @@ Reason: ${activeValidation.reason}`);
                   last_analyzed_closed_candle_time: latestClosedCandleTime,
                   updated_at: new Date().toISOString()
                 })
-                .eq("id", watcher.id);
+                .eq("id", watcher.id)
+                .eq("status", "active");
             }
 
             watchersProcessedCount++;
@@ -2393,12 +2428,12 @@ Reason: ${activeValidation.reason}`);
               zone_status: currentZone.status,
               zone_tapped_at: new Date().toISOString(),
               updated_at: new Date().toISOString()
-            }).eq("id", watcher.id);
+            }).eq("id", watcher.id).eq("status", "active");
 
             if (tapErr && tapErr.message?.includes('zone_')) {
               await supabase.from("watchers").update({
                 updated_at: new Date().toISOString()
-              }).eq("id", watcher.id);
+              }).eq("id", watcher.id).eq("status", "active");
             }
           }
         }
@@ -2462,13 +2497,13 @@ Reason: ${activeValidation.reason}`);
                 zone_marked_at: new Date().toISOString(),
                 zone_tapped_at: discoveredZone.tappedAt,
                 updated_at: new Date().toISOString()
-              }).eq("id", watcher.id);
+              }).eq("id", watcher.id).eq("status", "active");
 
               if (markErr && markErr.message?.includes('zone_')) {
                 console.warn(`[Watcher Zone DB Notice] Notice: 'zone_data' columns missing in Supabase 'watchers' table (${markErr.message}). Zone stored in active server memory.`);
                 await supabase.from("watchers").update({
                   updated_at: new Date().toISOString()
-                }).eq("id", watcher.id);
+                }).eq("id", watcher.id).eq("status", "active");
               }
 
               console.log(`[ZONE MARKED & TAPPED] Watcher ID: ${watcher.id} (${selectedPair}): Newly discovered zone [${discoveredZone.low} - ${discoveredZone.high}] (${discoveredZone.type} ${discoveredZone.direction}) is already tapped by price (${activeCurrentPrice}). Proceeding to confirmation analysis in same cycle.`);
@@ -2496,13 +2531,13 @@ Reason: ${activeValidation.reason}`);
                 zone_marked_at: new Date().toISOString(),
                 zone_tapped_at: null,
                 updated_at: new Date().toISOString()
-              }).eq("id", watcher.id);
+              }).eq("id", watcher.id).eq("status", "active");
 
               if (markErr && markErr.message?.includes('zone_')) {
                 console.warn(`[Watcher Zone DB Notice] Notice: 'zone_data' columns missing in Supabase 'watchers' table (${markErr.message}). Zone stored in active server memory.`);
                 await supabase.from("watchers").update({
                   updated_at: new Date().toISOString()
-                }).eq("id", watcher.id);
+                }).eq("id", watcher.id).eq("status", "active");
               }
 
               console.log(`[ZONE_IDENTIFIED] Watcher ID: ${watcher.id} (${selectedPair}): Freshly marked zone [${discoveredZone.low} - ${discoveredZone.high}] (${discoveredZone.type} ${discoveredZone.direction}). Status: WAITING_FOR_TAP.`);
@@ -2534,7 +2569,8 @@ Reason: ${activeValidation.reason}`);
                   last_analyzed_closed_candle_time: latestClosedCandleTime,
                   updated_at: new Date().toISOString()
                 })
-                .eq("id", watcher.id);
+                .eq("id", watcher.id)
+                .eq("status", "active");
 
               watchersProcessedCount++;
               isWatcherSkipped = false;
@@ -2611,7 +2647,8 @@ Reason: ${activeValidation.reason}`);
               last_analyzed_closed_candle_time: latestClosedCandleTime,
               updated_at: new Date().toISOString()
             })
-            .eq("id", watcher.id);
+            .eq("id", watcher.id)
+            .eq("status", "active");
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
@@ -2826,7 +2863,8 @@ Action: LOCAL_NO_TRADE (Gemini API Bypassed - Quota 100% Preserved)
                  last_analyzed_closed_candle_time: latestClosedCandleTime,
                  updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
 
             currentZone = null;
           } else {
@@ -2837,7 +2875,8 @@ Action: LOCAL_NO_TRADE (Gemini API Bypassed - Quota 100% Preserved)
                  last_analyzed_closed_candle_time: latestClosedCandleTime,
                  updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
           }
 
           watchersProcessedCount++;
@@ -3262,7 +3301,7 @@ Output ONLY valid JSON.
                     gemini_status: profileStatus,
                     last_gemini_error: cleanErrMsg,
                     updated_at: new Date().toISOString()
-                  }).eq("id", watcher.id);
+                  }).eq("id", watcher.id).eq("status", "active");
                   watcher.gemini_status = profileStatus;
                   watcher.last_gemini_error = cleanErrMsg;
 
@@ -3287,7 +3326,7 @@ Output ONLY valid JSON.
                     quota_notification_sent: false,
                     resume_notification_sent: false,
                     updated_at: new Date().toISOString()
-                  }).eq("id", watcher.id);
+                  }).eq("id", watcher.id).eq("status", "active");
                   watcher.gemini_status = 'READY';
                   watcher.quota_notification_sent = false;
                   watcher.resume_notification_sent = false;
@@ -3456,7 +3495,7 @@ Output ONLY valid JSON.
               gemini_status: profileStatus,
               last_gemini_error: cleanErrorMessage,
               updated_at: new Date().toISOString()
-            }).eq("id", watcher.id);
+            }).eq("id", watcher.id).eq("status", "active");
             watcher.gemini_status = profileStatus;
             watcher.last_gemini_error = cleanErrorMessage;
 
@@ -3979,7 +4018,8 @@ Output ONLY valid JSON.
                    last_analyzed_closed_candle_time: latestClosedCandleTime,
                    updated_at: new Date().toISOString()
                 })
-                .eq("id", watcher.id);
+                .eq("id", watcher.id)
+                .eq("status", "active");
 
               currentZone = null;
             } else {
@@ -3990,7 +4030,8 @@ Output ONLY valid JSON.
                    last_analyzed_closed_candle_time: latestClosedCandleTime,
                    updated_at: new Date().toISOString()
                 })
-                .eq("id", watcher.id);
+                .eq("id", watcher.id)
+                .eq("status", "active");
             }
 
             logWatcherEvent('SIGNAL SKIPPED', logCtx, {
@@ -4177,7 +4218,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
                  last_analyzed_closed_candle_time: latestClosedCandleTime,
                  updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
 
             currentZone = null;
           } else {
@@ -4188,7 +4230,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
                  last_analyzed_closed_candle_time: latestClosedCandleTime,
                  updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
           }
 
           await recordEvaluation(supabase, {
@@ -4251,7 +4294,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
               last_analyzed_closed_candle_time: latestClosedCandleTime,
               updated_at: new Date().toISOString()
             })
-            .eq("id", watcher.id);
+            .eq("id", watcher.id)
+            .eq("status", "active");
 
           const scanDurationMs = Date.now() - scanStart;
           await recordEvaluation(supabase, {
@@ -4278,15 +4322,18 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           });
 
           if (spreadGateOutcome.status === 'BLOCKED_HIGH_SPREAD' || spreadGateOutcome.status === 'SPREAD_DATA_UNAVAILABLE') {
-            const spreadLifecycle = await processSpreadAlertLifecycle({
-              supabase,
-              watcher,
-              outcome: spreadGateOutcome,
-              chatId: telegramChatId,
-              sendFn: sendTelegramMessage
-            });
-            if (spreadLifecycle.sent) {
-              telegramMessagesSentCount++;
+            const spreadAlertActive = await assertWatcherStillActive(supabase, watcher.id);
+            if (spreadAlertActive.active) {
+              const spreadLifecycle = await processSpreadAlertLifecycle({
+                supabase,
+                watcher,
+                outcome: spreadGateOutcome,
+                chatId: telegramChatId,
+                sendFn: sendTelegramMessage
+              });
+              if (spreadLifecycle.sent) {
+                telegramMessagesSentCount++;
+              }
             }
           }
 
@@ -4487,7 +4534,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
                 last_analyzed_closed_candle_time: latestClosedCandleTime,
                 updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
 
             currentZone = null;
           } else {
@@ -4498,7 +4546,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
                 last_analyzed_closed_candle_time: latestClosedCandleTime,
                 updated_at: new Date().toISOString()
               })
-              .eq("id", watcher.id);
+              .eq("id", watcher.id)
+              .eq("status", "active");
           }
 
           const failedPropRules = (propFirmGateOutcome.decision?.checks || [])
@@ -4877,9 +4926,19 @@ Source: ${brokerQuote.source}`);
                last_analyzed_closed_candle_time: latestClosedCandleTime,
                updated_at: new Date().toISOString()
             })
-            .eq("id", watcher.id);
+            .eq("id", watcher.id)
+            .eq("status", "active");
 
           watchersProcessedCount++;
+          return;
+        }
+
+        // CRITICAL CONCURRENCY GUARD: Re-verify watcher was NOT stopped mid-scan before registering/dispatching signal!
+        const preDispatchActiveCheck = await assertWatcherStillActive(supabase, watcher.id);
+        if (!preDispatchActiveCheck.active) {
+          console.log(`[WATCHER STOPPED MID-SCAN] Aborting signal registration and Telegram alert for watcher ${watcher.id} (status=${preDispatchActiveCheck.currentStatus || 'unknown'}).`);
+          skipped.push({ userId, reason: 'Watcher stopped by administrator or user mid-scan' });
+          watchersSkippedCount++;
           return;
         }
 
@@ -4943,7 +5002,8 @@ Source: ${brokerQuote.source}`);
           .update({
              last_analyzed_closed_candle_time: latestClosedCandleTime
           })
-          .eq("id", watcher.id);
+          .eq("id", watcher.id)
+          .eq("status", "active");
 
         if (!isRegistered && (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) {
           logWatcherEvent('SIGNAL REGISTERED', logCtx, 'Failed to register signal or active trade already exists in database');
@@ -5069,6 +5129,7 @@ Source: ${brokerQuote.source}`);
           .from("watchers")
           .update(activePayload)
           .eq("id", watcher.id)
+          .eq("status", "active")
           .select();
 
         // Fallback 0: If optional position sizing / last_signal_data columns are not yet migrated, retry without them
@@ -5089,6 +5150,7 @@ Source: ${brokerQuote.source}`);
             .from("watchers")
             .update(activePayload)
             .eq("id", watcher.id)
+            .eq("status", "active")
             .select();
           activeUpdateRows = fallbackRes.data;
           activeUpdateErr = fallbackRes.error;
@@ -5101,6 +5163,7 @@ Source: ${brokerQuote.source}`);
             .from("watchers")
             .update(activePayload)
             .eq("id", watcher.id)
+            .eq("status", "active")
             .select();
           activeUpdateRows = fallbackRes.data;
           activeUpdateErr = fallbackRes.error;
@@ -5114,6 +5177,7 @@ Source: ${brokerQuote.source}`);
             .from("watchers")
             .update(activePayload)
             .eq("id", watcher.id)
+            .eq("status", "active")
             .select();
           activeUpdateRows = fallbackRes.data;
           activeUpdateErr = fallbackRes.error;
@@ -5136,6 +5200,7 @@ Source: ${brokerQuote.source}`);
             .from("watchers")
             .update(minPayload)
             .eq("id", watcher.id)
+            .eq("status", "active")
             .select();
           activeUpdateRows = fallbackRes.data;
           activeUpdateErr = fallbackRes.error;

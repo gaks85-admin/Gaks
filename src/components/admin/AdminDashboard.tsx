@@ -1354,30 +1354,61 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
     }
   };
 
-  const handleUserAction = async (userId: string, action: 'pause' | 'resume' | 'delete') => {
-    if (action === 'delete' && !window.confirm("Are you absolutely sure you want to STOP and DELETE this user's active watcher? This cannot be undone.")) {
+  const [stopReceipt, setStopReceipt] = useState<any | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const handleUserAction = async (
+    userId: string,
+    action: 'stop' | 'pause' | 'resume' | 'delete',
+    watcherId?: string | null
+  ) => {
+    if (action === 'delete' && !window.confirm("Are you absolutely sure you want to DELETE this user's watcher? This cannot be undone.")) {
       return;
     }
 
     setActionLoading(userId);
+    setActionError(null);
     try {
       const res = await fetchWithAuth('/api/admin/users/action', {
         method: 'POST',
-        body: JSON.stringify({ userId, action })
+        body: JSON.stringify({ userId, watcherId: watcherId || undefined, action })
       });
       const json = await res.json();
-      if (json.success) {
-        showToast(json.message || `Action ${action} executed successfully!`, 'success');
-        // Refresh local list
-        fetchUsers();
-        if (selectedUser && selectedUser.id === userId) {
-          setSelectedUser((prev: any) => ({ ...prev, watcher_status: action === 'pause' ? 'paused' : action === 'resume' ? 'active' : 'stopped' }));
+      if (res.ok && json.success) {
+        const msg = json.message || (action === 'stop' ? 'Watcher successfully stopped by administrator.' : `Action ${action} executed successfully!`);
+        showToast(msg, 'success');
+        if ((action === 'stop' || action === 'pause') && json.receipt) {
+          setStopReceipt(json.receipt);
         }
+        const nextStatus = action === 'stop' || action === 'delete' ? 'stopped' : action === 'pause' ? 'paused' : 'active';
+        setUsers((prev) =>
+          prev.map((u) =>
+            u.id === userId
+              ? {
+                  ...u,
+                  watcher_status: action === 'delete' ? 'none' : nextStatus,
+                  stopped_at: action === 'stop' ? (json.receipt?.stoppedAt || new Date().toISOString()) : (action === 'resume' ? null : u.stopped_at)
+                }
+              : u
+          )
+        );
+        if (selectedUser && selectedUser.id === userId) {
+          setSelectedUser((prev: any) => ({
+            ...prev,
+            watcher_status: action === 'delete' ? 'none' : nextStatus,
+            stopped_at: action === 'stop' ? (json.receipt?.stoppedAt || new Date().toISOString()) : prev?.stopped_at
+          }));
+        }
+        fetchUsers();
       } else {
-        showToast(json.error || "Failed executing user action.", 'error');
+        const errMsg = json.error || `Failed executing ${action} action (HTTP ${res.status}).`;
+        setActionError(errMsg);
+        showToast(errMsg, 'error');
       }
     } catch (err: any) {
-      showToast(err.message || "Action request failed.", 'error');
+      const errMsg = err.message || "Action request failed.";
+      setActionError(errMsg);
+      showToast(errMsg, 'error');
     } finally {
       setActionLoading(null);
     }
@@ -1448,6 +1479,40 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 dark:text-rose-400 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs font-semibold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-400 hover:text-rose-200 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {stopReceipt && (
+        <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-zinc-900 dark:text-zinc-100 space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>Watcher successfully stopped by administrator.</span>
+            </div>
+            <button onClick={() => setStopReceipt(null)} className="text-zinc-400 hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
+            <span>User: <strong className="text-zinc-950 dark:text-white">{stopReceipt.username || stopReceipt.email || stopReceipt.userId}</strong></span>
+            <span>Watcher ID: <strong className="text-zinc-950 dark:text-white">{stopReceipt.watcherId}</strong></span>
+            <span>Pair: <strong className="text-zinc-950 dark:text-white">{stopReceipt.pair}</strong></span>
+            <span>Previous Status: <strong className="uppercase">{stopReceipt.previousStatus}</strong></span>
+            <span>New Status: <strong className="uppercase text-rose-500">{stopReceipt.newStatus}</strong></span>
+            <span>Stop Time: <strong>{new Date(stopReceipt.stoppedAt).toLocaleString()}</strong></span>
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div className="flex flex-col items-center justify-center py-20 text-zinc-400">
@@ -1537,20 +1602,20 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                           View
                         </button>
                         
-                        {user.watcher_status === 'active' ? (
+                        {user.watcher_status === 'active' || user.watcher_status === 'paused' ? (
                           <button 
-                            onClick={() => handleUserAction(user.id, 'pause')}
+                            onClick={() => handleUserAction(user.id, 'stop', user.watcher_id)}
                             disabled={actionLoading !== null}
-                            className="p-1.5 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 rounded-lg transition-colors cursor-pointer"
-                            title="Pause Scanner"
+                            className="px-2 py-1 text-[10px] font-bold text-rose-500 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
+                            title="Stop Watcher"
                           >
-                            <Pause className="w-3.5 h-3.5" />
+                            <Power className="w-3 h-3" /> Stop
                           </button>
                         ) : (
                           <button 
-                            onClick={() => handleUserAction(user.id, 'resume')}
-                            disabled={actionLoading !== null}
-                            className="p-1.5 text-zinc-200 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer"
+                            onClick={() => handleUserAction(user.id, 'resume', user.watcher_id)}
+                            disabled={actionLoading !== null || !user.watcher_id}
+                            className="p-1.5 text-zinc-200 hover:bg-zinc-800 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
                             title="Resume Scanner"
                           >
                             <Play className="w-3.5 h-3.5" />
@@ -1558,9 +1623,9 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                         )}
 
                         <button 
-                          onClick={() => handleUserAction(user.id, 'delete')}
-                          disabled={actionLoading !== null}
-                          className="p-1.5 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer"
+                          onClick={() => handleUserAction(user.id, 'delete', user.watcher_id)}
+                          disabled={actionLoading !== null || !user.watcher_id}
+                          className="p-1.5 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
                           title="Delete Watcher"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -1645,8 +1710,13 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                   <span>Status: <strong className="text-zinc-800 dark:text-zinc-200 uppercase">{selectedUser.watcher_status}</strong></span>
                   <span>Trading Pair: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_pair}</strong></span>
                   <span>Timeframe: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_timeframe}</strong></span>
-                  <span>Strategy: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_strategy}</strong></span>
+                  <span>Strategy: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_strategy || 'Default'}</strong></span>
                 </div>
+                {selectedUser.watcher_id && (
+                  <div className="text-[10px] font-mono text-zinc-400 pt-1 border-t border-zinc-200 dark:border-zinc-900">
+                    Watcher ID: {selectedUser.watcher_id}
+                  </div>
+                )}
               </div>
 
               <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40 text-[10px] font-mono flex justify-between items-center text-zinc-500">
@@ -1656,24 +1726,27 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
             </div>
 
             <div className="flex gap-2.5 pt-2">
-              {selectedUser.watcher_status === 'active' ? (
+              {selectedUser.watcher_status === 'active' || selectedUser.watcher_status === 'paused' ? (
                 <button 
-                  onClick={() => handleUserAction(selectedUser.id, 'pause')}
-                  className="flex-1 py-2 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-xs font-bold hover:bg-amber-500/20 transition-all cursor-pointer"
+                  onClick={() => handleUserAction(selectedUser.id, 'stop', selectedUser.watcher_id)}
+                  disabled={actionLoading !== null}
+                  className="flex-1 py-2 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-500 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-all cursor-pointer flex items-center justify-center gap-1.5"
                 >
-                  Pause Scanner
+                  <Power className="w-3.5 h-3.5" /> Stop Watcher
                 </button>
               ) : (
                 <button 
-                  onClick={() => handleUserAction(selectedUser.id, 'resume')}
-                  className="flex-1 py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold hover:bg-zinc-700 transition-all cursor-pointer"
+                  onClick={() => handleUserAction(selectedUser.id, 'resume', selectedUser.watcher_id)}
+                  disabled={actionLoading !== null || !selectedUser.watcher_id}
+                  className="flex-1 py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold hover:bg-zinc-700 transition-all cursor-pointer disabled:opacity-40"
                 >
                   Activate Scanner
                 </button>
               )}
               <button 
-                onClick={() => handleUserAction(selectedUser.id, 'delete')}
-                className="py-2 px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-all cursor-pointer flex items-center justify-center"
+                onClick={() => handleUserAction(selectedUser.id, 'delete', selectedUser.watcher_id)}
+                disabled={actionLoading !== null || !selectedUser.watcher_id}
+                className="py-2 px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-all cursor-pointer flex items-center justify-center disabled:opacity-40"
                 title="Delete Scanner"
               >
                 <Trash2 className="w-4 h-4" />
@@ -1698,6 +1771,14 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
   const [watchers, setWatchers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [stopReceipts, setStopReceipts] = useState<any[]>([]);
+  const [selectedUserFilter, setSelectedUserFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [searchWatcherQuery, setSearchWatcherQuery] = useState<string>('');
+  const [selectedWatcherIds, setSelectedWatcherIds] = useState<string[]>([]);
+  const [batchStopping, setBatchStopping] = useState(false);
+
   const [scanWatcherId, setScanWatcherId] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [scanningStatus, setScanningStatus] = useState<string>('');
@@ -1728,16 +1809,20 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
         })
       });
       const json = await res.json();
-      if (json.success) {
+      if (res.ok && json.success) {
         showToast(json.message || "Watcher added successfully!", "success");
         setShowAddPairModal(false);
         setAddEmail('');
         fetchWatchers();
       } else {
-        showToast(json.error || "Failed to add watcher.", "error");
+        const errMsg = json.error || "Failed to add watcher.";
+        setActionError(errMsg);
+        showToast(errMsg, "error");
       }
     } catch (err: any) {
-      showToast(err.message || "Request failed.", "error");
+      const errMsg = err.message || "Request failed.";
+      setActionError(errMsg);
+      showToast(errMsg, "error");
     } finally {
       setAddLoading(false);
     }
@@ -1748,8 +1833,8 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
     try {
       const res = await fetchWithAuth('/api/admin/watchers');
       const json = await res.json();
-      if (json.success) {
-        setWatchers(json.watchers);
+      if (res.ok && json.success) {
+        setWatchers(json.watchers || []);
         setError(null);
       } else {
         setError(json.error || "Failed to load watchers.");
@@ -1762,6 +1847,8 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
   };
 
   const handleWatcherAction = async (watcherId: string, action: 'restart' | 'stop' | 'force_scan' | 'delete') => {
+    setActionError(null);
+
     if (action === 'force_scan') {
       setScanWatcherId(watcherId);
       setScanningStatus("Initializing Twelve Data price feed and launching Gemini model analysis...");
@@ -1772,17 +1859,21 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
           body: JSON.stringify({ watcherId, action })
         });
         const json = await res.json();
-        if (json.success) {
+        if (res.ok && json.success) {
           showToast(json.message || "Force scan completed successfully!", 'success');
           setScanningStatus("Scan complete. Displaying results.");
           setFoundSignals(json.signals || []);
           fetchWatchers();
         } else {
-          showToast(json.error || "Failed to force scan.", 'error');
+          const errMsg = json.error || "Failed to force scan.";
+          setActionError(errMsg);
+          showToast(errMsg, 'error');
           setScanWatcherId(null);
         }
       } catch (err: any) {
-        showToast(err.message || "Error during scanning process.", 'error');
+        const errMsg = err.message || "Error during scanning process.";
+        setActionError(errMsg);
+        showToast(errMsg, 'error');
         setScanWatcherId(null);
       }
       return;
@@ -1795,16 +1886,83 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
         body: JSON.stringify({ watcherId, action })
       });
       const json = await res.json();
-      if (json.success) {
-        showToast(json.message || `Watcher status updated to ${action}!`, 'success');
+      if (res.ok && json.success) {
+        if (action === 'stop') {
+          const confirmedReceipts = Array.isArray(json.receipts) && json.receipts.length > 0
+            ? json.receipts
+            : (json.receipt ? [json.receipt] : []);
+          const receipt = confirmedReceipts[0];
+          const confirmedMsg = json.message || "Watcher successfully stopped by administrator.";
+          showToast(confirmedMsg, 'success');
+          if (confirmedReceipts.length > 0) {
+            setStopReceipts(prev => [...confirmedReceipts, ...prev].slice(0, 6));
+          }
+          setWatchers(prev =>
+            prev.map(w =>
+              w.id === watcherId
+                ? {
+                    ...w,
+                    status: receipt?.newStatus || 'stopped',
+                    stopped_at: receipt?.stoppedAt || new Date().toISOString()
+                  }
+                : w
+            )
+          );
+          setSelectedWatcherIds(prev => prev.filter(id => id !== watcherId));
+        } else {
+          showToast(json.message || `Watcher ${action} completed.`, 'success');
+        }
         fetchWatchers();
       } else {
-        showToast(json.error || "Failed watcher operation.", 'error');
+        const errMsg = json.error || `Failed watcher ${action} operation (HTTP ${res.status}).`;
+        setActionError(errMsg);
+        showToast(errMsg, 'error');
       }
     } catch (err: any) {
-      showToast(err.message || "Request failed.", 'error');
+      const errMsg = err.message || "Request failed.";
+      setActionError(errMsg);
+      showToast(errMsg, 'error');
     } finally {
       setActionLoading(null);
+    }
+  };
+
+  const handleBatchStopSelected = async () => {
+    if (selectedWatcherIds.length === 0) return;
+    setBatchStopping(true);
+    setActionError(null);
+    try {
+      const res = await fetchWithAuth('/api/admin/watchers/action', {
+        method: 'POST',
+        body: JSON.stringify({ watcherIds: selectedWatcherIds, action: 'stop_multiple' })
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        const confirmedReceipts = Array.isArray(json.receipts) ? json.receipts : [];
+        showToast(json.message || "Watcher successfully stopped by administrator.", 'success');
+        if (confirmedReceipts.length > 0) {
+          setStopReceipts(prev => [...confirmedReceipts, ...prev].slice(0, 6));
+          const stoppedMap = new Map(confirmedReceipts.map((r: any) => [r.watcherId, r]));
+          setWatchers(prev =>
+            prev.map(w => {
+              const r: any = stoppedMap.get(w.id);
+              return r ? { ...w, status: r.newStatus, stopped_at: r.stoppedAt } : w;
+            })
+          );
+        }
+        setSelectedWatcherIds([]);
+        fetchWatchers();
+      } else {
+        const errMsg = json.error || "Failed to stop selected watchers.";
+        setActionError(errMsg);
+        showToast(errMsg, 'error');
+      }
+    } catch (err: any) {
+      const errMsg = err.message || "Batch stop request failed.";
+      setActionError(errMsg);
+      showToast(errMsg, 'error');
+    } finally {
+      setBatchStopping(false);
     }
   };
 
@@ -1812,15 +1970,93 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
     fetchWatchers();
   }, []);
 
+  const uniqueUserOptions = Array.from(
+    new Map(
+      watchers.map(w => [
+        w.user_id,
+        {
+          userId: w.user_id,
+          label: w.username && w.username !== w.email ? `${w.username} (${w.email})` : (w.email || w.user_id)
+        }
+      ])
+    ).values()
+  );
+
+  const filteredWatchers = watchers.filter(w => {
+    if (selectedUserFilter !== 'ALL' && w.user_id !== selectedUserFilter) return false;
+    if (statusFilter !== 'ALL' && (w.status || '').toLowerCase() !== statusFilter.toLowerCase()) return false;
+    if (searchWatcherQuery.trim()) {
+      const q = searchWatcherQuery.toLowerCase().trim();
+      const matches =
+        String(w.email || '').toLowerCase().includes(q) ||
+        String(w.username || '').toLowerCase().includes(q) ||
+        String(w.user_id || '').toLowerCase().includes(q) ||
+        String(w.id || '').toLowerCase().includes(q) ||
+        String(w.selected_pair || '').toLowerCase().includes(q);
+      if (!matches) return false;
+    }
+    return true;
+  });
+
+  const toggleWatcherSelection = (id: string) => {
+    setSelectedWatcherIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
+  };
+
   return (
     <div className="p-6 space-y-6">
       {/* Header & Controls */}
-      <div className="flex justify-between items-center pb-2 border-b border-zinc-200 dark:border-zinc-900">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-3 border-b border-zinc-200 dark:border-zinc-900">
         <div>
-          <h3 className="text-lg font-bold text-zinc-950 dark:text-white font-display">Active Scanners</h3>
-          <p className="text-xs text-zinc-500">Autonomous market watchers currently registered in Supabase.</p>
+          <h3 className="text-lg font-bold text-zinc-950 dark:text-white font-display">All User Market Watchers</h3>
+          <p className="text-xs text-zinc-500">Select any user, inspect their watcher ID, and stop active scanners across all accounts.</p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <select
+            value={selectedUserFilter}
+            onChange={e => setSelectedUserFilter(e.target.value)}
+            className="bg-white dark:bg-zinc-950 text-xs text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2 focus:outline-none cursor-pointer"
+            title="Filter by User"
+          >
+            <option value="ALL">All Users ({uniqueUserOptions.length})</option>
+            {uniqueUserOptions.map(opt => (
+              <option key={opt.userId} value={opt.userId}>{opt.label}</option>
+            ))}
+          </select>
+
+          <select
+            value={statusFilter}
+            onChange={e => setStatusFilter(e.target.value)}
+            className="bg-white dark:bg-zinc-950 text-xs text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2 focus:outline-none cursor-pointer"
+            title="Filter by Watcher Status"
+          >
+            <option value="ALL">All Statuses</option>
+            <option value="active">Active Only</option>
+            <option value="stopped">Stopped Only</option>
+            <option value="paused">Paused Only</option>
+          </select>
+
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400" />
+            <input
+              type="text"
+              placeholder="Search user, watcher ID, pair..."
+              value={searchWatcherQuery}
+              onChange={e => setSearchWatcherQuery(e.target.value)}
+              className="bg-white dark:bg-zinc-950 text-xs text-zinc-800 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-900 rounded-xl pl-8 pr-3 py-2 w-48 focus:outline-none"
+            />
+          </div>
+
+          {selectedWatcherIds.length > 0 && (
+            <button
+              onClick={handleBatchStopSelected}
+              disabled={batchStopping}
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Power className="w-3.5 h-3.5" />
+              {batchStopping ? 'Stopping...' : `Stop Selected (${selectedWatcherIds.length})`}
+            </button>
+          )}
+
           <button 
             onClick={() => setShowAddPairModal(true)}
             className="flex items-center gap-1.5 px-4 py-2 bg-sky-500 hover:bg-sky-400 text-black text-xs font-bold rounded-lg transition-colors cursor-pointer shadow-sm"
@@ -1834,6 +2070,67 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
         </div>
       </div>
 
+      {/* Backend Error Banner (Never fake success) */}
+      {actionError && (
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-500 dark:text-rose-400 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs font-semibold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>Stop Watcher Error: {actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-400 hover:text-rose-200 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Administrator Stop Confirmation Receipt(s) */}
+      {stopReceipts.length > 0 && (
+        <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>Watcher successfully stopped by administrator.</span>
+            </div>
+            <button onClick={() => setStopReceipts([])} className="text-zinc-400 hover:text-zinc-200 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="space-y-2">
+            {stopReceipts.map((r, idx) => (
+              <div
+                key={`${r.watcherId}-${r.stoppedAt}-${idx}`}
+                className="p-3 rounded-xl bg-white/60 dark:bg-zinc-950/70 border border-emerald-500/20 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px] font-mono text-zinc-700 dark:text-zinc-300"
+              >
+                <div>
+                  <span className="text-[9px] uppercase text-zinc-500 block">User / ID</span>
+                  <strong className="text-zinc-950 dark:text-white break-all">{r.username || r.email || r.userId}</strong>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-zinc-500 block">Watcher ID</span>
+                  <strong className="text-zinc-950 dark:text-white break-all">{r.watcherId}</strong>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-zinc-500 block">Trading Pair</span>
+                  <strong className="text-zinc-950 dark:text-white">{r.pair}</strong>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-zinc-500 block">Previous Status</span>
+                  <strong className="uppercase">{r.previousStatus}</strong>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-zinc-500 block">New Status</span>
+                  <strong className="uppercase text-rose-500">{r.newStatus}</strong>
+                </div>
+                <div>
+                  <span className="text-[9px] uppercase text-zinc-500 block">Stop Timestamp</span>
+                  <strong>{new Date(r.stoppedAt).toLocaleString()}</strong>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {loading ? (
         <div className="flex flex-col items-center justify-center py-20 text-zinc-400">
           <RefreshCw className="w-8 h-8 animate-spin text-sky-500 mb-3" />
@@ -1844,10 +2141,10 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
           <AlertTriangle className="w-5 h-5" />
           <span className="text-sm font-semibold">{error}</span>
         </div>
-      ) : watchers.length === 0 ? (
+      ) : filteredWatchers.length === 0 ? (
         <div className="p-12 text-center text-zinc-400 dark:text-zinc-500 border border-dashed border-zinc-200 dark:border-zinc-900 rounded-2xl bg-zinc-50 dark:bg-zinc-950/20">
           <Eye className="w-8 h-8 mx-auto mb-2 text-zinc-300 dark:text-zinc-700" />
-          <p className="text-xs font-semibold">No scanner entries in database.</p>
+          <p className="text-xs font-semibold">No matching watchers found.</p>
         </div>
       ) : (
         <div className="bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-900 rounded-2xl overflow-hidden shadow-sm dark:shadow-xl">
@@ -1855,17 +2152,34 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-zinc-200 dark:border-zinc-900 text-[10px] font-bold uppercase tracking-wider text-zinc-500 bg-zinc-100 dark:bg-zinc-950/50">
-                  <th className="py-4 px-5">User Account</th>
+                  <th className="py-4 px-4 w-8">
+                    <input
+                      type="checkbox"
+                      checked={
+                        filteredWatchers.some(w => w.status !== 'stopped') &&
+                        filteredWatchers.filter(w => w.status !== 'stopped').every(w => selectedWatcherIds.includes(w.id))
+                      }
+                      onChange={e => {
+                        if (e.target.checked) {
+                          setSelectedWatcherIds(filteredWatchers.filter(w => w.status !== 'stopped').map(w => w.id));
+                        } else {
+                          setSelectedWatcherIds([]);
+                        }
+                      }}
+                      title="Select all non-stopped watchers"
+                    />
+                  </th>
+                  <th className="py-4 px-5">User Account & Watcher ID</th>
                   <th className="py-4 px-5">Pair</th>
                   <th className="py-4 px-5">Timeframe</th>
                   <th className="py-4 px-5">Status</th>
                   <th className="py-4 px-5">Gemini Health</th>
-                  <th className="py-4 px-5">Last Scan</th>
+                  <th className="py-4 px-5">Last Scan / Stopped</th>
                   <th className="py-4 px-5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                {watchers.map(watcher => {
+                {filteredWatchers.map(watcher => {
                   const gStatus = watcher.gemini_status || 'READY';
                   const gStatusLabel = 
                     gStatus === 'QUOTA_EXHAUSTED' ? 'WAITING FOR QUOTA' :
@@ -1880,19 +2194,27 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
 
                   return (
                     <tr key={watcher.id} className="border-b border-zinc-200 dark:border-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-900/30 transition-colors">
+                      <td className="py-4 px-4">
+                        <input
+                          type="checkbox"
+                          checked={selectedWatcherIds.includes(watcher.id)}
+                          onChange={() => toggleWatcherSelection(watcher.id)}
+                        />
+                      </td>
                       <td className="py-4 px-5">
                         <div className="flex flex-col">
-                          <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">{watcher.email}</span>
-                          <span className="text-[9px] font-mono text-zinc-400 dark:text-zinc-600 mt-0.5">Watcher ID: {watcher.id.substring(0, 8)}...</span>
+                          <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">{watcher.email || watcher.username || watcher.user_id}</span>
+                          <span className="text-[9px] font-mono text-zinc-400 dark:text-zinc-500 mt-0.5">User ID: {watcher.user_id}</span>
+                          <span className="text-[9px] font-mono text-zinc-500 dark:text-zinc-400 mt-0.5">Watcher ID: {watcher.id}</span>
                         </div>
                       </td>
                       <td className="py-4 px-5 font-bold text-xs text-zinc-700 dark:text-zinc-300">{watcher.selected_pair}</td>
                       <td className="py-4 px-5 text-xs text-zinc-500 dark:text-zinc-400 font-semibold">{watcher.selected_timeframe}</td>
                       <td className="py-4 px-5">
                         <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
-                          watcher.status === 'active' ? 'bg-zinc-800 text-zinc-200 border-zinc-700' :
+                          watcher.status === 'active' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' :
                           watcher.status === 'paused' ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20' :
-                          'bg-zinc-100 dark:bg-zinc-900 text-zinc-400 dark:text-zinc-500 border-zinc-200 dark:border-zinc-900'
+                          'bg-rose-500/10 text-rose-400 border-rose-500/20'
                         }`}>
                           {watcher.status}
                         </span>
@@ -1915,7 +2237,14 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
                         </div>
                       </td>
                       <td className="py-4 px-5 text-xs text-zinc-400 font-mono">
-                        {watcher.last_scan_at ? new Date(watcher.last_scan_at).toLocaleString() : 'Never'}
+                        <div className="flex flex-col gap-0.5">
+                          <span>{watcher.last_scan_at ? new Date(watcher.last_scan_at).toLocaleString() : 'Never'}</span>
+                          {watcher.stopped_at && watcher.status === 'stopped' && (
+                            <span className="text-[10px] text-rose-400">
+                              Stopped: {new Date(watcher.stopped_at).toLocaleString()}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-4 px-5">
                         <div className="flex items-center justify-end gap-3">
@@ -1937,11 +2266,11 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
 
                           <button 
                             onClick={() => handleWatcherAction(watcher.id, 'stop')}
-                            disabled={actionLoading === watcher.id}
-                            className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer"
-                            title="Stop Scanner"
+                            disabled={actionLoading === watcher.id || watcher.status === 'stopped'}
+                            className="px-2.5 py-1 text-[10px] font-bold text-rose-400 bg-rose-500/10 border border-rose-500/20 hover:bg-rose-500/20 rounded-lg transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-40"
+                            title="Stop Watcher"
                           >
-                            <Power className="w-3.5 h-3.5" />
+                            <Power className="w-3 h-3" /> Stop Watcher
                           </button>
 
                           <button 
