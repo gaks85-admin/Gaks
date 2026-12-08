@@ -1,4 +1,6 @@
 import { TradingPreferences } from '../types.js';
+import { extractAccountTypeTokens } from './prop-firm-service.js';
+import { parseNumericField, resolvePersonalCapitalFromPrefs } from './account-config-resolver.js';
 
 export type AssetClass = 'Forex' | 'Gold' | 'Indices' | 'Crypto';
 
@@ -205,6 +207,23 @@ export function parseRiskRewardRatio(ratioStr?: string | null): number {
   return !isNaN(parsed) && parsed > 0 ? parsed : 2;
 }
 
+export type PositionSizeRejectionCategory =
+  | 'INVALID_ACCOUNT_CONFIG'
+  | 'INVALID_TRADE_GEOMETRY'
+  | 'MIN_LOT_EXCEEDS_RISK_BUDGET'
+  | 'RISK_BUDGET_EXCEEDED'
+  | 'INSUFFICIENT_BALANCE';
+
+export interface PositionSizeAccountContext {
+  accountType: 'personal' | 'prop';
+  firmName?: string | null;
+  accountPhase?: string | null;
+  accountSize: number;
+  riskPercentage: number;
+  riskBudgetDollar: number;
+  configSource?: string;
+}
+
 export interface PositionSizeParams {
   accountSize: number;
   riskPercentage: number;
@@ -228,6 +247,10 @@ export interface PositionSizeParams {
   commissionPerLot?: number;
   accountCurrency?: string;
   conversionRate?: number;
+  accountType?: 'personal' | 'prop';
+  firmName?: string | null;
+  accountPhase?: string | null;
+  configSource?: string;
 }
 
 export interface PositionSizeResult {
@@ -243,6 +266,8 @@ export interface PositionSizeResult {
   expectedProfit?: number;
   reason?: string;
   skipReason?: string;
+  rejectionCategory?: PositionSizeRejectionCategory;
+  accountContext?: PositionSizeAccountContext;
   executableLotDisplay?: string;
   positionMode?: 'AUTO_RISK' | 'FIXED_LOT';
   exactLotSize?: number;
@@ -311,42 +336,43 @@ function getPricePrecision(spec: InstrumentSpec, price: number): number {
 }
 
 export function extractRiskPreferences(prefsRecord?: Partial<TradingPreferences> | null, _userId?: string) {
-  let accountSize = 10000;
-  if (prefsRecord?.custom_capital) {
-    const parsed = parseFloat(String(prefsRecord.custom_capital).replace(/[^0-9.]/g, ''));
-    if (!isNaN(parsed) && parsed > 0) {
-      accountSize = parsed;
-    }
-  }
+  const tokens = extractAccountTypeTokens(prefsRecord?.account_type);
+  const resolvedCapital = resolvePersonalCapitalFromPrefs(prefsRecord as Record<string, any> | null | undefined);
+  const accountSize = resolvedCapital !== null && resolvedCapital > 0 ? resolvedCapital : 10000;
 
   let riskPercentage = 1;
   if (prefsRecord?.preferred_risk) {
-    const parsed = parseFloat(String(prefsRecord.preferred_risk).replace(/[^0-9.]/g, ''));
-    if (!isNaN(parsed) && parsed > 0) {
+    const parsed = parseNumericField(prefsRecord.preferred_risk);
+    if (parsed !== null && parsed > 0) {
       riskPercentage = parsed;
     }
   }
 
-  let maxDailyLossAmount = 100;
+  let maxDailyLossAmount = tokens.maxDailyLoss ?? 100;
   const maxLossStr = prefsRecord?.max_daily_risk || prefsRecord?.max_daily_loss;
   if (maxLossStr) {
-    const parsed = parseFloat(String(maxLossStr).replace(/[^0-9.]/g, ''));
-    if (!isNaN(parsed) && parsed > 0) {
+    const parsed = parseNumericField(maxLossStr);
+    if (parsed !== null && parsed > 0) {
       maxDailyLossAmount = parsed;
     }
   }
 
-  const positionMode = prefsRecord?.position_sizing_mode || prefsRecord?.position_mode || 'AUTO_RISK';
-  const preferredLotSize = prefsRecord?.preferred_lot_size || (prefsRecord?.fixed_lot_size ? parseFloat(prefsRecord.fixed_lot_size) : undefined);
+  const rawPosMode = prefsRecord?.position_sizing_mode || prefsRecord?.position_mode || tokens.positionMode || 'AUTO_RISK';
+  const positionMode: 'AUTO_RISK' | 'FIXED_LOT' = rawPosMode === 'FIXED_LOT' ? 'FIXED_LOT' : 'AUTO_RISK';
+  const preferredLotSize =
+    parseNumericField(prefsRecord?.preferred_lot_size) ??
+    parseNumericField(prefsRecord?.fixed_lot_size) ??
+    tokens.fixedLotSize;
 
   return {
+    accountType: tokens.accountType,
     accountSize,
     riskPercentage,
     maxDailyLossAmount,
     positionMode,
-    preferredLotSize,
+    preferredLotSize: preferredLotSize !== null && preferredLotSize !== undefined && preferredLotSize > 0 ? preferredLotSize : undefined,
     riskRewardStr: prefsRecord?.risk_reward_ratio || prefsRecord?.risk_reward || '1:2',
-    maxDailyRiskStr: prefsRecord?.max_daily_risk || prefsRecord?.max_daily_loss || '3%'
+    maxDailyRiskStr: prefsRecord?.max_daily_risk || prefsRecord?.max_daily_loss || (tokens.maxDailyLoss ? `$${tokens.maxDailyLoss}` : '3%')
   };
 }
 
@@ -367,15 +393,38 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
     spreadPips = 0,
     slippagePips = 0,
     commissionPerLot = 0,
-    direction = 'BUY'
+    direction = 'BUY',
+    accountType,
+    firmName,
+    accountPhase,
+    configSource
   } = params;
+
+  const accountDescriptor = accountType === 'prop'
+    ? `Prop Firm${firmName ? ` (${firmName})` : ''} `
+    : accountType === 'personal'
+      ? 'Personal '
+      : '';
+
+  const accountContext: PositionSizeAccountContext = {
+    accountType: accountType || 'personal',
+    firmName: firmName ?? null,
+    accountPhase: accountPhase ?? null,
+    accountSize: Number.isFinite(accountSize) ? accountSize : 0,
+    riskPercentage: Number.isFinite(riskPercentage) ? riskPercentage : 0,
+    riskBudgetDollar:
+      Number.isFinite(accountSize) && Number.isFinite(riskPercentage) && accountSize > 0 && riskPercentage > 0
+        ? Math.round(((accountSize * riskPercentage) / 100) * 100) / 100
+        : 0,
+    configSource
+  };
 
   const dir = params.direction
     ? (String(params.direction).toUpperCase() === 'SELL' ? 'SELL' : 'BUY')
     : (stopLoss > entryPrice ? 'SELL' : 'BUY');
 
   if (!Number.isFinite(accountSize) || accountSize <= 0) {
-    const reason = 'Invalid account size';
+    const reason = `Invalid ${accountDescriptor.trim() ? `${accountDescriptor.trim()} ` : ''}account size (${String(accountSize)})`;
     return {
       accepted: false,
       lots: 0,
@@ -393,6 +442,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       expectedLossAtRequiredLot: 0,
       expectedLossAtMinLot: 0,
       rrValidationPassed: false,
+      rejectionCategory: 'INVALID_ACCOUNT_CONFIG',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -419,6 +470,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       expectedLossAtRequiredLot: 0,
       expectedLossAtMinLot: 0,
       rrValidationPassed: false,
+      rejectionCategory: 'INVALID_TRADE_GEOMETRY',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -452,6 +505,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       expectedLossAtRequiredLot: 0,
       expectedLossAtMinLot: 0,
       rrValidationPassed: false,
+      rejectionCategory: 'INVALID_TRADE_GEOMETRY',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -506,6 +561,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       contractSize,
       expectedLossAtRequiredLot: 0,
       expectedLossAtMinLot: 0,
+      rejectionCategory: 'INVALID_TRADE_GEOMETRY',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -540,6 +597,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       contractSize,
       expectedLossAtRequiredLot: 0,
       expectedLossAtMinLot: 0,
+      rejectionCategory: 'INVALID_TRADE_GEOMETRY',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -575,6 +634,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
         contractSize,
         expectedLossAtRequiredLot: 0,
         expectedLossAtMinLot,
+        rejectionCategory: 'INVALID_ACCOUNT_CONFIG',
+        accountContext,
         reason,
         skipReason: reason
       };
@@ -603,6 +664,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
         contractSize,
         expectedLossAtRequiredLot: Math.round((preferredLotSize * lossPerLot + preferredLotSize * commissionPerLot) * 100) / 100,
         expectedLossAtMinLot,
+        rejectionCategory: 'MIN_LOT_EXCEEDS_RISK_BUDGET',
+        accountContext,
         reason,
         skipReason: reason
       };
@@ -614,7 +677,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
     const expectedProfit = Math.round((finalLots * tpDistance * contractSize * conversionFactor) * 100) / 100;
 
     if (expectedLoss >= accountSize) {
-      const reason = `Fixed lot order rejected: Expected loss ($${expectedLoss.toFixed(2)}) exceeds available account balance ($${accountSize.toFixed(2)}).`;
+      const reason = `Fixed lot order rejected: Expected loss ($${expectedLoss.toFixed(2)}) exceeds available ${accountDescriptor}account balance ($${accountSize.toFixed(2)}).`;
       return {
         accepted: false,
         lots: 0,
@@ -636,6 +699,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
         contractSize,
         expectedLossAtRequiredLot: expectedLoss,
         expectedLossAtMinLot,
+        rejectionCategory: 'INSUFFICIENT_BALANCE',
+        accountContext,
         reason,
         skipReason: reason
       };
@@ -644,7 +709,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
     if (riskPercentage > 0) {
       const riskBudget = (accountSize * riskPercentage) / 100;
       if (expectedLoss > Math.round(riskBudget * 100) / 100) {
-        const reason = `Fixed lot order rejected: A ${finalLots} lot position risks $${expectedLoss.toFixed(2)} (including spreads, slippage, and commission), which exceeds your ${riskPercentage}% risk budget ($${riskBudget.toFixed(2)}).`;
+        const reason = `Fixed lot order rejected: On a $${accountSize.toFixed(2)} ${accountDescriptor}account, a ${finalLots} lot position risks $${expectedLoss.toFixed(2)} (including spreads, slippage, and commission), which exceeds your ${riskPercentage}% risk budget ($${riskBudget.toFixed(2)}).`;
         return {
           accepted: false,
           lots: 0,
@@ -666,6 +731,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
           contractSize,
           expectedLossAtRequiredLot: expectedLoss,
           expectedLossAtMinLot,
+          rejectionCategory: 'RISK_BUDGET_EXCEEDED',
+          accountContext,
           reason,
           skipReason: reason
         };
@@ -684,6 +751,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       riskAmount: expectedLoss,
       expectedLoss,
       expectedProfit,
+      accountContext,
       executableLotDisplay: finalLots.toFixed(2),
       positionMode: 'FIXED_LOT',
       exactLotSize: finalLots,
@@ -698,7 +766,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
 
   // 2. Handle AUTO_RISK Mode
   if (!Number.isFinite(riskPercentage) || riskPercentage <= 0) {
-    const reason = 'Invalid risk percentage';
+    const reason = `Invalid ${accountDescriptor.trim() ? `${accountDescriptor.trim()} ` : ''}risk percentage (${String(riskPercentage)})`;
     return {
       accepted: false,
       lots: 0,
@@ -719,6 +787,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       expectedLossAtRequiredLot: 0,
       expectedLossAtMinLot,
       rrValidationPassed: true,
+      rejectionCategory: 'INVALID_ACCOUNT_CONFIG',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -736,7 +806,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
   if (finalLots < minLot) {
     const roundedRiskBudget = Math.floor(riskAmount * 100) / 100;
     if (expectedLossAtMinLot > roundedRiskBudget + 0.00001) {
-      const reason = `Order rejected: On a $${accountSize.toFixed(2)} account, the smallest trade (${minLot} lot) risks $${expectedLossAtMinLot.toFixed(2)} (including commissions/costs), which exceeds your ${riskPercentage}% budget ($${roundedRiskBudget.toFixed(2)}).`;
+      const reason = `Order rejected: On a $${accountSize.toFixed(2)} ${accountDescriptor}account, the smallest trade (${minLot} lot) risks $${expectedLossAtMinLot.toFixed(2)} (including commissions/costs), which exceeds your ${riskPercentage}% budget ($${roundedRiskBudget.toFixed(2)}).`;
       return {
         accepted: false,
         lots: 0,
@@ -758,6 +828,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
         contractSize,
         expectedLossAtRequiredLot,
         expectedLossAtMinLot,
+        rejectionCategory: 'MIN_LOT_EXCEEDS_RISK_BUDGET',
+        accountContext,
         reason,
         skipReason: reason
       };
@@ -766,7 +838,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
     if (expectedLossAtMinLot < accountSize) {
       finalLots = minLot;
     } else {
-      const reason = `Insufficient balance: Broker minimum lot (${minLot}) risks $${expectedLossAtMinLot.toFixed(2)} but you only have $${accountSize.toFixed(2)} available.`;
+      const reason = `Insufficient balance: Broker minimum lot (${minLot}) risks $${expectedLossAtMinLot.toFixed(2)} but your ${accountDescriptor}account only has $${accountSize.toFixed(2)} available.`;
       return {
         accepted: false,
         lots: 0,
@@ -788,6 +860,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
         contractSize,
         expectedLossAtRequiredLot,
         expectedLossAtMinLot,
+        rejectionCategory: 'INSUFFICIENT_BALANCE',
+        accountContext,
         reason,
         skipReason: reason
       };
@@ -800,7 +874,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
   const expectedProfit = Math.round((finalLots * tpDistance * contractSize * conversionFactor) * 100) / 100;
 
   if (expectedLoss >= accountSize) {
-    const reason = `Order rejected: Expected loss ($${expectedLoss.toFixed(2)}) exceeds available account balance ($${accountSize.toFixed(2)}).`;
+    const reason = `Order rejected: Expected loss ($${expectedLoss.toFixed(2)}) exceeds available ${accountDescriptor}account balance ($${accountSize.toFixed(2)}).`;
     return {
       accepted: false,
       lots: 0,
@@ -822,6 +896,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       contractSize,
       expectedLossAtRequiredLot,
       expectedLossAtMinLot,
+      rejectionCategory: 'INSUFFICIENT_BALANCE',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -829,7 +905,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
 
   const roundedRiskBudget = Math.floor(riskAmount * 100) / 100;
   if (expectedLoss > roundedRiskBudget + 0.00001) {
-    const reason = `Order rejected: Calculated risk ($${expectedLoss.toFixed(2)}) exceeds your strict ${riskPercentage}% budget ($${roundedRiskBudget.toFixed(2)}). Try increasing balance or reducing stop loss distance.`;
+    const reason = `Order rejected: On a $${accountSize.toFixed(2)} ${accountDescriptor}account, calculated risk ($${expectedLoss.toFixed(2)}) exceeds your strict ${riskPercentage}% budget ($${roundedRiskBudget.toFixed(2)}). Try increasing balance or reducing stop loss distance.`;
     return {
       accepted: false,
       lots: 0,
@@ -851,6 +927,8 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
       contractSize,
       expectedLossAtRequiredLot,
       expectedLossAtMinLot,
+      rejectionCategory: 'RISK_BUDGET_EXCEEDED',
+      accountContext,
       reason,
       skipReason: reason
     };
@@ -868,6 +946,7 @@ export function calculatePositionSize(params: PositionSizeParams): PositionSizeR
     riskAmount: Math.round(riskAmount * 100) / 100,
     expectedLoss,
     expectedProfit,
+    accountContext,
     executableLotDisplay: finalLots.toFixed(2),
     positionMode: 'AUTO_RISK',
     exactLotSize,

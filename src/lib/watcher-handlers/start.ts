@@ -17,6 +17,7 @@ import {
   resolveEffectiveMaxSpread,
   tryGetSpreadUnitSpec
 } from '../spread-units.js';
+import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js';
 
 /**
  * Self-contained Supabase client initialization.
@@ -435,22 +436,32 @@ export default async function handler(req: any, res: any) {
       }
     }
 
-    const preferredRisk = prefsRecord?.preferred_risk || '';
-    const riskReward = prefsRecord?.risk_reward || '';
+    const accountConfig = await resolveAuthoritativeAccountConfig({
+      userId,
+      prefsRecord: prefsError ? undefined : (prefsRecord ?? null),
+      prefsFetchError: prefsError ? prefsError.message : null,
+      supabase
+    });
 
-    if (!preferredRisk.trim() || !riskReward.trim()) {
-      console.log("[Watcher Start] Termination: Risk settings incomplete.");
-      await sendTelegramMessage(telegramChatId, "❌ *Market Watcher Activation Failed*\n\nReason: Risk settings are incomplete. Please define and save your Preferred Risk and Risk:Reward Ratio under the Risk & Sizing section first.");
+    const riskReward = prefsRecord?.risk_reward || accountConfig.riskRewardStr || '';
+    if (!accountConfig.valid || (accountConfig.accountType === 'personal' && !String(prefsRecord?.risk_reward || '').trim())) {
+      const configErrMsg = !accountConfig.valid
+        ? (accountConfig.errorMessage || "Account risk configuration is incomplete. Please configure your Strategy & Account settings first.")
+        : "Risk settings are incomplete. Please define and save your Preferred Risk and Risk:Reward Ratio under the Risk & Sizing section first.";
+      console.log(`[Watcher Start] Termination: Account/Risk configuration invalid (${accountConfig.errorCode || 'MISSING_RISK_REWARD'}).`);
+      await sendTelegramMessage(telegramChatId, `❌ *Market Watcher Activation Failed*\n\nReason: ${configErrMsg}`);
       console.log("[Watcher Activation] FAILED at Step 7:", {
         step: 7,
-        reason: "Risk settings are incomplete. Please define and save your Preferred Risk and Risk:Reward Ratio under the Risk & Sizing section first.",
+        reason: configErrMsg,
+        errorCode: accountConfig.errorCode || 'INCOMPLETE_RISK_SETTINGS',
         user_id: userId,
         selected_pair: selectedPair,
         selected_timeframe: selectedTimeframe
       });
       return res.status(400).json({
         success: false,
-        error: "Risk settings are incomplete. Please define and save your Preferred Risk and Risk:Reward Ratio under the Risk & Sizing section first."
+        errorCode: accountConfig.errorCode || 'INCOMPLETE_RISK_SETTINGS',
+        error: configErrMsg
       });
     }
 
@@ -594,25 +605,14 @@ export default async function handler(req: any, res: any) {
     // 8. Requirements met! Create or update the user's watcher record
     const nowString = new Date().toISOString();
     
-    // Parse capital size and risk percentage for structured watchers columns
-    let accountSize: number | null = null;
-    if (prefsRecord) {
-      const cap = prefsRecord.capital === 'Custom'
-        ? (prefsRecord.custom_capital || prefsRecord.capital || "")
-        : (prefsRecord.capital || prefsRecord.custom_capital || "");
-      const cleanedCap = String(cap).replace(/[^0-9.]/g, "");
-      if (cleanedCap) {
-        accountSize = parseFloat(cleanedCap);
-      }
-    }
-
-    let riskPercentage: number | null = null;
-    if (prefsRecord && prefsRecord.preferred_risk) {
-      const cleanedRisk = String(prefsRecord.preferred_risk).replace(/[^0-9.]/g, "");
-      if (cleanedRisk) {
-        riskPercentage = parseFloat(cleanedRisk);
-      }
-    }
+    // Authoritative account size and risk percentage (Personal vs Prop Firm)
+    const accountSize: number = accountConfig.accountSize;
+    const riskPercentage: number = accountConfig.riskPercentage;
+    console.log(
+      `[Watcher Start] Authoritative Account Config: ${accountConfig.accountTypeLabel}` +
+      `${accountConfig.firmName ? ` (${accountConfig.firmName})` : ''} | ` +
+      `Balance: $${accountSize.toLocaleString()} | Risk: ${riskPercentage}% ($${accountConfig.riskBudgetDollar.toFixed(2)}) | Source: ${accountConfig.configSource}`
+    );
 
     const finalTimeframe = selectedTimeframe || 'H1';
     const computedInterval = timeframeToMinutes(finalTimeframe);
@@ -784,12 +784,17 @@ export default async function handler(req: any, res: any) {
           : `\n*Spread Protection:* Enabled (Unrecognized unit for ${displayPair} — new entries blocked safely)`)
       : '';
 
+    const accountHeaderLine = accountConfig.accountType === 'prop'
+      ? `*Account Mode:* PROP FIRM (${accountConfig.firmName || 'Prop Firm'}${accountConfig.accountPhase ? ` — ${accountConfig.accountPhase}` : ''})\n`
+      : `*Account Mode:* PERSONAL\n`;
+
     const telegramSuccess = await sendTelegramMessage(telegramChatId, `✅ *Gaks AI Market Watcher Activated*\n\n` +
       `*Status:* Active 🟢\n` +
       `*Pairs Monitored:* ${displayPair}\n` +
       `*Strategy:* ${strategyDetails.name} (${strategyDetails.isDefault ? 'Default' : 'Custom'})\n` +
-      `*Account Size:* $${accountSize || 'Not set'}\n` +
-      `*Risk:* ${riskPercentage ? riskPercentage + '%' : 'Not set'}\n` +
+      accountHeaderLine +
+      `*Account Size:* $${accountSize.toLocaleString()}\n` +
+      `*Risk:* ${riskPercentage}% ($${accountConfig.riskBudgetDollar.toFixed(2)})\n` +
       `*Scan Interval:* Every ${computedInterval} minutes` +
       spreadNoticeTelegram +
       initialTrendNotice +
@@ -800,6 +805,16 @@ export default async function handler(req: any, res: any) {
     return res.json({
       success: true,
       message: activationMessage,
+      account_config: {
+        account_type: accountConfig.accountType,
+        account_type_label: accountConfig.accountTypeLabel,
+        firm_name: accountConfig.firmName,
+        account_phase: accountConfig.accountPhase,
+        account_size: accountSize,
+        risk_percentage: riskPercentage,
+        risk_budget_dollar: accountConfig.riskBudgetDollar,
+        config_source: accountConfig.configSource
+      },
       spread_protection: {
         enabled: spreadSettings.enabled,
         max_allowed_spread: effectiveSpreadPolicy?.maxAllowedSpread ?? null,

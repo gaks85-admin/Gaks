@@ -43,6 +43,7 @@ import { resolveHigherTimeframeTrend } from "../htf-trend-engine.js";
 import { evaluateWatcherPropFirmGate, WatcherPropFirmGateResult } from "../prop-firm-watcher-gate.js";
 import { evaluateEconomicNewsGate } from "../economic-news-gate.js";
 import { evaluateHighSpreadGate, HighSpreadGateOutcome } from "../spread-protection.js";
+import { resolveAuthoritativeAccountConfig } from "../account-config-resolver.js";
 import { redactSecretsInText, sanitizeErrorMessage } from "../secret-sanitizer.js";
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
@@ -646,22 +647,55 @@ export default async function handler(req: any, res: any) {
       }
     }
     
-    // 4. Strategy Loaded
-    const { data: prefsRecord } = await supabase
+    // 4. Strategy Loaded & Authoritative Account Config Resolved
+    const { data: prefsRecord, error: prefsError } = await supabase
       .from("trading_preferences")
       .select("*")
       .eq("user_id", userId)
       .maybeSingle();
 
+    const accountConfig = await resolveAuthoritativeAccountConfig({
+      userId,
+      prefsRecord: prefsError ? undefined : (prefsRecord ?? null),
+      prefsFetchError: prefsError ? prefsError.message : null,
+      supabase
+    });
+
+    if (!accountConfig.valid) {
+      console.warn(`[Manual Scan] Account config invalid for watcher ${watcher.id} (${accountConfig.errorCode}): ${accountConfig.errorMessage}`);
+      return res.status(400).json({
+        success: false,
+        status: 'INVALID_ACCOUNT_CONFIG',
+        errorCode: accountConfig.errorCode,
+        error: accountConfig.errorMessage
+      });
+    }
+
+    if (watcher.account_size !== accountConfig.accountSize || watcher.risk_percentage !== accountConfig.riskPercentage) {
+      try {
+        await supabase
+          .from("watchers")
+          .update({
+            account_size: accountConfig.accountSize,
+            risk_percentage: accountConfig.riskPercentage,
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", watcher.id);
+        watcher.account_size = accountConfig.accountSize;
+        watcher.risk_percentage = accountConfig.riskPercentage;
+      } catch (syncAcctErr) {
+        console.warn(`[Manual Scan] Non-fatal watcher telemetry sync failure for ${watcher.id}:`, syncAcctErr);
+      }
+    }
+
     const strategyText = extractStrategyTextById(prefsRecord?.strategy_text || '', watcher.strategy_id);
 
-    const riskPrefs = extractRiskPreferences(prefsRecord, userId);
-    const accountSize = riskPrefs.accountSize;
-    const riskPercentage = riskPrefs.riskPercentage;
-    const riskRewardStr = riskPrefs.riskRewardStr;
-    const maxDailyRiskStr = riskPrefs.maxDailyRiskStr;
-    const positionMode = riskPrefs.positionMode;
-    const preferredLotSize = riskPrefs.preferredLotSize;
+    const accountSize = accountConfig.accountSize;
+    const riskPercentage = accountConfig.riskPercentage;
+    const riskRewardStr = accountConfig.riskRewardStr;
+    const maxDailyRiskStr = accountConfig.maxDailyRiskStr;
+    const positionMode = accountConfig.positionMode;
+    const preferredLotSize = accountConfig.preferredLotSize;
 
     // 5. Compiled Strategy Loaded
     const compiledStrategy = compileStrategy(strategyText);
@@ -1805,7 +1839,7 @@ Reason: ${adaptiveReq.reason}
           equityState: {
             ...equityState,
             dailyPnL,
-            maxDailyLossAmount: riskPrefs.maxDailyLossAmount
+            maxDailyLossAmount: accountConfig.maxDailyLossAmount
           },
           candidate: {
             pair: symbol,
@@ -1857,7 +1891,11 @@ Reason: ${adaptiveReq.reason}
         direction: analysis.signal,
         riskRewardStr: riskRewardStr,
         positionMode: positionMode,
-        preferredLotSize: preferredLotSize
+        preferredLotSize: preferredLotSize,
+        accountType: accountConfig.accountType,
+        firmName: accountConfig.firmName,
+        accountPhase: accountConfig.accountPhase,
+        configSource: accountConfig.configSource
       });
 
       console.log(`
@@ -1988,30 +2026,13 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
     // === ECONOMIC NEWS GATE (Personal & Prop Firm) ===
     let newsGateOutcome: any = null;
     if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
-      const rawAccType = prefsRecord?.account_type ? String(prefsRecord.account_type).toLowerCase() : 'personal';
-      const isProp = rawAccType.startsWith('prop');
-      
-      let newsRestEnabled = false;
-      let bufBefore = 30;
-      let bufAfter = 30;
-
-      if (isProp) {
-        const { data: pfData } = await supabase.from('prop_firm_settings').select('*').eq('user_id', userId).maybeSingle();
-        newsRestEnabled = pfData?.news_restriction_enabled === true;
-        bufBefore = Number(pfData?.news_buffer_before_minutes ?? 5);
-        bufAfter = Number(pfData?.news_buffer_after_minutes ?? 5);
-      } else {
-        newsRestEnabled = prefsRecord?.news_restriction_enabled === true;
-        bufBefore = Number(prefsRecord?.news_buffer_before_minutes ?? 30);
-        bufAfter = Number(prefsRecord?.news_buffer_after_minutes ?? 30);
-      }
-
+      const isProp = accountConfig.accountType === 'prop';
       newsGateOutcome = await evaluateEconomicNewsGate({
         accountType: isProp ? 'prop' : 'personal',
         symbol,
-        newsRestrictionEnabled: newsRestEnabled,
-        bufferBeforeMinutes: bufBefore,
-        bufferAfterMinutes: bufAfter,
+        newsRestrictionEnabled: accountConfig.newsRestrictionEnabled,
+        bufferBeforeMinutes: accountConfig.newsBufferBeforeMinutes,
+        bufferAfterMinutes: accountConfig.newsBufferAfterMinutes,
         supabase
       });
 
@@ -2053,7 +2074,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
         symbol,
         rawAccountType: prefsRecord?.account_type,
         proposedTradeRisk,
-        currentMarketPrice: currentScanPrice
+        currentMarketPrice: currentScanPrice,
+        propFirmSettings: accountConfig.propFirmSettings
       });
 
       if (!propFirmGateOutcome.allowed) {
@@ -2182,8 +2204,39 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       gates: gatesList
     });
 
+    const executionBlockedByConfig =
+      posSizeResult?.rejectionCategory === 'INVALID_ACCOUNT_CONFIG' ||
+      propFirmGateOutcome?.blockCategory === 'INVALID_ACCOUNT_CONFIG';
+
+    const executionEligibility = (analysis.signal === 'BUY' || analysis.signal === 'SELL')
+      ? {
+          eligible: true,
+          category: 'ELIGIBLE',
+          reason: 'All execution and risk gates passed.'
+        }
+      : {
+          eligible: false,
+          category:
+            (propFirmGateOutcome && !propFirmGateOutcome.allowed ? propFirmGateOutcome.blockCategory : undefined) ||
+            posSizeResult?.rejectionCategory ||
+            (riskResult?.skipReason ? 'RISK_OR_QUALITY_GATE' : 'NO_SETUP'),
+          reason: riskResult?.skipReason || (analysis.reasoning?.join?.('; ') || 'No setup executed')
+        };
+
     const decisionSnapshot: Record<string, any> = {
       attribution,
+      accountContext: {
+        accountType: accountConfig.accountType,
+        accountTypeLabel: accountConfig.accountTypeLabel,
+        firmName: accountConfig.firmName,
+        accountPhase: accountConfig.accountPhase,
+        accountSize: accountConfig.accountSize,
+        riskPercentage: accountConfig.riskPercentage,
+        riskBudgetDollar: accountConfig.riskBudgetDollar,
+        configSource: accountConfig.configSource
+      },
+      zoneDetected: Boolean(currentZone),
+      executionEligibility,
       ...(spreadGateOutcome?.auditRecord
         ? { spreadEvaluation: spreadGateOutcome.auditRecord }
         : {}),
@@ -2192,6 +2245,7 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
             propFirmEvaluation: {
               allowed: propFirmGateOutcome.allowed,
               blockReason: propFirmGateOutcome.blockReason,
+              blockCategory: propFirmGateOutcome.blockCategory,
               details: propFirmGateOutcome.details,
               checks: propFirmGateOutcome.decision?.checks || []
             }
@@ -2205,7 +2259,7 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       analysis.signal = 'NO_TRADE';
     }
 
-    if ((analysis.signal === 'NO_TRADE' || (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) && currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED')) {
+    if ((analysis.signal === 'NO_TRADE' || (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) && currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED') && !executionBlockedByConfig) {
       const rejectReason = analysis.reasoning?.join('; ') || 'Manual scan quality control rejected setup';
       recordRejectedZone(watcher.id, currentZone, rejectReason);
       console.log(`[ZONE REJECTED BY QUALITY CONTROL] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] was rejected by quality control: ${rejectReason}. Clearing zone to prevent dwelling. Waiting for another zone to appear.`);

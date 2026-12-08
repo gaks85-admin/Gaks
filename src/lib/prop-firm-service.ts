@@ -30,35 +30,143 @@ export interface PropFirmSettings {
   updated_at?: string;
 }
 
-export function resolvePersistedAccountType(rawType?: string | null): AccountType {
-  if (!rawType) return 'personal';
-  const clean = String(rawType).toLowerCase().trim();
-  if (
-    clean === 'prop' ||
-    clean === 'prop_firm' ||
-    clean === 'propfirm' ||
-    clean === 'acct_type:prop' ||
-    clean.endsWith(':prop') ||
-    clean.endsWith(':prop_firm')
-  ) {
-    return 'prop';
-  }
-  return 'personal';
+export interface AccountTypeTokens {
+  raw: string;
+  accountType: AccountType;
+  isExplicit: boolean;
+  positionMode?: 'AUTO_RISK' | 'FIXED_LOT';
+  fixedLotSize?: number;
+  maxDailyLoss?: number;
+  analysisMode?: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
 }
 
-export async function getPropFirmSettings(supabaseClient: any, userId: string): Promise<PropFirmSettings | null> {
-  if (!supabaseClient || !userId) return null;
+const isPropToken = (token: string): boolean => (
+  token === 'prop' ||
+  token === 'prop_firm' ||
+  token === 'propfirm' ||
+  token === 'acct_type:prop' ||
+  token === 'acct_type:prop_firm' ||
+  token === 'acct_type:propfirm' ||
+  token.endsWith(':prop') ||
+  token.endsWith(':prop_firm')
+);
+
+const isPersonalToken = (token: string): boolean => (
+  token === 'personal' ||
+  token === 'personal_account' ||
+  token === 'acct_type:personal' ||
+  token.endsWith(':personal')
+);
+
+export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTokens {
+  if (!rawType) {
+    return { raw: '', accountType: 'personal', isExplicit: false };
+  }
+  const raw = String(rawType).trim();
+  const clean = raw.toLowerCase();
+  if (!clean) {
+    return { raw, accountType: 'personal', isExplicit: false };
+  }
+
+  const segments = clean.split('|').map(s => s.trim()).filter(Boolean);
+  const primary = segments[0] || clean;
+
+  let accountType: AccountType = 'personal';
+  let isExplicit = false;
+
+  if (isPropToken(primary)) {
+    accountType = 'prop';
+    isExplicit = true;
+  } else if (isPersonalToken(primary)) {
+    accountType = 'personal';
+    isExplicit = true;
+  } else {
+    for (const seg of segments) {
+      if (seg.startsWith('acct_type:') || seg === 'prop' || seg === 'prop_firm' || seg === 'propfirm') {
+        if (isPropToken(seg)) {
+          accountType = 'prop';
+          isExplicit = true;
+          break;
+        }
+        if (isPersonalToken(seg)) {
+          accountType = 'personal';
+          isExplicit = true;
+          break;
+        }
+      }
+    }
+  }
+
+  let positionMode: 'AUTO_RISK' | 'FIXED_LOT' | undefined;
+  let fixedLotSize: number | undefined;
+  let maxDailyLoss: number | undefined;
+  let analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY' | undefined;
+
+  for (const seg of segments) {
+    const upper = seg.toUpperCase();
+    if (upper === 'MODE:FIXED_LOT') {
+      positionMode = 'FIXED_LOT';
+    } else if (upper === 'MODE:AUTO_RISK') {
+      positionMode = 'AUTO_RISK';
+    } else if (upper.startsWith('LOT:')) {
+      const lotNum = parseFloat(upper.slice(4).replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(lotNum) && lotNum > 0) fixedLotSize = lotNum;
+    } else if (upper.startsWith('MAXLOSS:')) {
+      const maxNum = parseFloat(upper.slice(8).replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(maxNum) && maxNum > 0) maxDailyLoss = maxNum;
+    } else if (upper.startsWith('ANALYSIS:')) {
+      const modeVal = upper.slice(9).trim();
+      if (modeVal === 'HYBRID' || modeVal === 'RULE_ONLY' || modeVal === 'AI_ONLY') {
+        analysisMode = modeVal;
+      }
+    }
+  }
+
+  return {
+    raw,
+    accountType,
+    isExplicit,
+    positionMode,
+    fixedLotSize,
+    maxDailyLoss,
+    analysisMode
+  };
+}
+
+export function resolvePersistedAccountType(rawType?: string | null): AccountType {
+  return extractAccountTypeTokens(rawType).accountType;
+}
+
+export interface PropFirmSettingsFetchResult {
+  settings: PropFirmSettings | null;
+  error: string | null;
+}
+
+export async function getPropFirmSettingsWithStatus(
+  supabaseClient: any,
+  userId: string
+): Promise<PropFirmSettingsFetchResult> {
+  if (!supabaseClient || !userId) {
+    return { settings: null, error: !supabaseClient ? 'Supabase client unavailable' : 'User ID missing' };
+  }
   try {
     const { data, error } = await supabaseClient
       .from('prop_firm_settings')
       .select('*')
       .eq('user_id', userId)
       .maybeSingle();
-    if (error || !data) return null;
-    return data as PropFirmSettings;
-  } catch {
-    return null;
+    if (error) {
+      return { settings: null, error: error.message || String(error) };
+    }
+    return { settings: (data as PropFirmSettings) || null, error: null };
+  } catch (err: any) {
+    return { settings: null, error: err?.message || 'Failed to query prop_firm_settings' };
   }
+}
+
+export async function getPropFirmSettings(supabaseClient: any, userId: string): Promise<PropFirmSettings | null> {
+  const res = await getPropFirmSettingsWithStatus(supabaseClient, userId);
+  return res.settings;
 }
 
 export async function savePropFirmSettings(

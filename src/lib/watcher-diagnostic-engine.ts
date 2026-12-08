@@ -5,6 +5,7 @@ import { compileStrategy } from './strategy-compiler.js';
 import { evaluateDecision } from './decision-engine.js';
 import { extractMarketStructure } from './market-structure-engine.js';
 import { extractRiskPreferences, calculatePositionSize } from './risk-engine.js';
+import { resolveAuthoritativeAccountConfig } from './account-config-resolver.js';
 import { resolveUserGeminiKey } from './gemini-key-resolver.js';
 import { executeBoundedGeminiCall, GEMINI_MARKET_WATCHER_MODEL } from './geminiWrapper.js';
 import { evaluateQualityGate } from './quality-gate.js';
@@ -310,9 +311,10 @@ export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promis
   const compiledStrategy = compileStrategy(rawStrategyText);
   const strategyHash = computeHash(rawStrategyText);
 
-  const riskPrefs = extractRiskPreferences(profile?.risk_preferences || watcher.risk_preferences, watcher.account_balance || 10000);
-  const accountBalance = riskPrefs.accountSize || 10000;
-  const riskPercent = riskPrefs.riskPercentage || 1.0;
+  const accountConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
+  const fallbackRiskPrefs = extractRiskPreferences(profile?.risk_preferences || watcher.risk_preferences, userId);
+  const accountBalance = accountConfig.valid ? accountConfig.accountSize : (fallbackRiskPrefs.accountSize || watcher.account_size || watcher.account_balance || 10000);
+  const riskPercent = accountConfig.valid ? accountConfig.riskPercentage : (fallbackRiskPrefs.riskPercentage || watcher.risk_percentage || 1.0);
   const targetRr = 2.0;
 
   const strategySnapshot = {
@@ -562,7 +564,11 @@ export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promis
       entryPrice: entryP,
       stopLoss: slP,
       takeProfit: tpP,
-      symbol: selectedPair
+      symbol: selectedPair,
+      accountType: accountConfig.valid ? accountConfig.accountType : 'personal',
+      firmName: accountConfig.firmName,
+      accountPhase: accountConfig.accountPhase,
+      configSource: accountConfig.valid ? accountConfig.configSource : 'diagnostic_fallback'
     });
   }
 

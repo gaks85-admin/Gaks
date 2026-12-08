@@ -1,6 +1,6 @@
 import { defaultEconomicEventService, EconomicEventService } from './economic-event-service.js';
 import {
-  getPropFirmSettings,
+  getPropFirmSettingsWithStatus,
   resolvePersistedAccountType,
   computePropFirmResetBoundaryUtc,
   calculateSingleOpenWatcherRisk,
@@ -8,6 +8,15 @@ import {
   computeAggregateOpenTradesFloatingPnl
 } from './prop-firm-service.js';
 import { evaluatePropFirmRules, PropFirmNewsGateInput } from './prop-firm-engine.js';
+
+export type PropFirmBlockCategory =
+  | 'INVALID_ACCOUNT_CONFIG'
+  | 'DAILY_DRAWDOWN_LIMIT'
+  | 'MAX_DRAWDOWN_LIMIT'
+  | 'RISK_PER_TRADE_LIMIT'
+  | 'MAX_TRADES_PER_DAY_LIMIT'
+  | 'NEWS_RESTRICTION_BLOCK'
+  | 'PROP_FIRM_RULE_BLOCKED';
 
 export interface WatcherPropFirmGateParams {
   supabase: any;
@@ -17,6 +26,7 @@ export interface WatcherPropFirmGateParams {
   proposedTradeRisk: number;
   currentMarketPrice?: number;
   propFirmSettings?: any;
+  propFirmFetchError?: string | null;
   runtimeOverride?: {
     now?: Date;
     settingsLoader?: () => Promise<{ settings: any; error: any }>;
@@ -34,6 +44,7 @@ export interface WatcherPropFirmGateResult {
   decision?: any;
   success?: boolean;
   blockReason?: string;
+  blockCategory?: PropFirmBlockCategory;
   details?: string;
   evaluated?: boolean;
   accountType?: string;
@@ -58,7 +69,7 @@ export async function evaluateWatcherPropFirmGate(
 
   const now = params.runtimeOverride?.now ?? new Date();
   let settings = params.propFirmSettings;
-  let settingsError: string | null = null;
+  let settingsError: string | null = params.propFirmFetchError || null;
 
   if (params.runtimeOverride?.settingsLoader) {
     try {
@@ -68,18 +79,23 @@ export async function evaluateWatcherPropFirmGate(
     } catch (e: any) {
       settingsError = e?.message || 'Failed to load prop firm settings';
     }
-  } else if (!settings && params.supabase && params.userId) {
-    settings = await getPropFirmSettings(params.supabase, params.userId);
+  } else if (!settings && !settingsError && params.supabase && params.userId) {
+    const fetchRes = await getPropFirmSettingsWithStatus(params.supabase, params.userId);
+    settings = fetchRes.settings;
+    settingsError = fetchRes.error;
   }
 
   if (settingsError || !settings) {
-    const desc = settingsError || 'Prop firm account type configured but no prop_firm_settings record found.';
+    const desc = settingsError
+      ? `Failed to load Prop Firm settings: ${settingsError}`
+      : 'Prop firm account type configured but no prop_firm_settings record found.';
     return {
       passed: false,
       allowed: false,
       evaluated: true,
       accountType: 'prop',
-      blockReason: 'PROP_FIRM_SETTINGS_UNAVAILABLE',
+      blockReason: settingsError ? 'PROP_FIRM_SETTINGS_FETCH_ERROR' : 'PROP_FIRM_SETTINGS_UNAVAILABLE',
+      blockCategory: 'INVALID_ACCOUNT_CONFIG',
       details: desc,
       decision: {
         allowed: false,
@@ -311,6 +327,32 @@ export async function evaluateWatcherPropFirmGate(
   });
 
   const blockReason = decision.allowed ? undefined : (decision.reasons[0] || 'Blocked by Prop Firm Rule Engine.');
+  let blockCategory: PropFirmBlockCategory | undefined;
+  if (!decision.allowed) {
+    const failedCheck = (decision.checks || []).find((c: any) => c.status && c.status !== 'PASS' && c.status !== 'NOT_CONFIGURED');
+    switch (failedCheck?.rule) {
+      case 'DAILY_LOSS':
+        blockCategory = 'DAILY_DRAWDOWN_LIMIT';
+        break;
+      case 'MAX_DRAWDOWN':
+        blockCategory = 'MAX_DRAWDOWN_LIMIT';
+        break;
+      case 'RISK_PER_TRADE':
+        blockCategory = 'RISK_PER_TRADE_LIMIT';
+        break;
+      case 'MAX_TRADES_PER_DAY':
+        blockCategory = 'MAX_TRADES_PER_DAY_LIMIT';
+        break;
+      case 'NEWS_RESTRICTION':
+        blockCategory = 'NEWS_RESTRICTION_BLOCK';
+        break;
+      case 'CONFIGURATION':
+        blockCategory = 'INVALID_ACCOUNT_CONFIG';
+        break;
+      default:
+        blockCategory = 'PROP_FIRM_RULE_BLOCKED';
+    }
+  }
 
   return {
     passed: decision.allowed,
@@ -325,6 +367,7 @@ export async function evaluateWatcherPropFirmGate(
     liveFloatingPnl,
     decision,
     blockReason,
+    blockCategory,
     details: decision.reasons.join(' | ')
   };
 }

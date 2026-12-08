@@ -67,6 +67,7 @@ import {
   isZoneOutOfTimeframeScope
 } from '../../src/lib/zone-engine.js';
 import { evaluateWatcherPropFirmGate, resolvePersistedAccountType, syncPropFirmStateForActiveWatcher } from '../../src/lib/prop-firm-watcher-gate.js';
+import { resolveAuthoritativeAccountConfig } from '../../src/lib/account-config-resolver.js';
 import { resolveHigherTimeframeTrend } from '../../src/lib/htf-trend-engine.js';
 import { getMarketSchedule } from '../../src/lib/market-hours.js';
 import { getGlobalExecutionSettings, ExecutionMode } from '../../src/lib/execution-mode-resolver.js';
@@ -847,6 +848,8 @@ export default async function handler(req: any, res: any) {
       })()
     ]);
 
+    const prefsPrefetchError = prefsRes?.error ? ((prefsRes.error as any)?.message || String(prefsRes.error)) : null;
+    const propFirmPrefetchError = propFirmRes?.error ? ((propFirmRes.error as any)?.message || String(propFirmRes.error)) : null;
     const allProfiles = (profilesRes?.data as any[]) || [];
     const allPrefs = (prefsRes?.data as any[]) || [];
     const allTelegram = (telegramRes?.data as any[]) || [];
@@ -1858,98 +1861,115 @@ Reason: ${activeValidation.reason}`);
           return;
         }
 
-        const rawAccountType = prefsRecord?.account_type;
-        const resolvedAccountType = resolvePersistedAccountType(rawAccountType);
+        const accountConfig = await resolveAuthoritativeAccountConfig({
+          userId,
+          prefsRecord: prefsPrefetchError ? undefined : (prefsRecord ?? null),
+          prefsFetchError: prefsPrefetchError,
+          propFirmSettings: propFirmPrefetchError ? undefined : (propFirmMap.get(userId) ?? null),
+          propFirmFetchError: propFirmPrefetchError,
+          supabase
+        });
 
-        let accountSize: number;
-        let riskPercentage: number;
-        let riskRewardStr: string;
-        let maxDailyRiskStr: string;
-        let maxDailyLossAmount: number = 100;
-        let positionMode: 'AUTO_RISK' | 'FIXED_LOT' = 'AUTO_RISK';
-        let preferredLotSize: number | undefined;
+        if (!accountConfig.valid) {
+          const configErrCode = accountConfig.errorCode || 'INVALID_ACCOUNT_CONFIG';
+          const configErrMsg = accountConfig.errorMessage || 'Invalid or incomplete account configuration.';
+          console.log(`[ACCOUNT CONFIG] Watcher ${watcher.id} skipped - ${configErrCode}: ${configErrMsg}`);
 
-        if (resolvedAccountType === 'prop') {
-          const propFirmSettings = propFirmMap.get(userId);
-          if (!propFirmSettings) {
-            console.log(`[ACCOUNT CONFIG] Watcher ${watcher.id} skipped - Prop firm settings missing for user ${userId} (PROP_FIRM_SETTINGS_UNAVAILABLE)`);
-            skipped.push({ userId, reason: "PROP_FIRM_SETTINGS_UNAVAILABLE" });
-            watchersSkippedCount++;
-            return;
+          try {
+            await recordEvaluation(supabase, {
+              user_id: userId,
+              watcher_id: watcher.id,
+              pair: selectedPair,
+              timeframe: selectedTimeframe,
+              strategy_mode: executionMode,
+              decision_score: 0,
+              matched_weight: 0,
+              possible_weight: 0,
+              recommendation: 'FAIL',
+              mandatory_rules_passed: false,
+              matched_rules: [],
+              failed_rules: [configErrCode],
+              gemini_used: false,
+              gemini_result: null,
+              trade_sent: false,
+              trade_reason: `${configErrCode}: ${configErrMsg}`,
+              scan_duration_ms: Date.now() - scanStart,
+              gemini_duration_ms: 0,
+              decision_snapshot: {
+                accountContext: {
+                  accountType: accountConfig.accountType,
+                  accountTypeLabel: accountConfig.accountTypeLabel,
+                  firmName: accountConfig.firmName,
+                  accountPhase: accountConfig.accountPhase,
+                  configSource: accountConfig.configSource
+                },
+                zoneDetected: Boolean(watcher.zone_data || watcher.zone_type),
+                executionEligibility: {
+                  eligible: false,
+                  category: 'INVALID_ACCOUNT_CONFIG',
+                  errorCode: configErrCode,
+                  reason: configErrMsg
+                }
+              }
+            });
+          } catch (evalErr) {
+            console.warn(`[ACCOUNT CONFIG] Non-fatal evaluation log error for ${watcher.id}:`, evalErr);
           }
 
-          accountSize = Number(propFirmSettings.account_size);
-          if (!Number.isFinite(accountSize) || accountSize <= 0) {
-            console.log(`[ACCOUNT CONFIG] Watcher ${watcher.id} skipped - Invalid Prop Firm account_size (${propFirmSettings.account_size})`);
-            skipped.push({ userId, reason: "INVALID_PROP_FIRM_ACCOUNT_SIZE" });
-            watchersSkippedCount++;
-            return;
+          skipped.push({ userId, reason: configErrCode, details: configErrMsg });
+          watchersSkippedCount++;
+          return;
+        }
+
+        // Sync active/existing watcher telemetry in-place whenever resolved preferences/Prop Firm config changes
+        if (watcher.account_size !== accountConfig.accountSize || watcher.risk_percentage !== accountConfig.riskPercentage) {
+          try {
+            await supabase
+              .from('watchers')
+              .update({
+                account_size: accountConfig.accountSize,
+                risk_percentage: accountConfig.riskPercentage,
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', watcher.id);
+            watcher.account_size = accountConfig.accountSize;
+            watcher.risk_percentage = accountConfig.riskPercentage;
+          } catch (syncAcctErr) {
+            console.warn(`[ACCOUNT CONFIG] Non-fatal watcher telemetry sync failure for ${watcher.id}:`, syncAcctErr);
           }
+        }
 
-          const rawRiskPerTrade = Number(propFirmSettings.risk_per_trade);
-          if (propFirmSettings.risk_per_trade_type === 'PERCENTAGE') {
-            riskPercentage = rawRiskPerTrade;
-          } else {
-            riskPercentage = (rawRiskPerTrade / accountSize) * 100;
-          }
+        const resolvedAccountType = accountConfig.accountType;
+        const accountSize = accountConfig.accountSize;
+        const riskPercentage = accountConfig.riskPercentage;
+        const riskRewardStr = accountConfig.riskRewardStr;
+        const maxDailyRiskStr = accountConfig.maxDailyRiskStr;
+        const maxDailyLossAmount = accountConfig.maxDailyLossAmount;
+        const positionMode = accountConfig.positionMode;
+        const preferredLotSize = accountConfig.preferredLotSize;
 
-          if (!Number.isFinite(riskPercentage) || riskPercentage <= 0) {
-            console.log(`[ACCOUNT CONFIG] Watcher ${watcher.id} skipped - Invalid Prop Firm risk_per_trade (${propFirmSettings.risk_per_trade})`);
-            skipped.push({ userId, reason: "INVALID_PROP_FIRM_RISK_PER_TRADE" });
-            watchersSkippedCount++;
-            return;
-          }
-
-          riskRewardStr = prefsRecord?.risk_reward || '1:2';
-          maxDailyRiskStr = propFirmSettings.daily_loss_limit !== null && propFirmSettings.daily_loss_limit !== undefined
-            ? `${propFirmSettings.daily_loss_limit}%`
-            : '5%';
-          maxDailyLossAmount = propFirmSettings.daily_loss_limit_type === 'PERCENTAGE'
-            ? (accountSize * Number(propFirmSettings.daily_loss_limit || 5)) / 100
-            : Number(propFirmSettings.daily_loss_limit || 500);
-          positionMode = 'AUTO_RISK';
-          preferredLotSize = undefined;
-
+        if (resolvedAccountType === 'prop' && accountConfig.propFirmSettings) {
+          const propFirmSettings = accountConfig.propFirmSettings;
           console.log(`\n[ACCOUNT CONFIG]`);
           console.log(`Type: PROP FIRM`);
-          console.log(`Firm: ${propFirmSettings.firm_name || 'Generic'}`);
-          console.log(`Phase: ${propFirmSettings.account_phase || 'Phase 1'}`);
+          console.log(`Config Source: ${accountConfig.configSource}`);
+          console.log(`Firm: ${accountConfig.firmName || 'Prop Firm'}`);
+          console.log(`Phase: ${accountConfig.accountPhase || 'Phase 1'}`);
           console.log(`Account Size: $${accountSize.toLocaleString()}`);
-          console.log(`Risk Per Trade: ${riskPercentage}%`);
+          console.log(`Risk Per Trade: ${riskPercentage}% ($${accountConfig.riskBudgetDollar.toFixed(2)})`);
           console.log(`Daily Loss Limit: ${propFirmSettings.daily_loss_limit ?? 'N/A'}${propFirmSettings.daily_loss_limit_type === 'PERCENTAGE' ? '%' : '$'} (${propFirmSettings.daily_loss_calculation_basis || 'BALANCE'})`);
           console.log(`Max Drawdown: ${propFirmSettings.maximum_drawdown ?? 'N/A'}${propFirmSettings.drawdown_type === 'TRAILING' ? '% (TRAILING)' : '% (STATIC)'}`);
           console.log(`Strategy: ${strategyText ? strategyText.substring(0, 100) + '...' : 'N/A'}`);
-        } else if (resolvedAccountType === 'personal') {
-          let riskPrefs: any;
-          try {
-            riskPrefs = extractRiskPreferences(prefsRecord, userId);
-            accountSize = riskPrefs.accountSize;
-            riskPercentage = riskPrefs.riskPercentage;
-            riskRewardStr = riskPrefs.riskRewardStr;
-            maxDailyRiskStr = riskPrefs.maxDailyRiskStr;
-            maxDailyLossAmount = riskPrefs.maxDailyLossAmount || 100;
-            positionMode = riskPrefs.positionMode;
-            preferredLotSize = riskPrefs.preferredLotSize;
-          } catch (prefsErr: any) {
-            console.log(`LOG: Watcher ${watcher.id} skipped - ${prefsErr.message}`);
-            skipped.push({ userId, reason: prefsErr.message });
-            watchersSkippedCount++;
-            return;
-          }
-
+        } else {
           console.log(`\n[ACCOUNT CONFIG]`);
           console.log(`Type: PERSONAL`);
-          console.log(`Account Size: $${accountSize}`);
-          console.log(`Risk: ${riskPercentage}%`);
+          console.log(`Config Source: ${accountConfig.configSource}`);
+          console.log(`Account Size: $${accountSize.toLocaleString()}`);
+          console.log(`Risk: ${riskPercentage}% ($${accountConfig.riskBudgetDollar.toFixed(2)})`);
           console.log(`Risk Reward: ${riskRewardStr}`);
           console.log(`Max Daily Risk: ${maxDailyRiskStr}`);
           console.log(`Position Mode: ${positionMode}`);
           console.log(`Strategy: ${strategyText ? strategyText.substring(0, 100) + '...' : 'N/A'}`);
-        } else {
-          console.log(`[ACCOUNT CONFIG] Watcher ${watcher.id} skipped - Account type is unconfigured or invalid (${rawAccountType})`);
-          skipped.push({ userId, reason: "ACCOUNT_TYPE_UNCONFIGURED" });
-          watchersSkippedCount++;
-          return;
         }
 
         if (executionMode === 'AI_ONLY' && (!apiKeyRecord || !apiKeyRecord.api_key)) {
@@ -2617,7 +2637,20 @@ Reason: ${activeValidation.reason}`);
         );
         const ruleDecisionScore = ruleDecisionScoreRecord.normalized;
 
-        let decisionSnapshot: any = buildDecisionSnapshot(decisionResult, histResult, compiledStrategy);
+        let decisionSnapshot: any = {
+          ...buildDecisionSnapshot(decisionResult, histResult, compiledStrategy),
+          accountContext: {
+            accountType: accountConfig.accountType,
+            accountTypeLabel: accountConfig.accountTypeLabel,
+            firmName: accountConfig.firmName,
+            accountPhase: accountConfig.accountPhase,
+            accountSize: accountConfig.accountSize,
+            riskPercentage: accountConfig.riskPercentage,
+            riskBudgetDollar: accountConfig.riskBudgetDollar,
+            configSource: accountConfig.configSource
+          },
+          zoneDetected: Boolean(currentZone)
+        };
 
         // Stage 4
         addLog("Decision Engine Complete", "success");
@@ -3957,10 +3990,8 @@ Output ONLY valid JSON.
 
         cronTimer.startStage("Position Sizing & Validation", watcher.id);
 
-        const persistedAccountType = resolvePersistedAccountType(prefsRecord?.account_type);
-
         // Check Personal Account Daily Loss Limit (Personal accounts only; Prop Firm accounts use PropFirmRuleEngine)
-        if (persistedAccountType === 'personal') {
+        if (accountConfig.accountType === 'personal') {
           const todayStart = new Date();
           todayStart.setUTCHours(0, 0, 0, 0);
           const { data: todayTrades } = await supabase
@@ -3985,23 +4016,37 @@ Output ONLY valid JSON.
             logWatcherWarn('DAILY LOSS LIMIT', logCtx, `User daily loss limit reached ($${lossTodaySafe.toFixed(2)} >= $${maxDailyLossAllowed}). Halting new trades for today.`);
             analysis.signal = 'NO_TRADE';
             analysis.reasoning = [`Daily Loss Limit Reached: Lost $${lossTodaySafe.toFixed(2)} today (Limit: $${maxDailyLossAllowed})`];
-            
-            await supabase.from('watcher_evaluations').insert({
+
+            decisionSnapshot = {
+              ...decisionSnapshot,
+              zoneDetected: Boolean(currentZone),
+              executionEligibility: {
+                eligible: false,
+                category: 'DAILY_DRAWDOWN_LIMIT',
+                reason: `Daily loss limit ($${maxDailyLossAllowed}) reached (Today loss: $${lossTodaySafe.toFixed(2)})`
+              }
+            };
+
+            await recordEvaluation(supabase, {
               user_id: userId,
               watcher_id: watcher.id,
-              symbol,
+              pair: selectedPair,
               timeframe: selectedTimeframe,
               strategy_mode: executionMode,
-              market_price: Number(candleData[candleData.length - 1]?.close) || 0,
-              decision_score: 0,
-              matched_weight: 0,
-              possible_weight: 100,
-              matched_rules: [],
-              failed_rules: ['DAILY_LOSS_LIMIT_REACHED'],
-              gemini_used: false,
+              decision_score: decisionResult.decision_score,
+              matched_weight: decisionResult.matched_weight,
+              possible_weight: decisionResult.possible_weight,
+              recommendation: decisionResult.recommendation,
+              mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+              matched_rules: decisionResult.matched_rules,
+              failed_rules: [...(decisionResult.failed_rules || []), 'DAILY_LOSS_LIMIT_REACHED'],
+              gemini_used: geminiCalled,
+              gemini_result: geminiTextResult || null,
               trade_sent: false,
               trade_reason: `Trade setup rejected: Daily loss limit ($${maxDailyLossAllowed}) reached (Today loss: $${lossTodaySafe.toFixed(2)})`,
-              scan_duration_ms: Date.now() - scanStart
+              scan_duration_ms: Date.now() - scanStart,
+              gemini_duration_ms: geminiDuration,
+              decision_snapshot: decisionSnapshot
             });
 
             watchersProcessedCount++;
@@ -4023,11 +4068,16 @@ Output ONLY valid JSON.
           direction: analysis.signal,
           riskRewardStr: riskRewardStr,
           positionMode: positionMode,
-          preferredLotSize: preferredLotSize
+          preferredLotSize: preferredLotSize,
+          accountType: accountConfig.accountType,
+          firmName: accountConfig.firmName,
+          accountPhase: accountConfig.accountPhase,
+          configSource: accountConfig.configSource
         });
 
         console.log(`
 [Trade Risk]
+Account Type: ${accountConfig.accountTypeLabel}${accountConfig.firmName ? ` (${accountConfig.firmName})` : ''} ($${accountSize.toFixed(2)}, ${riskPercentage}%)
 Direction: ${analysis.signal}
 Entry: ${posSizeResult.entryPrice}
 SL: ${posSizeResult.stopLoss}
@@ -4050,11 +4100,24 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
         const brokerExecutionMode = process.env.EXECUTION_MODE || 'THEORETICAL';
 
         if (!posSizeResult.accepted) {
+          const rejectionCategory = posSizeResult.rejectionCategory || 'RISK_BUDGET_EXCEEDED';
+          const isConfigFailure = rejectionCategory === 'INVALID_ACCOUNT_CONFIG';
           console.log(`[POSITION SIZING REJECT] Watcher ID: ${watcher.id} (${selectedPair}): Setup rejected by position sizing / risk controls (${posSizeResult.skipReason}).`);
           analysis.signal = 'NO_TRADE';
           analysis.reasoning = [`Position Sizing REJECT: ${posSizeResult.skipReason}`];
 
-          if (currentZone) {
+          decisionSnapshot = {
+            ...decisionSnapshot,
+            zoneDetected: Boolean(currentZone),
+            executionEligibility: {
+              eligible: false,
+              category: rejectionCategory,
+              reason: posSizeResult.skipReason,
+              accountContext: posSizeResult.accountContext
+            }
+          };
+
+          if (currentZone && !isConfigFailure) {
             const rejectReason = `Position sizing rejected: ${posSizeResult.skipReason}`;
             recordRejectedZone(watcher.id, currentZone, rejectReason);
             activeZonesMemoryMap.delete(watcher.id);
@@ -4087,6 +4150,29 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
               })
               .eq("id", watcher.id);
           }
+
+          await recordEvaluation(supabase, {
+            user_id: userId,
+            watcher_id: watcher.id,
+            pair: selectedPair,
+            timeframe: selectedTimeframe,
+            strategy_mode: executionMode,
+            decision_score: decisionResult.decision_score,
+            matched_weight: decisionResult.matched_weight,
+            possible_weight: decisionResult.possible_weight,
+            recommendation: decisionResult.recommendation,
+            mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+            matched_rules: decisionResult.matched_rules,
+            failed_rules: [...(decisionResult.failed_rules || []), rejectionCategory],
+            gemini_used: geminiCalled,
+            gemini_result: geminiTextResult || null,
+            trade_sent: false,
+            trade_reason: `Position sizing rejected (${rejectionCategory}): ${posSizeResult.skipReason}`,
+            scan_duration_ms: Date.now() - scanStart,
+            gemini_duration_ms: geminiDuration,
+            execution_source: brokerExecutionMode,
+            decision_snapshot: decisionSnapshot
+          });
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
@@ -4175,20 +4261,10 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
         }
 
         // === STAGE 5 HARDENING: ECONOMIC NEWS GATE ===
-        const propFirmSettingsForNews = resolvedAccountType === 'prop' ? propFirmMap.get(userId) : null;
-        const isPropNews = resolvedAccountType === 'prop';
-        
-        const newsRestrictionEnabled = isPropNews
-          ? propFirmSettingsForNews?.news_restriction_enabled === true
-          : prefsRecord?.news_restriction_enabled === true;
-          
-        const bufferBeforeMinutes = isPropNews
-          ? Number(propFirmSettingsForNews?.news_buffer_before_minutes ?? 5)
-          : Number(prefsRecord?.news_buffer_before_minutes ?? 30);
-          
-        const bufferAfterMinutes = isPropNews
-          ? Number(propFirmSettingsForNews?.news_buffer_after_minutes ?? 5)
-          : Number(prefsRecord?.news_buffer_after_minutes ?? 30);
+        const isPropNews = accountConfig.accountType === 'prop';
+        const newsRestrictionEnabled = accountConfig.newsRestrictionEnabled;
+        const bufferBeforeMinutes = accountConfig.newsBufferBeforeMinutes;
+        const bufferAfterMinutes = accountConfig.newsBufferAfterMinutes;
 
         const newsGateOutcome = await evaluateEconomicNewsGate({
           accountType: isPropNews ? 'prop' : 'personal',
@@ -4299,7 +4375,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           symbol: selectedPair,
           rawAccountType: prefsRecord?.account_type,
           proposedTradeRisk,
-          currentMarketPrice: executedPrice
+          currentMarketPrice: executedPrice,
+          propFirmSettings: accountConfig.propFirmSettings
         });
 
         if (propFirmGateOutcome.evaluated) {
@@ -4309,6 +4386,7 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
               accountType: propFirmGateOutcome.accountType,
               allowed: propFirmGateOutcome.allowed,
               blockReason: propFirmGateOutcome.blockReason,
+              blockCategory: propFirmGateOutcome.blockCategory,
               firmName: propFirmGateOutcome.firmName,
               accountPhase: propFirmGateOutcome.accountPhase,
               resetBoundaryUtc: propFirmGateOutcome.resetBoundaryUtc,
@@ -4319,10 +4397,22 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
 
         if (!propFirmGateOutcome.allowed) {
           const propBlockReason = propFirmGateOutcome.blockReason || 'Blocked by Prop Firm Rule Engine.';
+          const isConfigFailure = propFirmGateOutcome.blockCategory === 'INVALID_ACCOUNT_CONFIG';
           analysis.signal = 'NO_TRADE';
           analysis.reasoning = [`[PropFirmGate] ${propBlockReason}`];
 
-          if (currentZone) {
+          decisionSnapshot = {
+            ...decisionSnapshot,
+            zoneDetected: Boolean(currentZone),
+            executionEligibility: {
+              eligible: false,
+              category: propFirmGateOutcome.blockCategory || 'PROP_FIRM_RULE_BLOCKED',
+              reason: propBlockReason,
+              accountContext: decisionSnapshot.accountContext
+            }
+          };
+
+          if (currentZone && !isConfigFailure) {
             const rejectReason = `Prop Firm Gate rejected: ${propBlockReason}`;
             recordRejectedZone(watcher.id, currentZone, rejectReason);
             activeZonesMemoryMap.delete(watcher.id);

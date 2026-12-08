@@ -1941,6 +1941,56 @@ export default function App() {
         console.warn("Could not auto-sync trading preferences to Supabase:", syncPreRes.errorMessage);
       }
 
+      if (accountType === 'prop') {
+        const parsedPropSize = parseFloat(propFirmAccountSize);
+        const parsedPropRisk = parseFloat(propFirmRiskPerTrade);
+        if (
+          !propFirmName.trim() ||
+          !propFirmAccountPhase.trim() ||
+          isNaN(parsedPropSize) ||
+          parsedPropSize <= 0 ||
+          isNaN(parsedPropRisk) ||
+          parsedPropRisk <= 0
+        ) {
+          const msg = "Please complete and save valid Prop Firm settings (Firm Name, Account Phase, Account Size > 0, and Risk Per Trade > 0) before activating Prop Firm watcher.";
+          setWatcherErrorMessage(msg);
+          triggerNotification(msg, "error");
+          return;
+        }
+
+        const propSyncPayload: Partial<PropFirmSettings> = {
+          firm_name: propFirmName.trim(),
+          account_phase: propFirmAccountPhase.trim(),
+          account_size: parsedPropSize,
+          profit_target: propFirmProfitTarget ? parseFloat(propFirmProfitTarget) : null,
+          profit_target_type: propFirmProfitTargetType,
+          daily_loss_limit: parseFloat(propFirmDailyLossLimit) || 0,
+          daily_loss_limit_type: propFirmDailyLossLimitType,
+          daily_loss_calculation_basis: propFirmDailyLossCalcBasis,
+          daily_reset_time: propFirmDailyResetTime.trim() || null,
+          daily_reset_timezone: propFirmDailyResetTimezone.trim() || null,
+          maximum_drawdown: parseFloat(propFirmMaxDrawdown) || 0,
+          drawdown_type: propFirmDrawdownType,
+          drawdown_calculation_basis: propFirmDrawdownCalcBasis,
+          risk_per_trade: parsedPropRisk,
+          risk_per_trade_type: propFirmRiskPerTradeType,
+          maximum_trades_per_day: propFirmMaxTradesPerDay ? parseInt(propFirmMaxTradesPerDay, 10) : null,
+          news_restriction_enabled: propFirmNewsRestriction,
+          news_buffer_before_minutes: parseInt(propFirmNewsBufferBefore, 10) || 5,
+          news_buffer_after_minutes: parseInt(propFirmNewsBufferAfter, 10) || 5,
+        };
+        const propSyncRes = await savePropFirmSettings(supabase, session.user.id, propSyncPayload);
+        if (propSyncRes.error) {
+          const errMsg = `Could not sync Prop Firm settings before starting watcher: ${propSyncRes.error?.message || propSyncRes.error}`;
+          setWatcherErrorMessage(errMsg);
+          triggerNotification(errMsg, "error");
+          return;
+        }
+        if (propSyncRes.data) {
+          applyPropFirmSettings(propSyncRes.data);
+        }
+      }
+
       console.log(`[WATCHER LIFECYCLE] Frontend payload sent to backend for ${targetSymbol} / ${targetTimeframe}`);
       // Call secure backend activation route
       const response = await fetch('/api/watcher/start', {
@@ -2377,6 +2427,42 @@ export default function App() {
             propFirmNewsBufferAfter
           });
         }
+      }
+
+      // Best-effort sync of existing watchers telemetry in-place (never creates duplicates or clears zones/strategy)
+      try {
+        let syncAccountSize: number | null = null;
+        let syncRiskPct: number | null = null;
+
+        if (accountType === 'prop') {
+          const propSz = parseFloat(propFirmAccountSize);
+          const propRk = parseFloat(propFirmRiskPerTrade);
+          if (!isNaN(propSz) && propSz > 0) {
+            syncAccountSize = propSz;
+            if (!isNaN(propRk) && propRk > 0) {
+              syncRiskPct = propFirmRiskPerTradeType === 'AMOUNT' ? (propRk / propSz) * 100 : propRk;
+            }
+          }
+        } else {
+          const rawCap = capital === 'Custom' ? customCapital : capital;
+          const personalSz = parseFloat(String(rawCap || '').replace(/[^0-9.]/g, ''));
+          const personalRk = parseFloat(String(preferredRisk || '').replace(/[^0-9.]/g, ''));
+          if (!isNaN(personalSz) && personalSz > 0) syncAccountSize = personalSz;
+          if (!isNaN(personalRk) && personalRk > 0) syncRiskPct = personalRk;
+        }
+
+        if (syncAccountSize !== null && syncRiskPct !== null) {
+          await supabase
+            .from('watchers')
+            .update({
+              account_size: syncAccountSize,
+              risk_percentage: syncRiskPct,
+              updated_at: new Date().toISOString()
+            })
+            .eq('user_id', userId);
+        }
+      } catch (watcherSyncErr) {
+        console.warn("[Preferences Sync] Non-fatal existing watcher telemetry sync failure:", watcherSyncErr);
       }
 
       // Synchronize React state, localStorage, and baseline dirty snapshot with the confirmed remote row
