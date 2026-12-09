@@ -647,6 +647,8 @@ test('10. Multi-user isolation & architectural wiring across cron, scan, start, 
     firm_name: 'FundingPips',
     account_phase: 'Phase 1',
     account_size: 5000,
+    daily_loss_limit: 5,
+    daily_loss_limit_type: 'PERCENTAGE' as const,
     risk_per_trade: 0.5,
     risk_per_trade_type: 'PERCENTAGE' as const
   };

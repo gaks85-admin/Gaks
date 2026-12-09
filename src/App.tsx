@@ -1403,12 +1403,19 @@ export default function App() {
       accountVal = rawAccountType.startsWith('prop') ? 'prop' : 'personal';
     }
 
-    let maxDailyVal = data.max_daily_loss;
-    if (rawAccountType && rawAccountType.includes('|MAXLOSS:')) {
+    let maxDailyVal = data.max_daily_loss ?? data.max_daily_risk;
+    if ((maxDailyVal === null || maxDailyVal === undefined || maxDailyVal === '') && rawAccountType && rawAccountType.includes('|MAXLOSS:')) {
       const mlMatch = rawAccountType.match(/\|MAXLOSS:([0-9.]+)/);
       if (mlMatch) maxDailyVal = `${mlMatch[1]}`;
+    } else if (rawAccountType && rawAccountType.includes('|MAXLOSS:')) {
+      const mlMatch = rawAccountType.match(/\|MAXLOSS:([0-9.]+)/);
+      if (mlMatch && (data.max_daily_loss === null || data.max_daily_loss === undefined)) {
+        maxDailyVal = `${mlMatch[1]}`;
+      }
     }
-    if (!maxDailyVal) maxDailyVal = localStorage.getItem('gaks_max_daily_loss') || '$100';
+    if (maxDailyVal === null || maxDailyVal === undefined || maxDailyVal === '') {
+      maxDailyVal = localStorage.getItem('gaks_max_daily_loss') || '$100';
+    }
 
     let modeVal: 'AUTO_RISK' | 'FIXED_LOT' = 'AUTO_RISK';
     if (
@@ -2289,6 +2296,16 @@ export default function App() {
       }
     }
 
+    const parsedPersonalMaxDailyLoss = Number(String(maxDailyLoss || '').replace(/[^0-9.-]/g, ''));
+    if (accountType === 'personal' || accountType === null) {
+      if (!Number.isFinite(parsedPersonalMaxDailyLoss) || parsedPersonalMaxDailyLoss <= 0) {
+        const msg = "Max Daily Loss Limit must be a positive USD dollar amount greater than $0.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
+        return;
+      }
+    }
+
     const spreadValidation = validateSpreadProtectionSettingsInput({
       high_spread_protection_enabled: highSpreadProtectionEnabled,
       max_spread_pips: Number(maxSpreadPips),
@@ -2303,10 +2320,13 @@ export default function App() {
 
     const normalizedSpreadPayload = spreadValidation.normalized;
     const normalizedSpreadMaxStr = formatSpreadNumber(normalizedSpreadPayload.max_spread_pips);
+    const maxLossTokenVal = Number.isFinite(parsedPersonalMaxDailyLoss) && parsedPersonalMaxDailyLoss > 0
+      ? String(parsedPersonalMaxDailyLoss)
+      : maxDailyLoss.replace(/[^0-9.]/g, '');
 
     const baseAccountType = accountType
-      ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`
-      : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
+      ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxLossTokenVal}|ANALYSIS:${analysisMode}`
+      : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxLossTokenVal}|ANALYSIS:${analysisMode}`;
     const encodedAccountType = encodeAccountTypeWithSpread(baseAccountType, normalizedSpreadPayload);
 
     isSavingPrefsRef.current = true;
@@ -2345,6 +2365,9 @@ export default function App() {
         preferred_risk: preferredRisk,
         risk_reward: riskReward,
         account_type: encodedAccountType,
+        ...(Number.isFinite(parsedPersonalMaxDailyLoss) && parsedPersonalMaxDailyLoss > 0
+          ? { max_daily_loss: parsedPersonalMaxDailyLoss }
+          : {}),
         preferred_sessions: preferredSessions,
         preferred_timeframes: preferredTimeframes,
         news_restriction_enabled: personalNewsRestriction,

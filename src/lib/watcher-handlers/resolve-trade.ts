@@ -5,6 +5,8 @@ import { calculateUnrealizedPnlR, evaluateActiveTradeExit, calculatePipsDistance
 import { buildTelegramTradeOutcomeMessage } from '../telegram-formatter.js';
 import { diagnoseLossOutcome, LossPostMortem } from '../trade-post-mortem-engine.js';
 import { sanitizeErrorMessage } from '../secret-sanitizer.js';
+import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js';
+import { computeTradeRealizedNetPnl, handleDailyLossPostEventCheck } from '../daily-loss-guard.js';
 
 async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -40,8 +42,8 @@ const getSupabase = () => {
   });
 };
 
-export default async function handler(req: any, res: any) {
-  const supabase = getSupabase();
+export default async function handler(req: any, res: any, supabaseOverride?: any) {
+  const supabase = supabaseOverride || getSupabase();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
@@ -185,7 +187,23 @@ export default async function handler(req: any, res: any) {
       ? `Manual resolution: ${resolutionType || 'SL_HIT'} at ${finalExitPrice}. AI Post-Mortem: ${lossPostMortem.rootCauseTitle} - ${lossPostMortem.preventiveAdjustment}`
       : `Manual resolution: ${resolutionType || 'MANUAL_CLOSE'} at price ${finalExitPrice}`);
 
-    // 3. Record completed trade
+    const computedPnl = computeTradeRealizedNetPnl({
+      pair: watcher.selected_pair,
+      direction,
+      entryPrice,
+      exitPrice: finalExitPrice,
+      stopLoss,
+      outcome,
+      lotSize: watcher.lot_size,
+      contractSize: watcher.contract_size,
+      riskAmount: watcher.expected_loss ?? watcher.risk_amount,
+      commission: watcher.commission,
+      swap: watcher.swap,
+      realizedR: pnlR,
+      lastSignalData: watcher.last_signal_data
+    });
+
+    // 3. Record completed trade with authoritative net P&L and costs
     await recordCompletedTrade(supabase, {
       user_id: userId,
       watcher_id: watcher.id,
@@ -209,7 +227,13 @@ export default async function handler(req: any, res: any) {
       failed_rules: latestEval?.failed_rules || [],
       gemini_used: latestEval?.gemini_used || false,
       notes: notesWithPM,
-      decision_snapshot: decisionSnapshotWithPM
+      decision_snapshot: decisionSnapshotWithPM,
+      gross_pnl: computedPnl.grossPnl,
+      net_pnl: computedPnl.netPnl,
+      commission: watcher.commission ?? 0,
+      swap: watcher.swap ?? 0,
+      fees: 0,
+      realized_r: computedPnl.realizedR ?? pnlR
     });
 
     // 4. Send Telegram outcome alert with updated win rate if connected
@@ -274,6 +298,22 @@ export default async function handler(req: any, res: any) {
       })
       .eq('id', watcher.id);
 
+    // 6. Immediately evaluate Daily Loss Lockout after trade closure
+    let dailyLossOutcome: any = null;
+    try {
+      const accountConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
+      if (accountConfig.valid) {
+        dailyLossOutcome = await handleDailyLossPostEventCheck({
+          supabase,
+          userId,
+          accountConfig,
+          sendTelegramFn: sendTelegramMessage
+        });
+      }
+    } catch (dlErr) {
+      console.warn("[Resolve Trade] Non-fatal post-trade daily loss check error:", sanitizeErrorMessage(dlErr));
+    }
+
     return res.status(200).json({
       success: true,
       data: {
@@ -281,8 +321,12 @@ export default async function handler(req: any, res: any) {
         tradeId,
         outcome,
         pnlR,
+        netPnl: computedPnl.netPnl,
         exitPrice: finalExitPrice,
-        resolvedAt: new Date().toISOString()
+        resolvedAt: new Date().toISOString(),
+        dailyLossLocked: Boolean(dailyLossOutcome?.locked),
+        dailyLossStatus: dailyLossOutcome?.status || 'NORMAL',
+        dailyLossReason: dailyLossOutcome?.reason
       }
     });
   } catch (err: any) {

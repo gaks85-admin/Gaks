@@ -77,6 +77,12 @@ import {
   processSpreadAlertLifecycle
 } from '../../src/lib/spread-protection.js';
 import { assertWatcherStillActive } from '../../src/lib/admin-watcher-control.js';
+import {
+  computeTradeRealizedNetPnl,
+  evaluateAndEnforceDailyLossGate,
+  handleDailyLossPostEventCheck,
+  releaseDailyLossTradeSlot
+} from '../../src/lib/daily-loss-guard.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -1064,6 +1070,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         timeframe: selectedTimeframe
       });
 
+      let dailyLossReservationToken: string | undefined;
+      let dailyLossAccountScope: 'personal' | 'prop' = 'personal';
       try {
         cronTimer.startStage("Context & Profile Verification", watcher?.id);
 
@@ -1395,6 +1403,31 @@ Reason: ${activeValidation.reason}`);
               await sendTelegramMessage(telegramChatId, `🔔 Broker Reconciliation\nTrade for ${selectedPair} was closed at broker. Database synchronized.`);
             }
 
+            try {
+              const reconAcctCfg = await resolveAuthoritativeAccountConfig({
+                userId,
+                prefsRecord: prefsPrefetchError ? undefined : (prefsMap.get(userId) ?? null),
+                prefsFetchError: prefsPrefetchError,
+                propFirmSettings: propFirmPrefetchError ? undefined : (propFirmMap.get(userId) ?? null),
+                propFirmFetchError: propFirmPrefetchError,
+                supabase
+              });
+              if (reconAcctCfg.valid) {
+                await handleDailyLossPostEventCheck({
+                  supabase,
+                  userId,
+                  accountConfig: reconAcctCfg,
+                  brokerProvider,
+                  brokerAccount,
+                  executionMode: process.env.EXECUTION_MODE || 'THEORETICAL',
+                  telegramChatId,
+                  sendTelegramFn: sendTelegramMessage
+                });
+              }
+            } catch (reconDlErr: any) {
+              console.warn(`[Daily Loss Check] Post-reconciliation check error for watcher ${watcher.id}:`, sanitizeErrorMessage(reconDlErr));
+            }
+
             return;
           } else {
             logWatcherEvent('TRADE RECONCILIATION', logCtx, `Trade confirmed at broker: ${watcher.active_trade_id}`);
@@ -1448,6 +1481,42 @@ Reason: ${activeValidation.reason}`);
           symbol: selectedPair,
           currentMarketPrice: currentPrice
         });
+
+        // Authoritative Active Daily Loss Monitoring (realized + live floating P&L + costs)
+        try {
+          const activeAcctCfg = await resolveAuthoritativeAccountConfig({
+            userId,
+            prefsRecord: prefsPrefetchError ? undefined : (prefsMap.get(userId) ?? null),
+            prefsFetchError: prefsPrefetchError,
+            propFirmSettings: propFirmPrefetchError ? undefined : (propFirmMap.get(userId) ?? null),
+            propFirmFetchError: propFirmPrefetchError,
+            supabase
+          });
+          if (activeAcctCfg.valid) {
+            const activeDlCheck = await handleDailyLossPostEventCheck({
+              supabase,
+              userId,
+              accountConfig: activeAcctCfg,
+              brokerProvider,
+              brokerAccount,
+              executionMode: process.env.EXECUTION_MODE || 'THEORETICAL',
+              currentMarketPriceBySymbol: { [selectedPair]: currentPrice },
+              telegramChatId,
+              sendTelegramFn: sendTelegramMessage
+            });
+            if (activeDlCheck.breachAlertSent) {
+              telegramMessagesSentCount++;
+            }
+            if (activeDlCheck.locked && activeDlCheck.emergencyProtection?.closedWatcherIds?.includes(watcher.id)) {
+              watchersProcessedCount++;
+              isWatcherSkipped = false;
+              results.push({ userId, symbol, tradeStatus: 'COOLDOWN', result: 'Closed by Daily Loss Lockout protection' });
+              return;
+            }
+          }
+        } catch (activeDlErr: any) {
+          console.warn(`[Daily Loss Check] Active trade monitor error for watcher ${watcher.id}:`, sanitizeErrorMessage(activeDlErr));
+        }
 
         // Fetch chronological intrabar candles since opened_at so we never miss an SL/TP
         // hit that occurred and reversed between polling intervals.
@@ -1560,6 +1629,22 @@ Reason: ${activeValidation.reason}`);
             ? `Trade closed via SL${triggerContext}. Exit: ${resolvedExitPrice}. AI Post-Mortem: ${lossPostMortem.rootCauseTitle} - ${lossPostMortem.preventiveAdjustment}`
             : `Trade closed via SL${triggerContext}. Exit Price: ${resolvedExitPrice}`;
 
+          const slComputedPnl = computeTradeRealizedNetPnl({
+            pair: selectedPair,
+            direction: dir,
+            entryPrice: safeEntryPrice,
+            exitPrice: resolvedExitPrice,
+            stopLoss: safeStopLoss,
+            outcome: 'LOSS',
+            lotSize: watcher.lot_size,
+            contractSize: watcher.contract_size,
+            riskAmount: watcher.expected_loss ?? watcher.risk_amount,
+            commission: watcher.commission,
+            swap: watcher.swap,
+            realizedR: -1.0,
+            lastSignalData: watcher.last_signal_data
+          });
+
           await recordCompletedTrade(supabase, {
             user_id: userId,
             watcher_id: watcher.id,
@@ -1587,7 +1672,13 @@ Reason: ${activeValidation.reason}`);
             session: null,
             volatility: 'MEDIUM',
             notes: notesWithPM,
-            decision_snapshot: decisionSnapshotWithPM
+            decision_snapshot: decisionSnapshotWithPM,
+            gross_pnl: slComputedPnl.grossPnl,
+            net_pnl: slComputedPnl.netPnl,
+            commission: watcher.commission ?? 0,
+            swap: watcher.swap ?? 0,
+            fees: 0,
+            realized_r: -1.0
           });
 
           // Send Telegram alert with trade outcome, real-time win rate, and AI loss post-mortem
@@ -1650,6 +1741,35 @@ Reason: ${activeValidation.reason}`);
             console.log(`[COOLDOWN UPDATE SUCCESS] Watcher ID: ${watcher.id} successfully updated to trade_status = COOLDOWN in Supabase.`);
           }
 
+          // Immediately evaluate Daily Loss Lockout after SL closure
+          try {
+            const postSlAcctCfg = await resolveAuthoritativeAccountConfig({
+              userId,
+              prefsRecord: prefsPrefetchError ? undefined : (prefsMap.get(userId) ?? null),
+              prefsFetchError: prefsPrefetchError,
+              propFirmSettings: propFirmPrefetchError ? undefined : (propFirmMap.get(userId) ?? null),
+              propFirmFetchError: propFirmPrefetchError,
+              supabase
+            });
+            if (postSlAcctCfg.valid) {
+              const postSlDl = await handleDailyLossPostEventCheck({
+                supabase,
+                userId,
+                accountConfig: postSlAcctCfg,
+                brokerProvider,
+                brokerAccount,
+                executionMode: process.env.EXECUTION_MODE || 'THEORETICAL',
+                telegramChatId,
+                sendTelegramFn: sendTelegramMessage
+              });
+              if (postSlDl.breachAlertSent) {
+                telegramMessagesSentCount++;
+              }
+            }
+          } catch (postSlDlErr: any) {
+            console.warn(`[Daily Loss Check] Post-SL daily loss evaluation error for watcher ${watcher.id}:`, sanitizeErrorMessage(postSlDlErr));
+          }
+
           watchersProcessedCount++;
           isWatcherSkipped = false;
           results.push({ userId, symbol, tradeStatus: 'COOLDOWN', result: 'Closed SL' });
@@ -1685,6 +1805,22 @@ Reason: ${activeValidation.reason}`);
 
           const activeTradeId = watcher.active_trade_id || watcher.last_signal_data?.trade_id || watcher.last_signal_data?.tradeId || null;
 
+          const tpComputedPnl = computeTradeRealizedNetPnl({
+            pair: selectedPair,
+            direction: dir,
+            entryPrice: safeEntryPrice,
+            exitPrice: resolvedExitPrice,
+            stopLoss: safeStopLoss,
+            outcome: 'WIN',
+            lotSize: watcher.lot_size,
+            contractSize: watcher.contract_size,
+            riskAmount: watcher.expected_loss ?? watcher.risk_amount,
+            commission: watcher.commission,
+            swap: watcher.swap,
+            realizedR: exitEval.realizedR > 0 ? exitEval.realizedR : null,
+            lastSignalData: watcher.last_signal_data
+          });
+
           await recordCompletedTrade(supabase, {
             user_id: userId,
             watcher_id: watcher.id,
@@ -1712,7 +1848,13 @@ Reason: ${activeValidation.reason}`);
             session: null,
             volatility: 'MEDIUM',
             notes: `Trade closed via TP${exitEval.triggerCandleTimestamp ? ` (${exitEval.triggeredBy} @ ${exitEval.triggerCandleTimestamp})` : ''}. Exit Price: ${resolvedExitPrice}`,
-            decision_snapshot: latestEval?.decision_snapshot || null
+            decision_snapshot: latestEval?.decision_snapshot || null,
+            gross_pnl: tpComputedPnl.grossPnl,
+            net_pnl: tpComputedPnl.netPnl,
+            commission: watcher.commission ?? 0,
+            swap: watcher.swap ?? 0,
+            fees: 0,
+            realized_r: tpComputedPnl.realizedR ?? (exitEval.realizedR > 0 ? exitEval.realizedR : 2.0)
           });
 
           // Send Telegram alert with trade outcome and real-time win rate
@@ -1779,6 +1921,31 @@ Reason: ${activeValidation.reason}`);
             symbol: selectedPair,
             currentMarketPrice: resolvedExitPrice
           });
+
+          try {
+            const postTpAcctCfg = await resolveAuthoritativeAccountConfig({
+              userId,
+              prefsRecord: prefsPrefetchError ? undefined : (prefsMap.get(userId) ?? null),
+              prefsFetchError: prefsPrefetchError,
+              propFirmSettings: propFirmPrefetchError ? undefined : (propFirmMap.get(userId) ?? null),
+              propFirmFetchError: propFirmPrefetchError,
+              supabase
+            });
+            if (postTpAcctCfg.valid) {
+              await handleDailyLossPostEventCheck({
+                supabase,
+                userId,
+                accountConfig: postTpAcctCfg,
+                brokerProvider,
+                brokerAccount,
+                executionMode: process.env.EXECUTION_MODE || 'THEORETICAL',
+                telegramChatId,
+                sendTelegramFn: sendTelegramMessage
+              });
+            }
+          } catch (postTpDlErr: any) {
+            console.warn(`[Daily Loss Check] Post-TP daily loss evaluation error for watcher ${watcher.id}:`, sanitizeErrorMessage(postTpDlErr));
+          }
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
@@ -1976,6 +2143,7 @@ Reason: ${activeValidation.reason}`);
         }
 
         const resolvedAccountType = accountConfig.accountType;
+        dailyLossAccountScope = resolvedAccountType === 'prop' ? 'prop' : 'personal';
         const accountSize = accountConfig.accountSize;
         const riskPercentage = accountConfig.riskPercentage;
         const riskRewardStr = accountConfig.riskRewardStr;
@@ -1983,6 +2151,75 @@ Reason: ${activeValidation.reason}`);
         const maxDailyLossAmount = accountConfig.maxDailyLossAmount;
         const positionMode = accountConfig.positionMode;
         const preferredLotSize = accountConfig.preferredLotSize;
+
+        // CHECKPOINT 1 (WAITING PRE-SCAN): Enforce Persistent Daily Loss Lockout before scanning/authorizing entries
+        const preScanDailyLoss = await evaluateAndEnforceDailyLossGate({
+          supabase,
+          userId,
+          accountConfig,
+          proposedTradeRisk: 0,
+          reserveSlot: false,
+          brokerProvider,
+          brokerAccount,
+          executionMode: process.env.EXECUTION_MODE || 'THEORETICAL',
+          telegramChatId,
+          sendTelegramFn: sendTelegramMessage
+        });
+        if (preScanDailyLoss.breachAlertSent) {
+          telegramMessagesSentCount++;
+        }
+        if (!preScanDailyLoss.allowed) {
+          logWatcherWarn('DAILY LOSS LOCKOUT', logCtx, preScanDailyLoss.reason);
+          try {
+            await recordEvaluation(supabase, {
+              user_id: userId,
+              watcher_id: watcher.id,
+              pair: selectedPair,
+              timeframe: selectedTimeframe,
+              strategy_mode: executionMode,
+              decision_score: 0,
+              matched_weight: 0,
+              possible_weight: 0,
+              recommendation: 'FAIL',
+              mandatory_rules_passed: false,
+              matched_rules: [],
+              failed_rules: [preScanDailyLoss.reasonCode],
+              gemini_used: false,
+              gemini_result: null,
+              trade_sent: false,
+              trade_reason: `${preScanDailyLoss.reasonCode}: ${preScanDailyLoss.reason}`,
+              scan_duration_ms: Date.now() - scanStart,
+              gemini_duration_ms: 0,
+              decision_snapshot: {
+                accountContext: {
+                  accountType: accountConfig.accountType,
+                  accountTypeLabel: accountConfig.accountTypeLabel,
+                  configSource: accountConfig.configSource
+                },
+                dailyLossGate: {
+                  locked: preScanDailyLoss.locked,
+                  status: preScanDailyLoss.status,
+                  reasonCode: preScanDailyLoss.reasonCode,
+                  configuredLimitAmount: preScanDailyLoss.configuredLimitAmount,
+                  currentDailyLoss: preScanDailyLoss.currentDailyLoss,
+                  remainingDailyLossBudget: preScanDailyLoss.remainingDailyLossBudget
+                }
+              }
+            });
+          } catch (dlEvalErr) {
+            console.warn(`[Daily Loss Lockout] Evaluation log warning:`, dlEvalErr);
+          }
+
+          watchersProcessedCount++;
+          isWatcherSkipped = false;
+          results.push({
+            userId,
+            symbol,
+            tradeStatus: preScanDailyLoss.locked ? 'DAILY_LOSS_LOCKED' : 'WAITING',
+            result: preScanDailyLoss.reason
+          });
+          return;
+        }
 
         if (resolvedAccountType === 'prop' && accountConfig.propFirmSettings) {
           const propFirmSettings = accountConfig.propFirmSettings;
@@ -3884,8 +4121,10 @@ Output ONLY valid JSON.
               analysis.signal = 'NO_TRADE';
               analysis.reasoning = [`Risk Governor REJECT: ${governorResult.explanation || governorResult.status}`];
             }
-          } catch (govErr) {
-            console.error('[Risk Governor Error] Failed to evaluate equity learning governor, proceeding with standard signal pipeline:', govErr);
+          } catch (govErr: any) {
+            console.error('[Risk Governor Error] Failing closed for watcher execution:', sanitizeErrorMessage(govErr));
+            analysis.signal = 'NO_TRADE';
+            analysis.reasoning = [`Risk Governor failed closed: ${sanitizeErrorMessage(govErr)}`];
           }
         }
 
@@ -4071,70 +4310,63 @@ Output ONLY valid JSON.
 
         cronTimer.startStage("Position Sizing & Validation", watcher.id);
 
-        // Check Personal Account Daily Loss Limit (Personal accounts only; Prop Firm accounts use PropFirmRuleEngine)
-        if (accountConfig.accountType === 'personal') {
-          const todayStart = new Date();
-          todayStart.setUTCHours(0, 0, 0, 0);
-          const { data: todayTrades } = await supabase
-            .from('trade_learning')
-            .select('net_pnl')
-            .eq('user_id', userId)
-            .gte('created_at', todayStart.toISOString());
+        // Enforce Authoritative Pre-Sizing Daily Loss Gate across Personal and Prop Firm accounts
+        const preSizingDailyLoss = await evaluateAndEnforceDailyLossGate({
+          supabase,
+          userId,
+          accountConfig,
+          proposedTradeRisk: 0,
+          reserveSlot: false,
+          brokerProvider,
+          brokerAccount,
+          executionMode: process.env.EXECUTION_MODE || 'THEORETICAL',
+          telegramChatId,
+          sendTelegramFn: sendTelegramMessage
+        });
+        if (preSizingDailyLoss.breachAlertSent) {
+          telegramMessagesSentCount++;
+        }
+        if (!preSizingDailyLoss.allowed) {
+          logWatcherWarn('DAILY LOSS LIMIT', logCtx, preSizingDailyLoss.reason);
+          analysis.signal = 'NO_TRADE';
+          analysis.reasoning = [preSizingDailyLoss.reason];
 
-          let totalLossToday = 0;
-          if (todayTrades && todayTrades.length > 0) {
-            for (const t of todayTrades) {
-              const pnl = Number(t.net_pnl);
-              if (!isNaN(pnl) && pnl < 0) {
-                totalLossToday += Math.abs(pnl);
-              }
+          decisionSnapshot = {
+            ...decisionSnapshot,
+            zoneDetected: Boolean(currentZone),
+            executionEligibility: {
+              eligible: false,
+              category: 'DAILY_DRAWDOWN_LIMIT',
+              reason: preSizingDailyLoss.reason
             }
-          }
+          };
 
-          const maxDailyLossAllowed = maxDailyLossAmount || 100;
-          const lossTodaySafe = totalLossToday ?? 0;
-          if (lossTodaySafe >= maxDailyLossAllowed) {
-            logWatcherWarn('DAILY LOSS LIMIT', logCtx, `User daily loss limit reached ($${lossTodaySafe.toFixed(2)} >= $${maxDailyLossAllowed}). Halting new trades for today.`);
-            analysis.signal = 'NO_TRADE';
-            analysis.reasoning = [`Daily Loss Limit Reached: Lost $${lossTodaySafe.toFixed(2)} today (Limit: $${maxDailyLossAllowed})`];
+          await recordEvaluation(supabase, {
+            user_id: userId,
+            watcher_id: watcher.id,
+            pair: selectedPair,
+            timeframe: selectedTimeframe,
+            strategy_mode: executionMode,
+            decision_score: decisionResult.decision_score,
+            matched_weight: decisionResult.matched_weight,
+            possible_weight: decisionResult.possible_weight,
+            recommendation: decisionResult.recommendation,
+            mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+            matched_rules: decisionResult.matched_rules,
+            failed_rules: [...(decisionResult.failed_rules || []), preSizingDailyLoss.reasonCode],
+            gemini_used: geminiCalled,
+            gemini_result: geminiTextResult || null,
+            trade_sent: false,
+            trade_reason: `Trade setup rejected: ${preSizingDailyLoss.reason}`,
+            scan_duration_ms: Date.now() - scanStart,
+            gemini_duration_ms: geminiDuration,
+            decision_snapshot: decisionSnapshot
+          });
 
-            decisionSnapshot = {
-              ...decisionSnapshot,
-              zoneDetected: Boolean(currentZone),
-              executionEligibility: {
-                eligible: false,
-                category: 'DAILY_DRAWDOWN_LIMIT',
-                reason: `Daily loss limit ($${maxDailyLossAllowed}) reached (Today loss: $${lossTodaySafe.toFixed(2)})`
-              }
-            };
-
-            await recordEvaluation(supabase, {
-              user_id: userId,
-              watcher_id: watcher.id,
-              pair: selectedPair,
-              timeframe: selectedTimeframe,
-              strategy_mode: executionMode,
-              decision_score: decisionResult.decision_score,
-              matched_weight: decisionResult.matched_weight,
-              possible_weight: decisionResult.possible_weight,
-              recommendation: decisionResult.recommendation,
-              mandatory_rules_passed: decisionResult.mandatory_rules_passed,
-              matched_rules: decisionResult.matched_rules,
-              failed_rules: [...(decisionResult.failed_rules || []), 'DAILY_LOSS_LIMIT_REACHED'],
-              gemini_used: geminiCalled,
-              gemini_result: geminiTextResult || null,
-              trade_sent: false,
-              trade_reason: `Trade setup rejected: Daily loss limit ($${maxDailyLossAllowed}) reached (Today loss: $${lossTodaySafe.toFixed(2)})`,
-              scan_duration_ms: Date.now() - scanStart,
-              gemini_duration_ms: geminiDuration,
-              decision_snapshot: decisionSnapshot
-            });
-
-            watchersProcessedCount++;
-            isWatcherSkipped = false;
-            results.push({ userId, symbol, tradeStatus: 'WAITING', result: `Daily loss limit ($${maxDailyLossAllowed}) reached` });
-            return;
-          }
+          watchersProcessedCount++;
+          isWatcherSkipped = false;
+          results.push({ userId, symbol, tradeStatus: 'DAILY_LOSS_LOCKED', result: preSizingDailyLoss.reason });
+          return;
         }
 
         const executedPrice = Number(candleData[candleData.length - 1]?.close) || Number(analysis.entryPrice) || 0;
@@ -4260,6 +4492,80 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           watchersProcessedCount++;
           isWatcherSkipped = false;
           results.push({ userId, symbol, tradeStatus: 'WAITING', result: `Position sizing rejected: ${posSizeResult.skipReason}` });
+          return;
+        }
+
+        // CHECKPOINT 2 (POST-SIZING REMAINING BUDGET & ATOMIC RESERVATION):
+        // Reject trade if proposedTradeRisk > remainingDailyLossBudget and acquire atomic slot against concurrent watchers
+        const proposedRiskDollar =
+          typeof posSizeResult?.expectedLoss === 'number' &&
+          Number.isFinite(posSizeResult.expectedLoss) &&
+          posSizeResult.expectedLoss > 0
+            ? posSizeResult.expectedLoss
+            : (typeof posSizeResult?.riskAmount === 'number' ? posSizeResult.riskAmount : 0);
+
+        const postSizingDailyLoss = await evaluateAndEnforceDailyLossGate({
+          supabase,
+          userId,
+          accountConfig,
+          proposedTradeRisk: proposedRiskDollar,
+          reserveSlot: true,
+          brokerProvider,
+          brokerAccount,
+          executionMode: brokerExecutionMode,
+          currentMarketPriceBySymbol: { [selectedPair]: executedPrice },
+          telegramChatId,
+          sendTelegramFn: sendTelegramMessage
+        });
+
+        if (postSizingDailyLoss.breachAlertSent) {
+          telegramMessagesSentCount++;
+        }
+        if (postSizingDailyLoss.reservationToken) {
+          dailyLossReservationToken = postSizingDailyLoss.reservationToken;
+        }
+
+        if (!postSizingDailyLoss.allowed) {
+          logWatcherWarn('DAILY LOSS BUDGET REJECT', logCtx, postSizingDailyLoss.reason);
+          analysis.signal = 'NO_TRADE';
+          analysis.reasoning = [postSizingDailyLoss.reason];
+
+          decisionSnapshot = {
+            ...decisionSnapshot,
+            zoneDetected: Boolean(currentZone),
+            executionEligibility: {
+              eligible: false,
+              category: 'DAILY_DRAWDOWN_LIMIT',
+              reason: postSizingDailyLoss.reason
+            }
+          };
+
+          await recordEvaluation(supabase, {
+            user_id: userId,
+            watcher_id: watcher.id,
+            pair: selectedPair,
+            timeframe: selectedTimeframe,
+            strategy_mode: executionMode,
+            decision_score: decisionResult.decision_score,
+            matched_weight: decisionResult.matched_weight,
+            possible_weight: decisionResult.possible_weight,
+            recommendation: decisionResult.recommendation,
+            mandatory_rules_passed: decisionResult.mandatory_rules_passed,
+            matched_rules: decisionResult.matched_rules,
+            failed_rules: [...(decisionResult.failed_rules || []), postSizingDailyLoss.reasonCode],
+            gemini_used: geminiCalled,
+            gemini_result: geminiTextResult || null,
+            trade_sent: false,
+            trade_reason: `${postSizingDailyLoss.reasonCode}: ${postSizingDailyLoss.reason}`,
+            scan_duration_ms: Date.now() - scanStart,
+            gemini_duration_ms: geminiDuration,
+            execution_source: brokerExecutionMode,
+            decision_snapshot: decisionSnapshot
+          });
+
+          watchersProcessedCount++;
+          isWatcherSkipped = false;
+          results.push({ userId, symbol, tradeStatus: postSizingDailyLoss.status, result: postSizingDailyLoss.reason });
           return;
         }
 
@@ -4655,7 +4961,7 @@ Source: ${brokerQuote.source}`);
           const riskAmount = posSizeResult.riskAmount || (posSizeResult.calculatedLotSize * 10);
           const microlotGovernor = new SupervisedMicrolotGovernor(brokerProvider, {
             maxRiskPerTrade: Math.max(50, riskAmount * 1.1),
-            maxDailyLoss: Math.max(200, accountSize * 0.1),
+            maxDailyLoss: maxDailyLossAmount,
             maxOpenPositions: 10,
             maxTradesPerDay: 20,
             allowedSymbols: ['*', selectedPair]
@@ -4691,8 +4997,32 @@ Source: ${brokerQuote.source}`);
           }
         }
 
-        // === STAGE 8: CRASH RECOVERY & IDEMPOTENCY ===
+        // === STAGE 8: PRE-ORDER DAILY-LOSS CHECK, CRASH RECOVERY & IDEMPOTENCY ===
         cronTimer.startStage("Broker Order & Signal Registration", watcher.id);
+        const preOrderDailyLoss = await evaluateAndEnforceDailyLossGate({
+          supabase,
+          userId,
+          accountConfig,
+          proposedTradeRisk: 0,
+          reserveSlot: false,
+          brokerProvider,
+          brokerAccount,
+          executionMode: brokerExecutionMode,
+          currentMarketPriceBySymbol: { [selectedPair]: currentExecutionPrice || executedPrice },
+          telegramChatId,
+          sendTelegramFn: sendTelegramMessage
+        });
+        if (preOrderDailyLoss.breachAlertSent) {
+          telegramMessagesSentCount++;
+        }
+        if (!preOrderDailyLoss.allowed) {
+          logWatcherWarn('PRE-ORDER DAILY LOSS ABORT', logCtx, preOrderDailyLoss.reason);
+          watchersProcessedCount++;
+          isWatcherSkipped = false;
+          results.push({ userId, symbol, tradeStatus: preOrderDailyLoss.status, result: preOrderDailyLoss.reason });
+          return;
+        }
+
         const stableClientOrderId = `cl-${watcher.id}-${latestClosedCandleTime.replace(/[:.-]/g, '')}`;
         
         let brokerOrder: BrokerOrder | null = null;
@@ -5238,6 +5568,18 @@ Source: ${brokerQuote.source}`);
         watchersSkippedCount++;
       }
       } finally {
+        if (dailyLossReservationToken) {
+          try {
+            await releaseDailyLossTradeSlot({
+              supabase,
+              userId,
+              accountScope: dailyLossAccountScope,
+              reservationToken: dailyLossReservationToken
+            });
+          } catch {
+            // non-fatal release
+          }
+        }
         cronTimer.endWatcher(isWatcherSkipped, watcher?.id);
       }
     }

@@ -37,6 +37,7 @@ export interface AccountTypeTokens {
   positionMode?: 'AUTO_RISK' | 'FIXED_LOT';
   fixedLotSize?: number;
   maxDailyLoss?: number;
+  maxDailyLossExplicitInvalid?: boolean;
   analysisMode?: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
 }
 
@@ -100,6 +101,7 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
   let positionMode: 'AUTO_RISK' | 'FIXED_LOT' | undefined;
   let fixedLotSize: number | undefined;
   let maxDailyLoss: number | undefined;
+  let maxDailyLossExplicitInvalid = false;
   let analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY' | undefined;
 
   for (const seg of segments) {
@@ -112,8 +114,14 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
       const lotNum = parseFloat(upper.slice(4).replace(/[^0-9.]/g, ''));
       if (Number.isFinite(lotNum) && lotNum > 0) fixedLotSize = lotNum;
     } else if (upper.startsWith('MAXLOSS:')) {
-      const maxNum = parseFloat(upper.slice(8).replace(/[^0-9.]/g, ''));
-      if (Number.isFinite(maxNum) && maxNum > 0) maxDailyLoss = maxNum;
+      const rawVal = upper.slice(8).trim();
+      const cleanedVal = rawVal.replace(/[^0-9.-]/g, '');
+      const maxNum = cleanedVal ? parseFloat(cleanedVal) : NaN;
+      if (Number.isFinite(maxNum) && maxNum > 0) {
+        maxDailyLoss = maxNum;
+      } else if (rawVal.length > 0) {
+        maxDailyLossExplicitInvalid = true;
+      }
     } else if (upper.startsWith('ANALYSIS:')) {
       const modeVal = upper.slice(9).trim();
       if (modeVal === 'HYBRID' || modeVal === 'RULE_ONLY' || modeVal === 'AI_ONLY') {
@@ -129,6 +137,7 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
     positionMode,
     fixedLotSize,
     maxDailyLoss,
+    maxDailyLossExplicitInvalid,
     analysisMode
   };
 }
@@ -262,29 +271,154 @@ export async function syncPropFirmHighWatermarks(
   return { error: null, highWatermarkBalance: bal, highWatermarkEquity: eq };
 }
 
+function resolveValidTimezone(tz?: string | null): string {
+  const candidate = (tz || 'UTC').trim() || 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
+
+function getZonedDateParts(date: Date, timeZone: string): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = formatter.formatToParts(date);
+  const get = (type: string) => {
+    const found = parts.find(p => p.type === type);
+    return found ? parseInt(found.value, 10) : 0;
+  };
+  return {
+    year: get('year'),
+    month: get('month'),
+    day: get('day'),
+    hour: get('hour') % 24,
+    minute: get('minute'),
+    second: get('second')
+  };
+}
+
+function zonedWallTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): Date {
+  if (timeZone === 'UTC' || timeZone === 'Etc/UTC') {
+    return new Date(Date.UTC(year, month - 1, day, hour, minute, 0, 0));
+  }
+  let guessMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  // Two-pass fixed-point iteration resolves DST / IANA offsets accurately
+  for (let i = 0; i < 3; i++) {
+    const parts = getZonedDateParts(new Date(guessMs), timeZone);
+    const desiredAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+    const actualAsUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, 0, 0);
+    const delta = desiredAsUtc - actualAsUtc;
+    if (delta === 0) break;
+    guessMs += delta;
+  }
+  return new Date(guessMs);
+}
+
+function parseResetTime(resetTime?: string | null): { hours: number; minutes: number } {
+  let hours = 0;
+  let minutes = 0;
+  if (typeof resetTime === 'string' && resetTime.includes(':')) {
+    const [h, m] = resetTime.split(':').map(n => parseInt(n, 10));
+    if (Number.isFinite(h) && h >= 0 && h <= 23) hours = h;
+    if (Number.isFinite(m) && m >= 0 && m <= 59) minutes = m;
+  }
+  return { hours, minutes };
+}
+
+export function formatTradingDayKey(boundaryUtc: Date, tz?: string | null): string {
+  const safeTz = resolveValidTimezone(tz);
+  const p = getZonedDateParts(boundaryUtc, safeTz);
+  return `${String(p.year).padStart(4, '0')}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+}
+
 export function computePropFirmResetBoundaryUtc(
   resetTimeOrNow?: string | Date,
   nowOrTz?: Date | string,
-  _tz?: string
+  tz?: string | null
 ): Date {
   let now = new Date();
-  let hours = 0;
-  let minutes = 0;
+  let resetTimeStr: string | undefined;
 
   if (resetTimeOrNow instanceof Date) {
     now = resetTimeOrNow;
-  } else if (typeof resetTimeOrNow === 'string' && resetTimeOrNow.includes(':')) {
-    const [h, m] = resetTimeOrNow.split(':').map(n => parseInt(n, 10));
-    if (Number.isFinite(h)) hours = h;
-    if (Number.isFinite(m)) minutes = m;
+  } else if (typeof resetTimeOrNow === 'string') {
+    resetTimeStr = resetTimeOrNow;
   }
   if (nowOrTz instanceof Date) {
     now = nowOrTz;
   }
 
-  const boundary = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hours, minutes, 0, 0));
+  const resolvedTz = resolveValidTimezone(
+    typeof tz === 'string' && tz.trim()
+      ? tz
+      : (typeof nowOrTz === 'string' ? nowOrTz : 'UTC')
+  );
+  const { hours, minutes } = parseResetTime(resetTimeStr);
+
+  if (resolvedTz === 'UTC') {
+    const boundary = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hours, minutes, 0, 0));
+    if (boundary.getTime() > now.getTime()) {
+      boundary.setUTCDate(boundary.getUTCDate() - 1);
+    }
+    return boundary;
+  }
+
+  const localNow = getZonedDateParts(now, resolvedTz);
+  let boundary = zonedWallTimeToUtc(localNow.year, localNow.month, localNow.day, hours, minutes, resolvedTz);
   if (boundary.getTime() > now.getTime()) {
-    boundary.setUTCDate(boundary.getUTCDate() - 1);
+    const prevDayRef = new Date(Date.UTC(localNow.year, localNow.month - 1, localNow.day - 1, 12, 0, 0));
+    const prevParts = getZonedDateParts(prevDayRef, resolvedTz);
+    boundary = zonedWallTimeToUtc(prevParts.year, prevParts.month, prevParts.day, hours, minutes, resolvedTz);
+  }
+  return boundary;
+}
+
+export function computeNextResetBoundaryUtc(
+  resetTime?: string | null,
+  now: Date = new Date(),
+  tz?: string | null
+): Date {
+  const resolvedTz = resolveValidTimezone(tz);
+  const { hours, minutes } = parseResetTime(resetTime);
+
+  if (resolvedTz === 'UTC') {
+    const boundary = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hours, minutes, 0, 0));
+    if (boundary.getTime() <= now.getTime()) {
+      boundary.setUTCDate(boundary.getUTCDate() + 1);
+    }
+    return boundary;
+  }
+
+  const localNow = getZonedDateParts(now, resolvedTz);
+  let boundary = zonedWallTimeToUtc(localNow.year, localNow.month, localNow.day, hours, minutes, resolvedTz);
+  if (boundary.getTime() <= now.getTime()) {
+    const nextDayRef = new Date(Date.UTC(localNow.year, localNow.month - 1, localNow.day + 1, 12, 0, 0));
+    const nextParts = getZonedDateParts(nextDayRef, resolvedTz);
+    boundary = zonedWallTimeToUtc(nextParts.year, nextParts.month, nextParts.day, hours, minutes, resolvedTz);
   }
   return boundary;
 }

@@ -12,7 +12,8 @@ export type AccountConfigErrorCode =
   | 'INVALID_PROP_FIRM_ACCOUNT_SIZE'
   | 'INVALID_PROP_FIRM_RISK_PER_TRADE'
   | 'INVALID_PERSONAL_ACCOUNT_SIZE'
-  | 'INVALID_PERSONAL_RISK';
+  | 'INVALID_PERSONAL_RISK'
+  | 'INVALID_DAILY_LOSS_LIMIT';
 
 export interface ResolveAccountConfigParams {
   userId: string;
@@ -38,6 +39,8 @@ export interface ResolvedAccountConfig {
   riskRewardStr: string;
   maxDailyLossAmount: number;
   maxDailyRiskStr: string;
+  maxDailyLossConfiguredExplicitly?: boolean;
+  maxDailyLossExplicitInvalid?: boolean;
   analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
   configSource: 'prop_firm_settings' | 'trading_preferences' | 'unavailable';
   firmName: string | null;
@@ -250,14 +253,21 @@ export async function resolveAuthoritativeAccountConfig(
     }
 
     const dailyLimitRaw = parseNumericField(propFirmSettings.daily_loss_limit);
+    const dailyLimitType = propFirmSettings.daily_loss_limit_type === 'AMOUNT' ? 'AMOUNT' : 'PERCENTAGE';
+    if (dailyLimitRaw === null || dailyLimitRaw <= 0) {
+      return buildInvalidResult(
+        userId,
+        'prop',
+        'INVALID_DAILY_LOSS_LIMIT',
+        `Prop Firm${firmName ? ` (${firmName})` : ''} daily_loss_limit is invalid or missing (${String(propFirmSettings.daily_loss_limit ?? 'empty')}). Set a positive daily loss limit.`,
+        { firmName, accountPhase, propFirmSettings, analysisMode, riskRewardStr, maxDailyLossExplicitInvalid: true }
+      );
+    }
+
     const maxDailyLossAmount =
-      dailyLimitRaw !== null && dailyLimitRaw > 0
-        ? (propFirmSettings.daily_loss_limit_type === 'AMOUNT' ? dailyLimitRaw : (accountSize * dailyLimitRaw) / 100)
-        : (accountSize * 0.05);
+      dailyLimitType === 'AMOUNT' ? dailyLimitRaw : (accountSize * dailyLimitRaw) / 100;
     const maxDailyRiskStr =
-      dailyLimitRaw !== null && dailyLimitRaw > 0
-        ? (propFirmSettings.daily_loss_limit_type === 'AMOUNT' ? `$${dailyLimitRaw}` : `${dailyLimitRaw}%`)
-        : '5%';
+      dailyLimitType === 'AMOUNT' ? `$${dailyLimitRaw}` : `${dailyLimitRaw}%`;
 
     return {
       valid: true,
@@ -274,6 +284,8 @@ export async function resolveAuthoritativeAccountConfig(
       riskRewardStr,
       maxDailyLossAmount,
       maxDailyRiskStr,
+      maxDailyLossConfiguredExplicitly: true,
+      maxDailyLossExplicitInvalid: false,
       analysisMode,
       configSource: 'prop_firm_settings',
       firmName: firmName || 'Prop Firm',
@@ -318,15 +330,56 @@ export async function resolveAuthoritativeAccountConfig(
     tokens.fixedLotSize;
   const preferredLotSize = explicitLot !== null && explicitLot > 0 ? explicitLot : undefined;
 
-  const maxLossRaw =
-    parseNumericField(prefsRecord.max_daily_risk) ??
-    parseNumericField(prefsRecord.max_daily_loss) ??
-    tokens.maxDailyLoss;
-  const maxDailyLossAmount = maxLossRaw !== null && maxLossRaw > 0 ? maxLossRaw : 100;
+  // Resolve configured Personal max daily loss in exact USD:
+  // Priority: dedicated `max_daily_loss` column -> `|MAXLOSS:<num>` token -> `max_daily_risk`
+  // Never replace an explicit limit (e.g. $1.00 or invalid $0) with $100, and never interpret "$1" as "1%".
+  let maxDailyLossAmount: number | null = null;
+  let maxDailyLossConfiguredExplicitly = false;
+  let maxDailyLossExplicitInvalid = false;
+
+  if (prefsRecord.max_daily_loss !== undefined && prefsRecord.max_daily_loss !== null && String(prefsRecord.max_daily_loss).trim() !== '') {
+    maxDailyLossConfiguredExplicitly = true;
+    const parsedCol = parseNumericField(prefsRecord.max_daily_loss);
+    if (parsedCol !== null && parsedCol > 0) {
+      maxDailyLossAmount = parsedCol;
+    } else {
+      maxDailyLossExplicitInvalid = true;
+    }
+  } else if (tokens.maxDailyLoss !== undefined) {
+    maxDailyLossConfiguredExplicitly = true;
+    maxDailyLossAmount = tokens.maxDailyLoss;
+  } else if (tokens.maxDailyLossExplicitInvalid) {
+    maxDailyLossConfiguredExplicitly = true;
+    maxDailyLossExplicitInvalid = true;
+  } else if (prefsRecord.max_daily_risk !== undefined && prefsRecord.max_daily_risk !== null && String(prefsRecord.max_daily_risk).trim() !== '') {
+    maxDailyLossConfiguredExplicitly = true;
+    const rawRiskStr = String(prefsRecord.max_daily_risk).trim();
+    const parsedLegacy = parseNumericField(rawRiskStr);
+    if (parsedLegacy !== null && parsedLegacy > 0) {
+      maxDailyLossAmount = rawRiskStr.endsWith('%')
+        ? (personalBalance * parsedLegacy) / 100
+        : parsedLegacy;
+    } else {
+      maxDailyLossExplicitInvalid = true;
+    }
+  }
+
+  if (maxDailyLossExplicitInvalid) {
+    return buildInvalidResult(
+      userId,
+      'personal',
+      'INVALID_DAILY_LOSS_LIMIT',
+      `Personal maximum daily loss limit is invalid (${String(prefsRecord.max_daily_loss ?? prefsRecord.max_daily_risk ?? 'invalid')}). Set a positive dollar amount (> $0).`,
+      { analysisMode, riskRewardStr, maxDailyLossConfiguredExplicitly: true, maxDailyLossExplicitInvalid: true }
+    );
+  }
+
+  const effectiveMaxDailyLoss = maxDailyLossAmount !== null ? maxDailyLossAmount : 100;
   const maxDailyRiskStr = String(
-    prefsRecord.max_daily_risk ||
-    prefsRecord.max_daily_loss ||
-    (tokens.maxDailyLoss ? `$${tokens.maxDailyLoss}` : '$100')
+    prefsRecord.max_daily_loss ??
+    (tokens.maxDailyLoss !== undefined ? `$${tokens.maxDailyLoss}` : undefined) ??
+    prefsRecord.max_daily_risk ??
+    '$100'
   );
 
   return {
@@ -342,8 +395,10 @@ export async function resolveAuthoritativeAccountConfig(
     positionMode,
     preferredLotSize,
     riskRewardStr,
-    maxDailyLossAmount,
+    maxDailyLossAmount: effectiveMaxDailyLoss,
     maxDailyRiskStr,
+    maxDailyLossConfiguredExplicitly,
+    maxDailyLossExplicitInvalid: false,
     analysisMode,
     configSource: 'trading_preferences',
     firmName: null,

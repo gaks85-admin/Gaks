@@ -394,36 +394,61 @@ export function deriveEquityState(configuredCapital: number, metrics: EquityMetr
 }
 
 /**
- * Computes realized PnL for the current day (server time).
+ * Computes realized PnL since the configured UTC reset boundary (defaults to UTC day start 00:00:00Z).
  */
-export function computeDailyPnL(trades: any[], configuredCapital: number = 1000): number {
+export function computeDailyPnL(
+  trades: any[],
+  configuredCapital: number = 1000,
+  resetBoundaryUtc?: Date
+): number {
   if (!Array.isArray(trades) || trades.length === 0) return 0;
-  
-  const today = new Date().setHours(0, 0, 0, 0);
+
+  const boundaryMs = resetBoundaryUtc
+    ? resetBoundaryUtc.getTime()
+    : (() => {
+        const d = new Date();
+        d.setUTCHours(0, 0, 0, 0);
+        return d.getTime();
+      })();
+
+  const seen = new Set<string>();
   const todayTrades = trades.filter(t => {
-    const tradeDate = new Date(t.created_at || t.closed_at).getTime();
-    return tradeDate >= today;
+    const key = t.trade_id ? `tid:${t.trade_id}` : (t.id ? `id:${t.id}` : '');
+    if (key) {
+      if (seen.has(key)) return false;
+      seen.add(key);
+    }
+    const tradeDate = new Date(t.closed_at || t.created_at).getTime();
+    return Number.isFinite(tradeDate) && tradeDate >= boundaryMs;
   });
 
   const riskUnit = configuredCapital * 0.01;
 
   return todayTrades.reduce((acc, t) => {
-    // Priority: net_pnl -> gross_pnl -> actual_pnl -> computed from realized_r
-    let pnl = Number(t.net_pnl ?? t.gross_pnl ?? t.actual_pnl);
-    
-    if (isNaN(pnl) || !Number.isFinite(pnl)) {
-      const rVal = Number(t.realized_r ?? t.rr_achieved ?? t.pnl_r);
-      if (!isNaN(rVal) && Number.isFinite(rVal)) {
-        pnl = rVal * riskUnit;
+    const commission = Number.isFinite(Number(t.commission)) ? Math.abs(Number(t.commission)) : 0;
+    const fees = Number.isFinite(Number(t.fees)) ? Math.abs(Number(t.fees)) : 0;
+    const swap = Number.isFinite(Number(t.swap)) ? Number(t.swap) : 0;
+    const costs = commission + fees + (swap < 0 ? Math.abs(swap) : -swap);
+
+    let pnl = Number(t.net_pnl);
+    if (!Number.isFinite(pnl)) {
+      const gross = Number(t.gross_pnl ?? t.actual_pnl);
+      if (Number.isFinite(gross)) {
+        pnl = gross - costs;
       } else {
-        // Fallback for LOSS if R is missing (assume -1R)
-        const outcome = String(t.outcome || '').toUpperCase();
-        if (outcome === 'LOSS') {
-          pnl = -riskUnit;
-        } else if (outcome === 'WIN') {
-          pnl = riskUnit * 2; // Conservative 2R estimate for WIN if missing
+        const riskAmt = Number(t.risk_amount ?? t.expected_loss);
+        const rVal = Number(t.realized_r ?? t.rr_achieved ?? t.pnl_r);
+        if (Number.isFinite(riskAmt) && riskAmt > 0 && Number.isFinite(rVal)) {
+          pnl = (riskAmt * rVal) - costs;
+        } else if (Number.isFinite(rVal)) {
+          pnl = (rVal * riskUnit) - costs;
         } else {
-          pnl = 0;
+          const outcome = String(t.outcome || '').toUpperCase();
+          if (outcome.includes('LOSS')) {
+            pnl = -(Number.isFinite(riskAmt) && riskAmt > 0 ? riskAmt : riskUnit) - costs;
+          } else {
+            pnl = -costs;
+          }
         }
       }
     }

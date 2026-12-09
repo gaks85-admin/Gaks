@@ -47,7 +47,7 @@ export interface TradeLearningRecord {
   slippage_pips?: number | null;
   realized_r?: number | null;
   broker_order_id?: string | null;
-  outcome_source?: 'THEORETICAL' | 'BROKER_RECONCILIATION' | 'MANUAL';
+  outcome_source?: 'THEORETICAL' | 'BROKER_RECONCILIATION' | 'MANUAL' | 'DAILY_LOSS_EMERGENCY_CLOSE';
 }
 
 // In-memory cache for stats calculations
@@ -122,7 +122,7 @@ export async function recordCompletedTrade(
     slippage_pips?: number | null;
     realized_r?: number | null;
     broker_order_id?: string | null;
-    outcome_source?: 'THEORETICAL' | 'BROKER_RECONCILIATION' | 'MANUAL';
+    outcome_source?: 'THEORETICAL' | 'BROKER_RECONCILIATION' | 'MANUAL' | 'DAILY_LOSS_EMERGENCY_CLOSE';
   }
 ): Promise<TradeLearningRecord | null> {
   const client = supabase || defaultSupabase;
@@ -228,11 +228,69 @@ export async function recordCompletedTrade(
       else session = 'Asia';
     }
 
+    const commissionVal = Number.isFinite(Number(params.commission)) ? Number(params.commission) : 0;
+    const swapVal = Number.isFinite(Number(params.swap)) ? Number(params.swap) : 0;
+    const feesVal = Number.isFinite(Number(params.fees)) ? Number(params.fees) : 0;
+    const totalCostsVal = Math.abs(commissionVal) + Math.abs(feesVal) + (swapVal < 0 ? Math.abs(swapVal) : -swapVal);
+
+    let resolvedGrossPnl: number | null =
+      params.gross_pnl !== undefined && params.gross_pnl !== null && Number.isFinite(Number(params.gross_pnl))
+        ? Number(params.gross_pnl)
+        : null;
+    let resolvedNetPnl: number | null =
+      params.net_pnl !== undefined && params.net_pnl !== null && Number.isFinite(Number(params.net_pnl))
+        ? Number(params.net_pnl)
+        : null;
+
+    const riskAmtParam = Number(
+      (params as any).risk_amount ??
+      (params as any).expected_loss ??
+      params.market_snapshot?.risk_amount ??
+      params.market_snapshot?.expected_loss ??
+      params.decision_snapshot?.attribution?.riskAmount
+    );
+    const lotSizeParam = Number(
+      (params as any).lot_size ??
+      params.market_snapshot?.lot_size ??
+      params.decision_snapshot?.attribution?.positionSize
+    );
+
+    if (resolvedNetPnl === null) {
+      if (resolvedGrossPnl !== null) {
+        resolvedNetPnl = Number((resolvedGrossPnl - totalCostsVal).toFixed(4));
+      } else if (Number.isFinite(lotSizeParam) && lotSizeParam > 0 && Number.isFinite(params.entry_price) && Number.isFinite(params.exit_price)) {
+        const pairUpper = String(params.pair || 'EURUSD').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const isJpy = pairUpper.includes('JPY');
+        const isGold = pairUpper.includes('XAU');
+        const isSilver = pairUpper.includes('XAG');
+        const isBtc = pairUpper.includes('BTC') || pairUpper.includes('ETH') || pairUpper.includes('SOL');
+        const contractSize = Number((params as any).contract_size) || (isGold ? 100 : isSilver ? 5000 : isBtc ? 1 : 100000);
+        const diff = isBuy ? (params.exit_price - params.entry_price) : (params.entry_price - params.exit_price);
+        let raw = diff * contractSize * lotSizeParam;
+        if (isJpy && pairUpper.startsWith('USD') && params.exit_price > 0) {
+          raw = raw / params.exit_price;
+        }
+        resolvedGrossPnl = Number(raw.toFixed(4));
+        resolvedNetPnl = Number((raw - totalCostsVal).toFixed(4));
+      } else if (Number.isFinite(riskAmtParam) && riskAmtParam > 0) {
+        const effectiveR = params.realized_r ?? rr_achieved ?? (outcome === 'LOSS' ? -1 : outcome === 'BREAKEVEN' ? 0 : null);
+        if (effectiveR !== null && Number.isFinite(Number(effectiveR))) {
+          const raw = riskAmtParam * Number(effectiveR);
+          resolvedGrossPnl = Number(raw.toFixed(4));
+          resolvedNetPnl = Number((raw - totalCostsVal).toFixed(4));
+        }
+      }
+    }
+
+    const closedDate = params.closed_at ? new Date(params.closed_at) : new Date();
+    const resolvedCreatedAt = Number.isFinite(closedDate.getTime()) ? closedDate.toISOString() : new Date().toISOString();
+
     const payload: TradeLearningRecord = {
+      created_at: resolvedCreatedAt,
       user_id: params.user_id,
       watcher_id: params.watcher_id,
-      trade_id: params.trade_id || null,
-      evaluation_id: params.evaluation_id || null,
+      trade_id: params.trade_id ?? null,
+      evaluation_id: params.evaluation_id ?? null,
       pair: params.pair,
       timeframe: params.timeframe,
       strategy_mode: params.strategy_mode || 'HYBRID',
@@ -245,13 +303,13 @@ export async function recordCompletedTrade(
       rr_achieved,
       pips: Number(pips.toFixed(1)),
       trade_duration_minutes,
-      decision_score: params.decision_score || null,
-      matched_weight: params.matched_weight || null,
-      possible_weight: params.possible_weight || null,
+      decision_score: params.decision_score ?? null,
+      matched_weight: params.matched_weight ?? null,
+      possible_weight: params.possible_weight ?? null,
       matched_rules: params.matched_rules || [],
       failed_rules: params.failed_rules || [],
       gemini_used: params.gemini_used || false,
-      gemini_confidence: params.gemini_confidence || null,
+      gemini_confidence: params.gemini_confidence ?? null,
       market_snapshot: params.market_snapshot || {},
       session,
       volatility: params.volatility || 'MEDIUM',
@@ -260,17 +318,17 @@ export async function recordCompletedTrade(
       
       // Broker Fields
       execution_mode: params.execution_mode || 'THEORETICAL',
-      actual_entry_price: params.actual_entry_price || null,
-      requested_entry_price: params.requested_entry_price || null,
-      entry_slippage_pips: params.entry_slippage_pips || null,
-      gross_pnl: params.gross_pnl || null,
-      net_pnl: params.net_pnl || null,
-      fees: params.fees || null,
-      commission: params.commission || null,
-      swap: params.swap || null,
-      slippage_pips: params.slippage_pips || null,
-      realized_r: params.realized_r || null,
-      broker_order_id: params.broker_order_id || null,
+      actual_entry_price: params.actual_entry_price ?? null,
+      requested_entry_price: params.requested_entry_price ?? null,
+      entry_slippage_pips: params.entry_slippage_pips ?? null,
+      gross_pnl: resolvedGrossPnl,
+      net_pnl: resolvedNetPnl,
+      fees: params.fees ?? null,
+      commission: params.commission ?? null,
+      swap: params.swap ?? null,
+      slippage_pips: params.slippage_pips ?? null,
+      realized_r: params.realized_r ?? rr_achieved ?? null,
+      broker_order_id: params.broker_order_id ?? null,
       outcome_source: params.outcome_source || 'THEORETICAL'
     };
 

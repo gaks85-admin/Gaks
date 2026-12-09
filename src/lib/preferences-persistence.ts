@@ -21,10 +21,11 @@ export interface SaveTradingPreferencesResult {
   persistedViaAccountTypeFallback?: boolean;
 }
 
-const SPREAD_COLUMN_NAMES = [
+const OPTIONAL_PREFERENCE_COLUMNS = [
   'high_spread_protection_enabled',
   'max_spread_pips',
-  'symbol_spread_limits'
+  'symbol_spread_limits',
+  'max_daily_loss'
 ] as const;
 
 export function isMissingSpreadColumnsError(err: any): boolean {
@@ -33,11 +34,11 @@ export function isMissingSpreadColumnsError(err: any): boolean {
   const message = String(err?.message || err || '');
   const lower = message.toLowerCase();
 
-  const mentionsSpreadCol = SPREAD_COLUMN_NAMES.some((col) => lower.includes(col));
-  if (mentionsSpreadCol && (code === '42703' || code === 'PGRST204' || lower.includes('does not exist') || lower.includes('schema cache'))) {
+  const mentionsOptionalCol = OPTIONAL_PREFERENCE_COLUMNS.some((col) => lower.includes(col));
+  if (mentionsOptionalCol && (code === '42703' || code === 'PGRST204' || lower.includes('does not exist') || lower.includes('schema cache'))) {
     return true;
   }
-  if ((code === '42703' || code === 'PGRST204') && lower.includes('trading_preferences') && mentionsSpreadCol) {
+  if ((code === '42703' || code === 'PGRST204') && lower.includes('trading_preferences') && mentionsOptionalCol) {
     return true;
   }
   return false;
@@ -126,7 +127,7 @@ async function executeUpsertWithConfirmation(
 /**
  * Executes an authenticated Supabase upsert on `public.trading_preferences` with write confirmation.
  * Automatically preserves High Spread Protection thresholds in `account_type` metadata and retries
- * without unmigrated spread columns if the remote database schema lacks `migration_high_spread_protection.sql`.
+ * without unmigrated optional columns if the remote database schema lacks the newer columns.
  */
 export async function saveTradingPreferencesRemote(
   supabaseClient: any,
@@ -189,6 +190,7 @@ export async function saveTradingPreferencesRemote(
         delete corePayload.high_spread_protection_enabled;
         delete corePayload.max_spread_pips;
         delete corePayload.symbol_spread_limits;
+        delete corePayload.max_daily_loss;
 
         const fallbackRes = await executeUpsertWithConfirmation(supabaseClient, corePayload);
         if (!fallbackRes.error) {

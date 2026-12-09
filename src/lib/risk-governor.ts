@@ -16,6 +16,7 @@ export interface RiskGovernorInput {
     estimatedDrawdownPercent: number;
     dailyPnL?: number;
     maxDailyLossAmount?: number;
+    proposedTradeRisk?: number;
   };
   candidate: {
     pair: string;
@@ -69,13 +70,24 @@ export function evaluateRiskGovernor(input: RiskGovernorInput): RiskGovernorResu
   const reasonCodes: string[] = [];
   let status: GovernorStatus = 'NORMAL';
 
-  // 0. Daily Loss Limit Check (New Critical Requirement)
+  // 0. Daily Loss Limit & Remaining Budget Check (Authoritative)
   const dailyPnL = equityState.dailyPnL ?? 0;
   const maxDailyLoss = equityState.maxDailyLossAmount ?? 100;
+  const currentDailyLoss = dailyPnL < 0 ? Math.abs(dailyPnL) : 0;
+  const remainingDailyBudget = Math.max(0, maxDailyLoss - currentDailyLoss);
+  const proposedRisk = typeof equityState.proposedTradeRisk === 'number' && Number.isFinite(equityState.proposedTradeRisk)
+    ? equityState.proposedTradeRisk
+    : 0;
 
-  if (dailyPnL < 0 && Math.abs(dailyPnL) >= maxDailyLoss) {
+  if (!Number.isFinite(maxDailyLoss) || maxDailyLoss <= 0) {
+    status = 'NO_TRADE';
+    reasonCodes.push('DAILY_LOSS_CONFIG_INVALID');
+  } else if (currentDailyLoss >= maxDailyLoss - 1e-6) {
     status = 'NO_TRADE';
     reasonCodes.push('DAILY_LOSS_LIMIT_EXCEEDED');
+  } else if (proposedRisk > remainingDailyBudget + 1e-6) {
+    status = 'NO_TRADE';
+    reasonCodes.push('PROPOSED_RISK_EXCEEDS_DAILY_BUDGET');
   }
 
   const totalTrades = metrics.totalTrades || 0;

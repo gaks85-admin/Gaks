@@ -47,6 +47,11 @@ import { evaluateEconomicNewsGate } from "../economic-news-gate.js";
 import { evaluateHighSpreadGate, HighSpreadGateOutcome } from "../spread-protection.js";
 import { resolveAuthoritativeAccountConfig } from "../account-config-resolver.js";
 import { redactSecretsInText, sanitizeErrorMessage } from "../secret-sanitizer.js";
+import {
+  computeTradeRealizedNetPnl,
+  evaluateAndEnforceDailyLossGate,
+  handleDailyLossPostEventCheck
+} from "../daily-loss-guard.js";
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: 'RULE_ONLY' | 'HYBRID' | 'AI_ONLY' | null = null;
@@ -472,6 +477,22 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           ? `Trade closed via SL${triggerContext}. Exit: ${resolvedExitPrice}. AI Post-Mortem: ${lossPostMortem.rootCauseTitle} - ${lossPostMortem.preventiveAdjustment}`
           : `Trade closed via SL${triggerContext}. Exit Price: ${resolvedExitPrice}`;
 
+        const slComputedPnl = computeTradeRealizedNetPnl({
+          pair: symbol,
+          direction: dir,
+          entryPrice,
+          exitPrice: resolvedExitPrice,
+          stopLoss,
+          outcome: 'LOSS',
+          lotSize: watcher.lot_size,
+          contractSize: watcher.contract_size,
+          riskAmount: watcher.expected_loss ?? watcher.risk_amount,
+          commission: watcher.commission,
+          swap: watcher.swap,
+          realizedR: -1.0,
+          lastSignalData: watcher.last_signal_data
+        });
+
         await recordCompletedTrade(supabase, {
           user_id: userId,
           watcher_id: watcher.id,
@@ -495,7 +516,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           failed_rules: latestEval?.failed_rules || [],
           gemini_used: latestEval?.gemini_used || false,
           notes: notesWithPM,
-          decision_snapshot: decisionSnapshotWithPM
+          decision_snapshot: decisionSnapshotWithPM,
+          gross_pnl: slComputedPnl.grossPnl,
+          net_pnl: slComputedPnl.netPnl,
+          commission: watcher.commission ?? 0,
+          swap: watcher.swap ?? 0,
+          fees: 0,
+          realized_r: -1.0
         });
 
         // Send Telegram alert with trade outcome and real-time win rate
@@ -550,6 +577,20 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           updated_at: new Date().toISOString()
         }).eq("id", watcher.id).eq("status", "active");
 
+        try {
+          const slAcctConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
+          if (slAcctConfig.valid) {
+            await handleDailyLossPostEventCheck({
+              supabase,
+              userId,
+              accountConfig: slAcctConfig,
+              sendTelegramFn: sendTelegramMessage
+            });
+          }
+        } catch (dlPostErr) {
+          console.warn("[Manual Scan] Post-SL daily loss check error:", sanitizeErrorMessage(dlPostErr));
+        }
+
         return res.status(200).json({
           success: true,
           data: {
@@ -560,6 +601,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
             resolution: 'SL_HIT',
             outcome: 'LOSS',
             realizedR: -1.0,
+            netPnl: slComputedPnl.netPnl,
             exitPrice: resolvedExitPrice,
             telemetry,
             message: `Stop loss hit. Trade closed at ${resolvedExitPrice} (-1.0R)`
@@ -582,6 +624,22 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         } catch (e) {}
 
         const activeTradeId = watcher.active_trade_id || watcher.last_signal_data?.trade_id || null;
+
+        const tpComputedPnl = computeTradeRealizedNetPnl({
+          pair: symbol,
+          direction: dir,
+          entryPrice,
+          exitPrice: resolvedExitPrice,
+          stopLoss,
+          outcome: 'WIN',
+          lotSize: watcher.lot_size,
+          contractSize: watcher.contract_size,
+          riskAmount: watcher.expected_loss ?? watcher.risk_amount,
+          commission: watcher.commission,
+          swap: watcher.swap,
+          realizedR: exitEval.realizedR > 0 ? exitEval.realizedR : null,
+          lastSignalData: watcher.last_signal_data
+        });
 
         await recordCompletedTrade(supabase, {
           user_id: userId,
@@ -606,7 +664,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           failed_rules: latestEval?.failed_rules || [],
           gemini_used: latestEval?.gemini_used || false,
           notes: `Trade closed via TP${exitEval.triggerCandleTimestamp ? ` (${exitEval.triggeredBy} @ ${exitEval.triggerCandleTimestamp})` : ''}. Exit Price: ${resolvedExitPrice}`,
-          decision_snapshot: latestEval?.decision_snapshot || null
+          decision_snapshot: latestEval?.decision_snapshot || null,
+          gross_pnl: tpComputedPnl.grossPnl,
+          net_pnl: tpComputedPnl.netPnl,
+          commission: watcher.commission ?? 0,
+          swap: watcher.swap ?? 0,
+          fees: 0,
+          realized_r: tpComputedPnl.realizedR ?? (exitEval.realizedR > 0 ? exitEval.realizedR : 2.0)
         });
 
         // Send Telegram alert with trade outcome and real-time win rate
@@ -677,16 +741,33 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         });
       }
 
-      // 3. Trade is currently HOLDING
+      // 3. Trade is currently HOLDING — run live Daily Loss Protection monitor with current floating P&L
+      let holdingDailyLossOutcome: any = null;
+      try {
+        const holdAcctConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
+        if (holdAcctConfig.valid) {
+          holdingDailyLossOutcome = await handleDailyLossPostEventCheck({
+            supabase,
+            userId,
+            accountConfig: holdAcctConfig,
+            currentMarketPriceBySymbol: { [symbol]: currentPrice },
+            sendTelegramFn: sendTelegramMessage
+          });
+        }
+      } catch (holdDlErr) {
+        console.warn("[Manual Scan] Holding daily loss check error:", sanitizeErrorMessage(holdDlErr));
+      }
+
       return res.status(200).json({
         success: true,
         data: {
           watcher_id: watcher.id,
           pair: symbol,
           signal: 'WAIT',
-          status: 'ACTIVE',
+          status: holdingDailyLossOutcome?.locked ? 'DAILY_LOSS_LOCKED' : 'ACTIVE',
           subStatus: 'HOLDING',
           telemetry,
+          dailyLossLocked: Boolean(holdingDailyLossOutcome?.locked),
           message: `Active trade holding: ${telemetry ? `${telemetry.unrealizedPnlR >= 0 ? '+' : ''}${telemetry.unrealizedPnlR}R (${telemetry.pipsInProfit >= 0 ? '+' : ''}${telemetry.pipsInProfit} pips)` : 'Monitoring price'}`
         }
       });
@@ -768,6 +849,34 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     const maxDailyRiskStr = accountConfig.maxDailyRiskStr;
     const positionMode = accountConfig.positionMode;
     const preferredLotSize = accountConfig.preferredLotSize;
+
+    // 4b. Pre-scan Daily Loss Lockout Gate (fail closed across all account modes)
+    const preScanDailyLoss = await evaluateAndEnforceDailyLossGate({
+      supabase,
+      userId,
+      accountConfig,
+      proposedTradeRisk: 0,
+      reserveSlot: false,
+      sendTelegramFn: sendTelegramMessage
+    });
+
+    if (!preScanDailyLoss.allowed) {
+      console.warn(`[DAILY LOSS LOCKOUT] Manual Scan halted for watcher ${watcher.id} (${watcher.selected_pair}): ${preScanDailyLoss.reason}`);
+      return res.json({
+        success: true,
+        data: {
+          watcher_id: watcher.id,
+          pair: watcher.selected_pair,
+          signal: 'NO_TRADE',
+          confidence: 0,
+          status: preScanDailyLoss.locked ? 'DAILY_LOSS_LOCKED' : preScanDailyLoss.reasonCode,
+          reasonCode: preScanDailyLoss.reasonCode,
+          dailyLossLocked: preScanDailyLoss.locked,
+          dailyLossSnapshot: preScanDailyLoss.snapshot || null,
+          reasoning: [preScanDailyLoss.reason]
+        }
+      });
+    }
 
     // 5. Compiled Strategy Loaded
     const compiledStrategy = compileStrategy(strategyText);
@@ -1941,8 +2050,10 @@ Reason: ${adaptiveReq.reason}
             analysis.signal = 'NO_TRADE';
           }
         }
-      } catch (govErr) {
-        console.error('[Risk Governor Error] Failed to evaluate equity learning governor in manual scan:', govErr);
+      } catch (govErr: any) {
+        console.error('[Risk Governor Error] Failing closed for manual scan:', sanitizeErrorMessage(govErr));
+        analysis.signal = 'NO_TRADE';
+        analysis.reasoning = [`Risk Governor failed closed: ${sanitizeErrorMessage(govErr)}`];
       }
     }
 
@@ -2010,6 +2121,32 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       if (!posSizeResult.accepted) {
         console.log(`[Risk Validation Failed - Trade Skipped] ${posSizeResult.skipReason}`);
         analysis.signal = 'NO_TRADE';
+      } else {
+        const proposedRiskDollar =
+          typeof posSizeResult?.expectedLoss === 'number' &&
+          Number.isFinite(posSizeResult.expectedLoss) &&
+          posSizeResult.expectedLoss > 0
+            ? posSizeResult.expectedLoss
+            : (typeof posSizeResult?.riskAmount === 'number' ? posSizeResult.riskAmount : 0);
+
+        const postSizeDailyLoss = await evaluateAndEnforceDailyLossGate({
+          supabase,
+          userId,
+          accountConfig,
+          proposedTradeRisk: proposedRiskDollar,
+          reserveSlot: false,
+          currentMarketPriceBySymbol: { [symbol]: executedPrice },
+          sendTelegramFn: sendTelegramMessage
+        });
+
+        if (!postSizeDailyLoss.allowed) {
+          console.warn(`[DAILY LOSS BUDGET REJECT] Manual Scan - Watcher ${watcher.id} (${symbol}): ${postSizeDailyLoss.reason}`);
+          analysis.signal = 'NO_TRADE';
+          (analysis as any).accepted = false;
+          (analysis as any).skipReason = postSizeDailyLoss.reason;
+          (analysis as any).dailyLossLocked = postSizeDailyLoss.locked;
+          riskResult = { accepted: false, skipReason: postSizeDailyLoss.reason };
+        }
       }
     }
 

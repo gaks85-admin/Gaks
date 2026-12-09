@@ -18,6 +18,7 @@ import {
   tryGetSpreadUnitSpec
 } from '../spread-units.js';
 import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js';
+import { evaluateAndEnforceDailyLossGate } from '../daily-loss-guard.js';
 
 /**
  * Self-contained Supabase client initialization.
@@ -809,6 +810,21 @@ export default async function handler(req: any, res: any) {
       ? `*Account Mode:* PROP FIRM (${accountConfig.firmName || 'Prop Firm'}${accountConfig.accountPhase ? ` — ${accountConfig.accountPhase}` : ''})\n`
       : `*Account Mode:* PERSONAL\n`;
 
+    // Check authoritative Daily Loss Lockout state on watcher start (never resets active lockout)
+    const dailyLossGate = await evaluateAndEnforceDailyLossGate({
+      supabase,
+      userId,
+      accountConfig,
+      proposedTradeRisk: 0,
+      reserveSlot: false,
+      telegramChatId,
+      sendTelegramFn: sendTelegramMessage
+    });
+
+    const dailyLossNoticeTelegram = dailyLossGate.locked
+      ? `\n*Daily Loss Protection:* LOCKED (${dailyLossGate.reasonCode}) — $${dailyLossGate.currentDailyLoss.toFixed(2)} / $${dailyLossGate.configuredLimitAmount.toFixed(2)} limit. New trades halted until next trading day.`
+      : `\n*Daily Loss Protection:* Active ($${dailyLossGate.currentDailyLoss.toFixed(2)} / $${dailyLossGate.configuredLimitAmount.toFixed(2)} used; $${dailyLossGate.remainingDailyLossBudget.toFixed(2)} remaining)`;
+
     const telegramSuccess = await sendTelegramMessage(telegramChatId, `✅ *Gaks AI Market Watcher Activated*\n\n` +
       `*Status:* Active 🟢\n` +
       `*Pairs Monitored:* ${displayPair}\n` +
@@ -818,6 +834,7 @@ export default async function handler(req: any, res: any) {
       `*Risk:* ${riskPercentage}% ($${accountConfig.riskBudgetDollar.toFixed(2)})\n` +
       `*Scan Interval:* Every ${computedInterval} minutes` +
       spreadNoticeTelegram +
+      dailyLossNoticeTelegram +
       initialTrendNotice +
       marketNoticeTelegram + `\n\n` +
       `I will now monitor the markets and alert you when price retests your marked zone.`
@@ -834,7 +851,16 @@ export default async function handler(req: any, res: any) {
         account_size: accountSize,
         risk_percentage: riskPercentage,
         risk_budget_dollar: accountConfig.riskBudgetDollar,
+        max_daily_loss_amount: accountConfig.maxDailyLossAmount,
         config_source: accountConfig.configSource
+      },
+      daily_loss_protection: {
+        locked: dailyLossGate.locked,
+        status: dailyLossGate.status,
+        reason_code: dailyLossGate.reasonCode,
+        configured_limit_amount: dailyLossGate.configuredLimitAmount,
+        current_daily_loss: dailyLossGate.currentDailyLoss,
+        remaining_daily_loss_budget: dailyLossGate.remainingDailyLossBudget
       },
       spread_protection: {
         enabled: spreadSettings.enabled,

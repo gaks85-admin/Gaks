@@ -378,8 +378,46 @@ export async function syncPropFirmStateForActiveWatcher(params: {
   rawAccountType?: string | null;
   symbol: string;
   currentMarketPrice: number;
-}) {
-  return { success: true };
+}): Promise<{ success: boolean; evaluated?: boolean; allowed?: boolean; reason?: string }> {
+  const accountType = resolvePersistedAccountType(params.rawAccountType);
+  if (accountType !== 'prop' || !params.supabase || !params.userId) {
+    return { success: true, evaluated: false, allowed: true };
+  }
+
+  try {
+    const outcome = await evaluateWatcherPropFirmGate({
+      supabase: params.supabase,
+      userId: params.userId,
+      symbol: params.symbol,
+      rawAccountType: params.rawAccountType || 'prop',
+      proposedTradeRisk: 0,
+      currentMarketPrice: params.currentMarketPrice
+    });
+
+    if (outcome.evaluated && (outcome.highWatermarkBalance != null || outcome.highWatermarkEquity != null)) {
+      try {
+        await params.supabase
+          .from('prop_firm_settings')
+          .update({
+            ...(outcome.highWatermarkBalance != null ? { high_watermark_balance: outcome.highWatermarkBalance } : {}),
+            ...(outcome.highWatermarkEquity != null ? { high_watermark_equity: outcome.highWatermarkEquity } : {}),
+            updated_at: new Date().toISOString()
+          })
+          .eq('user_id', params.userId);
+      } catch {
+        // non-fatal HWM sync
+      }
+    }
+
+    return {
+      success: true,
+      evaluated: true,
+      allowed: outcome.allowed,
+      reason: outcome.blockReason
+    };
+  } catch (err: any) {
+    return { success: false, evaluated: false, allowed: false, reason: err?.message || 'Prop Firm sync failed' };
+  }
 }
 
 export {

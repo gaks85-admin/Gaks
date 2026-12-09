@@ -349,12 +349,17 @@ export function extractRiskPreferences(prefsRecord?: Partial<TradingPreferences>
   }
 
   let maxDailyLossAmount = tokens.maxDailyLoss ?? 100;
-  const maxLossStr = prefsRecord?.max_daily_risk || prefsRecord?.max_daily_loss;
-  if (maxLossStr) {
-    const parsed = parseNumericField(maxLossStr);
+  const maxLossExplicit = prefsRecord?.max_daily_loss ?? prefsRecord?.max_daily_risk;
+  if (maxLossExplicit !== undefined && maxLossExplicit !== null && String(maxLossExplicit).trim() !== '') {
+    const rawStr = String(maxLossExplicit).trim();
+    const parsed = parseNumericField(rawStr);
     if (parsed !== null && parsed > 0) {
+      maxDailyLossAmount = rawStr.endsWith('%') ? (accountSize * parsed) / 100 : parsed;
+    } else if (parsed !== null && parsed <= 0) {
       maxDailyLossAmount = parsed;
     }
+  } else if (tokens.maxDailyLossExplicitInvalid) {
+    maxDailyLossAmount = 0;
   }
 
   const rawPosMode = prefsRecord?.position_sizing_mode || prefsRecord?.position_mode || tokens.positionMode || 'AUTO_RISK';
