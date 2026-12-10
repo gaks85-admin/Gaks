@@ -15,6 +15,13 @@ import {
 import {
   saveTradingPreferencesRemote
 } from './lib/preferences-persistence';
+import {
+  DEFAULT_ZONE_BOUNDARY_MODE,
+  encodeAccountTypeWithZoneMode,
+  normalizeZoneBoundaryMode,
+  parseZoneBoundaryModeFromPrefs,
+  ZoneBoundaryMode
+} from './lib/zone-settings';
 
 import Auth, { AuthSkeleton } from './components/Auth';
 import ResetPassword from './components/ResetPassword';
@@ -283,6 +290,7 @@ export default function App() {
   const [highSpreadProtectionEnabled, setHighSpreadProtectionEnabled] = useState<boolean>(false);
   const [maxSpreadPips, setMaxSpreadPips] = useState<string>('2.0');
   const [symbolSpreadLimits, setSymbolSpreadLimits] = useState<Record<string, number>>({});
+  const [zoneBoundaryMode, setZoneBoundaryMode] = useState<ZoneBoundaryMode>(DEFAULT_ZONE_BOUNDARY_MODE);
   const [isSavingPrefs, setIsSavingPrefs] = useState<boolean>(false);
   const [prefsSaveStatus, setPrefsSaveStatus] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const isSavingPrefsRef = useRef<boolean>(false);
@@ -447,6 +455,7 @@ export default function App() {
     highSpreadProtectionEnabled: boolean;
     maxSpreadPips: string;
     symbolSpreadLimits: Record<string, number>;
+    zoneBoundaryMode: ZoneBoundaryMode;
   }>({
     capital: '$1,000',
     customCapital: '',
@@ -464,7 +473,8 @@ export default function App() {
     personalNewsBufferAfter: '30',
     highSpreadProtectionEnabled: false,
     maxSpreadPips: '2.0',
-    symbolSpreadLimits: {}
+    symbolSpreadLimits: {},
+    zoneBoundaryMode: DEFAULT_ZONE_BOUNDARY_MODE
   });
 
   const isPrefsDirty = useMemo(() => {
@@ -498,6 +508,7 @@ export default function App() {
     if (currentSpreadKeys.some((k, idx) => k !== initialSpreadKeys[idx] || symbolSpreadLimits[k] !== initialPrefs.symbolSpreadLimits[k])) {
       return true;
     }
+    if (zoneBoundaryMode !== initialPrefs.zoneBoundaryMode) return true;
 
     // Personal Account News Protection dirty check
     if (accountType === 'personal' || accountType === null) {
@@ -532,7 +543,7 @@ export default function App() {
     return false;
   }, [
     capital, customCapital, preferredRisk, maxDailyLoss, riskReward, accountType, positionMode, fixedLotSize, analysisMode, preferredSessions, preferredTimeframes,
-    highSpreadProtectionEnabled, maxSpreadPips, symbolSpreadLimits,
+    highSpreadProtectionEnabled, maxSpreadPips, symbolSpreadLimits, zoneBoundaryMode,
     personalNewsRestriction, personalNewsBufferBefore, personalNewsBufferAfter, initialPrefs,
     propFirmName, propFirmAccountPhase, propFirmAccountSize, propFirmProfitTarget, propFirmProfitTargetType,
     propFirmDailyLossLimit, propFirmDailyLossLimitType, propFirmDailyLossCalcBasis, propFirmDailyResetTime,
@@ -952,6 +963,9 @@ export default function App() {
       setMaxSpreadPips(savedMaxSpreadStr);
       setSymbolSpreadLimits(normalizedSpread.symbolSpreadLimits);
 
+      const savedZoneBoundaryMode = normalizeZoneBoundaryMode(localStorage.getItem('gaks_zone_boundary_mode'));
+      setZoneBoundaryMode(savedZoneBoundaryMode);
+
       setInitialPrefs({
         capital: savedCapital,
         customCapital: savedCustomCapital,
@@ -969,7 +983,8 @@ export default function App() {
         personalNewsBufferAfter: savedNewsAfter,
         highSpreadProtectionEnabled: normalizedSpread.enabled,
         maxSpreadPips: savedMaxSpreadStr,
-        symbolSpreadLimits: normalizedSpread.symbolSpreadLimits
+        symbolSpreadLimits: normalizedSpread.symbolSpreadLimits,
+        zoneBoundaryMode: savedZoneBoundaryMode
       });
 
       const savedWatchlist = localStorage.getItem('gaks_watchlist');
@@ -1459,6 +1474,7 @@ export default function App() {
 
     const spreadSettings = normalizeSpreadProtectionSettings(data);
     const spreadMaxStr = formatSpreadNumber(spreadSettings.defaultMaxSpread);
+    const zoneBoundaryVal = parseZoneBoundaryModeFromPrefs(data);
 
     setCapital(capVal);
     setCustomCapital(customCapVal);
@@ -1474,6 +1490,7 @@ export default function App() {
     setHighSpreadProtectionEnabled(spreadSettings.enabled);
     setMaxSpreadPips(spreadMaxStr);
     setSymbolSpreadLimits(spreadSettings.symbolSpreadLimits);
+    setZoneBoundaryMode(zoneBoundaryVal);
     setPreferredSessions(sessionsVal);
     setPreferredTimeframes(timeframesVal);
 
@@ -1494,7 +1511,8 @@ export default function App() {
       personalNewsBufferAfter: newsAfterVal,
       highSpreadProtectionEnabled: spreadSettings.enabled,
       maxSpreadPips: spreadMaxStr,
-      symbolSpreadLimits: spreadSettings.symbolSpreadLimits
+      symbolSpreadLimits: spreadSettings.symbolSpreadLimits,
+      zoneBoundaryMode: zoneBoundaryVal
     });
 
     localStorage.setItem('gaks_capital', capVal);
@@ -1511,6 +1529,7 @@ export default function App() {
     localStorage.setItem('gaks_high_spread_protection_enabled', String(spreadSettings.enabled));
     localStorage.setItem('gaks_max_spread_pips', spreadMaxStr);
     localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(spreadSettings.symbolSpreadLimits));
+    localStorage.setItem('gaks_zone_boundary_mode', zoneBoundaryVal);
     localStorage.setItem('gaks_sessions', JSON.stringify(sessionsVal));
     localStorage.setItem('gaks_timeframes', JSON.stringify(timeframesVal));
   };
@@ -1920,9 +1939,10 @@ export default function App() {
         max_spread_pips: Number(maxSpreadPips),
         symbol_spread_limits: symbolSpreadLimits
       });
-      const encodedAccountType = spreadSyncValidation.valid && spreadSyncValidation.normalized
+      const encodedAccountTypeWithSpread = spreadSyncValidation.valid && spreadSyncValidation.normalized
         ? encodeAccountTypeWithSpread(baseAccountTypeStr, spreadSyncValidation.normalized)
         : baseAccountTypeStr;
+      const encodedAccountType = encodeAccountTypeWithZoneMode(encodedAccountTypeWithSpread, zoneBoundaryMode);
       const syncPreRes = await saveTradingPreferencesRemote(supabase, {
         userId: session.user.id,
         payload: {
@@ -1941,7 +1961,8 @@ export default function App() {
         },
         spreadSettings: spreadSyncValidation.valid && spreadSyncValidation.normalized
           ? spreadSyncValidation.normalized
-          : undefined
+          : undefined,
+        zoneBoundaryMode
       });
 
       if (!syncPreRes.success) {
@@ -2167,6 +2188,7 @@ export default function App() {
     localStorage.setItem('gaks_high_spread_protection_enabled', String(normalizedSpreadPayload.high_spread_protection_enabled));
     localStorage.setItem('gaks_max_spread_pips', normalizedSpreadMaxStr);
     localStorage.setItem('gaks_symbol_spread_limits', JSON.stringify(normalizedSpreadPayload.symbol_spread_limits));
+    localStorage.setItem('gaks_zone_boundary_mode', zoneBoundaryMode);
     localStorage.setItem('gaks_sessions', JSON.stringify(preferredSessions));
     localStorage.setItem('gaks_timeframes', JSON.stringify(preferredTimeframes));
   };
@@ -2327,7 +2349,10 @@ export default function App() {
     const baseAccountType = accountType
       ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxLossTokenVal}|ANALYSIS:${analysisMode}`
       : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxLossTokenVal}|ANALYSIS:${analysisMode}`;
-    const encodedAccountType = encodeAccountTypeWithSpread(baseAccountType, normalizedSpreadPayload);
+    const encodedAccountType = encodeAccountTypeWithZoneMode(
+      encodeAccountTypeWithSpread(baseAccountType, normalizedSpreadPayload),
+      zoneBoundaryMode
+    );
 
     isSavingPrefsRef.current = true;
     setIsSavingPrefs(true);
@@ -2382,7 +2407,8 @@ export default function App() {
       const remoteRes = await saveTradingPreferencesRemote(supabase, {
         userId,
         payload,
-        spreadSettings: normalizedSpreadPayload
+        spreadSettings: normalizedSpreadPayload,
+        zoneBoundaryMode
       });
 
       if (!remoteRes.success || !remoteRes.data) {
@@ -2667,7 +2693,7 @@ export default function App() {
   };
 
   // Helper to generate coordinates for sparkline graph
-  const getSparklinePaths = (points: number[] = [], width = 100, height = 30) => {
+  const getSparklinePaths = (points: number[] = [], width = 100, height = 30, bounds?: { min?: number; max?: number }) => {
     if (!Array.isArray(points) || points.length === 0) {
       return { lineD: 'M 0 0', fillD: 'M 0 0 Z' };
     }
@@ -2683,8 +2709,10 @@ export default function App() {
       return { lineD: `M 0 ${y} L ${width} ${y}`, fillD: `M 0 ${y} L ${width} ${y} L ${width} ${height} L 0 ${height} Z` };
     }
 
-    const min = Math.min(...validPoints);
-    const max = Math.max(...validPoints);
+    const dataMin = Math.min(...validPoints);
+    const dataMax = Math.max(...validPoints);
+    const min = typeof bounds?.min === 'number' && Number.isFinite(bounds.min) ? Math.min(dataMin, bounds.min) : dataMin;
+    const max = typeof bounds?.max === 'number' && Number.isFinite(bounds.max) ? Math.max(dataMax, bounds.max) : dataMax;
     const range = max - min || 1;
     const coords = validPoints.map((val, i) => {
       const x = (i / (validPoints.length - 1)) * width;
@@ -3230,6 +3258,8 @@ export default function App() {
               setMaxSpreadPips={setMaxSpreadPips}
               symbolSpreadLimits={symbolSpreadLimits}
               setSymbolSpreadLimits={setSymbolSpreadLimits}
+              zoneBoundaryMode={zoneBoundaryMode}
+              setZoneBoundaryMode={setZoneBoundaryMode}
               preferredSessions={preferredSessions}
               toggleSession={toggleSession}
               preferredTimeframes={preferredTimeframes}

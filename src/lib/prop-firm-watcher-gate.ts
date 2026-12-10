@@ -11,6 +11,7 @@ import { evaluatePropFirmRules, PropFirmNewsGateInput } from './prop-firm-engine
 
 export type PropFirmBlockCategory =
   | 'INVALID_ACCOUNT_CONFIG'
+  | 'PROP_FIRM_DATA_UNAVAILABLE'
   | 'DAILY_DRAWDOWN_LIMIT'
   | 'MAX_DRAWDOWN_LIMIT'
   | 'RISK_PER_TRADE_LIMIT'
@@ -45,6 +46,8 @@ export interface WatcherPropFirmGateResult {
   success?: boolean;
   blockReason?: string;
   blockCategory?: PropFirmBlockCategory;
+  authorizationDeferred?: boolean;
+  temporaryDataUnavailable?: boolean;
   details?: string;
   evaluated?: boolean;
   accountType?: string;
@@ -120,7 +123,7 @@ export async function evaluateWatcherPropFirmGate(
     try {
       const { data, error } = await params.supabase
         .from('trade_learning')
-        .select('trade_id, outcome, net_pnl, opened_at, closed_at')
+        .select('*')
         .eq('user_id', params.userId);
       if (error) tradeHistoryError = error.message;
       else trades = data || [];
@@ -138,6 +141,9 @@ export async function evaluateWatcherPropFirmGate(
       firmName: settings.firm_name,
       accountPhase: settings.account_phase,
       blockReason: 'PROP_FIRM_TRADE_HISTORY_UNAVAILABLE',
+      blockCategory: 'PROP_FIRM_DATA_UNAVAILABLE',
+      authorizationDeferred: true,
+      temporaryDataUnavailable: true,
       details: tradeHistoryError,
       decision: {
         allowed: false,
@@ -178,7 +184,12 @@ export async function evaluateWatcherPropFirmGate(
       allowed: false,
       evaluated: true,
       accountType: 'prop',
+      firmName: settings.firm_name,
+      accountPhase: settings.account_phase,
       blockReason: 'PROP_FIRM_OPEN_WATCHERS_UNAVAILABLE',
+      blockCategory: 'PROP_FIRM_DATA_UNAVAILABLE',
+      authorizationDeferred: true,
+      temporaryDataUnavailable: true,
       details: openWatchersError,
       decision: {
         allowed: false,
@@ -205,13 +216,15 @@ export async function evaluateWatcherPropFirmGate(
     if (Number.isFinite(netPnl)) {
       totalRealizedPnl += netPnl;
     }
-    const closedTime = t.closed_at ? new Date(t.closed_at).getTime() : NaN;
+    const closedAtRaw = t.closed_at || t.created_at;
+    const closedTime = closedAtRaw ? new Date(closedAtRaw).getTime() : NaN;
     if (Number.isFinite(closedTime) && closedTime >= resetMs) {
       if (Number.isFinite(netPnl)) {
         dailyRealizedPnl += netPnl;
       }
     }
-    const openedOrClosed = t.opened_at ? new Date(t.opened_at).getTime() : closedTime;
+    const openedAtRaw = t.opened_at || t.created_at || t.closed_at;
+    const openedOrClosed = openedAtRaw ? new Date(openedAtRaw).getTime() : closedTime;
     if (Number.isFinite(openedOrClosed) && openedOrClosed >= resetMs) {
       dailyClosedTradesOpenedToday++;
     }
@@ -219,7 +232,8 @@ export async function evaluateWatcherPropFirmGate(
 
   let activeTradesOpenedToday = 0;
   for (const w of openWatchers) {
-    const openedTime = w.opened_at ? new Date(w.opened_at).getTime() : NaN;
+    const openedAtRaw = w.opened_at || w.created_at || w.updated_at;
+    const openedTime = openedAtRaw ? new Date(openedAtRaw).getTime() : NaN;
     if (Number.isFinite(openedTime) && openedTime >= resetMs) {
       activeTradesOpenedToday++;
     }
@@ -252,6 +266,9 @@ export async function evaluateWatcherPropFirmGate(
         accountPhase: settings.account_phase,
         resetBoundaryUtc,
         blockReason: 'PROP_FIRM_FLOATING_PNL_UNAVAILABLE',
+        blockCategory: 'PROP_FIRM_DATA_UNAVAILABLE',
+        authorizationDeferred: true,
+        temporaryDataUnavailable: true,
         details: reason,
         decision: {
           allowed: false,

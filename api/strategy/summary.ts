@@ -15,7 +15,7 @@ const getSupabase = (token?: string) => {
   });
 };
 
-export default async function strategySummaryHandler(req: Request, res: Response) {
+export default async function strategySummaryHandler(req: Request, res: Response, supabaseOverride?: any) {
   try {
     const { strategyText, userId: bodyUserId } = req.body;
 
@@ -27,26 +27,27 @@ export default async function strategySummaryHandler(req: Request, res: Response
     }
 
     const authHeader = req.headers.authorization || '';
-    const tokenHeader = authHeader.startsWith('Bearer ') ? authHeader.substring(7) : authHeader;
-    let userId = bodyUserId;
-    let supabase = getSupabase(tokenHeader);
+    const tokenHeader = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : authHeader.trim();
+    const supabase = supabaseOverride || getSupabase();
+    let userId: string | null = null;
 
     if (tokenHeader) {
       try {
-        const { data: { user } } = await supabase.auth.getUser(tokenHeader);
-        if (user) {
+        const { data: { user }, error: authErr } = await supabase.auth.getUser(tokenHeader);
+        if (!authErr && user) {
           userId = user.id;
-          supabase = getSupabase(tokenHeader);
         }
-      } catch (authErr) {
-        // Fall back to bodyUserId if provided
+      } catch {
+        // Invalid token falls through to 401
       }
     }
 
-    if (!userId) {
-      return res.status(401).json({
+    if (!userId || (bodyUserId && bodyUserId !== userId)) {
+      return res.status(userId ? 403 : 401).json({
         success: false,
-        error: 'Authentication required. Please log in or configure your Gemini API key under Settings.'
+        error: userId
+          ? 'Forbidden: Cannot modify strategy summary for another user.'
+          : 'Authentication required. Please log in or configure your Gemini API key under Settings.'
       });
     }
 

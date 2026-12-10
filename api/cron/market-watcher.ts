@@ -2,7 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import { CronTimer } from '../../src/lib/cron-timer.js';
 import { redactSecretsInText, sanitizeErrorMessage, sanitizeUrl } from '../../src/lib/secret-sanitizer.js';
-import { WatcherLogContext, logWatcherEvent, logWatcherError, logWatcherWarn, resolveWatcherUserContext, logWatcherStart, logWatcherResult, isDebugMode } from '../../src/lib/watcher-logger.js';
+import { WatcherLogContext, logWatcherEvent, logWatcherError, logWatcherWarn, resolveWatcherUserContext, logWatcherStart, logWatcherResult, isDebugMode, recordWatcherExecutionLog } from '../../src/lib/watcher-logger.js';
 import { GoogleGenAI, Type } from '@google/genai';
 import { analyzeMarket, Candle } from '../../src/lib/strategy-engine.js';
 import { ParsedStrategy } from '../../src/lib/strategy-parser.js';
@@ -83,6 +83,7 @@ import {
   handleDailyLossPostEventCheck,
   releaseDailyLossTradeSlot
 } from '../../src/lib/daily-loss-guard.js';
+import { parseZoneBoundaryModeFromPrefs } from '../../src/lib/zone-settings.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -582,7 +583,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     // 1. Load Environment Variables
     const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
+    // Background cron MUST use service_role so PostgREST queries discover all users' active watchers independently of RLS.
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
     const twelveDataKey = process.env.TWELVE_DATA_API_KEY;
     const cronSecretRaw = process.env.CRON_SECRET;
     const telegramBotToken = process.env.TELEGRAM_BOT_TOKEN;
@@ -606,8 +608,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         return res.status(500).json({ success: false, error: "SUPABASE_URL_MISSING" });
       }
       if (!supabaseKey) {
-        console.error("[CRON ERROR] SUPABASE_KEY_MISSING: The Supabase key (SUPABASE_SERVICE_ROLE_KEY or VITE_SUPABASE_ANON_KEY) is not set.");
-        return res.status(500).json({ success: false, error: "SUPABASE_KEY_MISSING" });
+        console.error("[CRON ERROR] SUPABASE_SERVICE_ROLE_KEY_MISSING: SUPABASE_SERVICE_ROLE_KEY is required for multi-user cron execution.");
+        return res.status(500).json({ success: false, error: "SUPABASE_SERVICE_ROLE_KEY_MISSING" });
       }
     }
     
@@ -950,7 +952,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       }
 
       const promise = (async () => {
-        const res = await defaultMarketDataService.getMarketData(reqArgs);
+        const res = await defaultMarketDataService.getMarketData(reqArgs, twelveDataKey);
         if (res.fromCache) {
           twelveDataCacheHitsInCron++;
           requestsSavedThroughCachingCount++;
@@ -1050,6 +1052,40 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       const selectedPair = toCanonicalSymbol(watcher?.selected_pair || "") || watcher?.selected_pair || 'unknown';
       const symbol = selectedPair;
       const selectedTimeframe = logCtx.timeframe;
+      let resolvedAccountType = 'UNKNOWN';
+      let resolvedAccountContext: Record<string, any> | null = null;
+      let branchOutcomeLogged = false;
+      const logCronBranch = async (
+        branch: string,
+        result: string,
+        opts: {
+          rejectionReason?: string | null;
+          finalSignal?: string | null;
+          decisionScore?: number | null;
+          status?: 'success' | 'warning' | 'error';
+          logs?: Array<{ time: string; message: string; type: 'info' | 'success' | 'error' | 'warning' }>;
+        } = {}
+      ) => {
+        if (branchOutcomeLogged) return;
+        branchOutcomeLogged = true;
+        await recordWatcherExecutionLog(supabase, {
+          watcherId: watcher?.id || 'unknown',
+          userId,
+          userEmail,
+          accountType: resolvedAccountType,
+          symbol: selectedPair || 'unknown',
+          timeframe: selectedTimeframe || 'H1',
+          executionSource: 'cron',
+          branch,
+          result,
+          rejectionReason: opts.rejectionReason ?? null,
+          finalSignal: opts.finalSignal ?? result,
+          decisionScore: opts.decisionScore ?? null,
+          status: opts.status,
+          accountContext: resolvedAccountContext,
+          logs: opts.logs
+        });
+      };
 
       // 1. GLOBAL DEADLINE CHECK (PROCESSING_DEADLINE_MS = 25000)
       const elapsedAtStart = Date.now() - startTime;
@@ -1247,6 +1283,11 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('COOLDOWN', 'COOLDOWN', {
+            rejectionReason: `In cooldown (${remainingMin} minute(s) remaining)`,
+            finalSignal: 'WAIT',
+            status: 'warning'
+          });
           results.push({ userId, symbol, tradeStatus: 'COOLDOWN', result: 'In cooldown' });
           return;
         }
@@ -1772,6 +1813,10 @@ Reason: ${activeValidation.reason}`);
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('ACTIVE_SL_HIT', 'SL_HIT', {
+            finalSignal: 'NO_TRADE',
+            status: 'warning'
+          });
           results.push({ userId, symbol, tradeStatus: 'COOLDOWN', result: 'Closed SL' });
           console.log(`ACTIVE branch exited.`);
           return;
@@ -1949,11 +1994,19 @@ Reason: ${activeValidation.reason}`);
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('ACTIVE_TP_HIT', 'TP_HIT', {
+            finalSignal: 'NO_TRADE',
+            status: 'success'
+          });
           results.push({ userId, symbol, tradeStatus: 'COOLDOWN', result: 'Closed TP' });
           console.log(`ACTIVE branch exited.`);
           return;
         }
 
+        await logCronBranch('ACTIVE_HOLDING', 'HOLDING', {
+          finalSignal: 'WAIT',
+          status: 'success'
+        });
         console.log(`ACTIVE branch exited.`);
         return;
       }
@@ -2000,6 +2053,11 @@ Reason: ${activeValidation.reason}`);
         console.log(`[ACTIVE TRADE LOCK] Pair ${selectedPair} currently has an ACTIVE trade in progress. Skipping zone marking until the active trade hits TP or SL.`);
         watchersProcessedCount++;
         isWatcherSkipped = false;
+        await logCronBranch('ACTIVE_TRADE_LOCK', 'WAITING', {
+          rejectionReason: 'Active trade open on pair; awaiting TP or SL before marking new zone.',
+          finalSignal: 'WAIT',
+          status: 'warning'
+        });
         results.push({ userId, symbol: selectedPair, tradeStatus: 'WAITING', result: 'Active trade open on pair; awaiting TP or SL before marking new zone.' });
         return;
       }
@@ -2058,6 +2116,11 @@ Reason: ${activeValidation.reason}`);
         // Check Telegram connection (already used cached above, but let's re-verify)
         if (!telegramChatId) {
           console.log(`LOG: Watcher ${watcher.id} skipped - Telegram not connected`);
+          await logCronBranch('TELEGRAM_NOT_CONNECTED', 'SKIPPED', {
+            rejectionReason: 'Telegram not connected',
+            finalSignal: 'NO_TRADE',
+            status: 'warning'
+          });
           skipped.push({ userId, reason: "Telegram not connected" });
           watchersSkippedCount++;
           return;
@@ -2071,6 +2134,20 @@ Reason: ${activeValidation.reason}`);
           propFirmFetchError: propFirmPrefetchError,
           supabase
         });
+
+        resolvedAccountType = accountConfig.accountType === 'prop' ? 'PROP_FIRM' : 'PERSONAL';
+        resolvedAccountContext = {
+          accountType: accountConfig.accountType,
+          accountTypeLabel: accountConfig.accountTypeLabel,
+          firmName: accountConfig.firmName,
+          accountPhase: accountConfig.accountPhase,
+          accountSize: accountConfig.accountSize,
+          riskPercentage: accountConfig.riskPercentage,
+          riskBudgetDollar: accountConfig.riskBudgetDollar,
+          configSource: accountConfig.configSource
+        };
+        logCtx.accountType = resolvedAccountType;
+        logCtx.executionSource = 'cron';
 
         if (!accountConfig.valid) {
           const configErrCode = accountConfig.errorCode || 'INVALID_ACCOUNT_CONFIG';
@@ -2118,6 +2195,13 @@ Reason: ${activeValidation.reason}`);
             console.warn(`[ACCOUNT CONFIG] Non-fatal evaluation log error for ${watcher.id}:`, evalErr);
           }
 
+          await logCronBranch('INVALID_ACCOUNT_CONFIG', 'NO_TRADE', {
+            rejectionReason: `${configErrCode}: ${configErrMsg}`,
+            finalSignal: 'NO_TRADE',
+            decisionScore: 0,
+            status: 'error',
+            logs: executionLogs
+          });
           skipped.push({ userId, reason: configErrCode, details: configErrMsg });
           watchersSkippedCount++;
           return;
@@ -2142,8 +2226,8 @@ Reason: ${activeValidation.reason}`);
           }
         }
 
-        const resolvedAccountType = accountConfig.accountType;
-        dailyLossAccountScope = resolvedAccountType === 'prop' ? 'prop' : 'personal';
+        const normalizedAccountScope = accountConfig.accountType;
+        dailyLossAccountScope = normalizedAccountScope === 'prop' ? 'prop' : 'personal';
         const accountSize = accountConfig.accountSize;
         const riskPercentage = accountConfig.riskPercentage;
         const riskRewardStr = accountConfig.riskRewardStr;
@@ -2212,6 +2296,13 @@ Reason: ${activeValidation.reason}`);
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('DAILY_LOSS_LOCKOUT', preScanDailyLoss.locked ? 'DAILY_LOSS_LOCKED' : 'NO_TRADE', {
+            rejectionReason: `${preScanDailyLoss.reasonCode}: ${preScanDailyLoss.reason}`,
+            finalSignal: 'NO_TRADE',
+            decisionScore: 0,
+            status: 'warning',
+            logs: executionLogs
+          });
           results.push({
             userId,
             symbol,
@@ -2221,7 +2312,7 @@ Reason: ${activeValidation.reason}`);
           return;
         }
 
-        if (resolvedAccountType === 'prop' && accountConfig.propFirmSettings) {
+        if (normalizedAccountScope === 'prop' && accountConfig.propFirmSettings) {
           const propFirmSettings = accountConfig.propFirmSettings;
           console.log(`\n[ACCOUNT CONFIG]`);
           console.log(`Type: PROP FIRM`);
@@ -2337,6 +2428,12 @@ Reason: ${activeValidation.reason}`);
 
         if (twelveDataExhausted) {
           console.warn(`[Twelve Data Rate Limit] Watcher ${watcher.id} skipped due to quota exhaustion. Deferring until next cron cycle.`);
+          await logCronBranch('MARKET_DATA_UNAVAILABLE', 'QUOTA_EXHAUSTED', {
+            rejectionReason: 'MARKET_DATA_PROVIDER_QUOTA_EXHAUSTED',
+            finalSignal: 'NO_TRADE',
+            status: 'warning',
+            logs: executionLogs
+          });
           skipped.push({ userId, reason: "MARKET_DATA_PROVIDER_QUOTA_EXHAUSTED" });
           watchersSkippedDueToRateLimitCount++;
           watchersSkippedCount++;
@@ -2345,6 +2442,12 @@ Reason: ${activeValidation.reason}`);
 
         if (candleData.length < 2) {
            console.log(`LOG: Watcher ${watcher.id} skipped - Candle data downloaded: NO (insufficient data)`);
+           await logCronBranch('MARKET_DATA_UNAVAILABLE', 'NO_TRADE', {
+             rejectionReason: tsResult.reason || 'Insufficient market data.',
+             finalSignal: 'NO_TRADE',
+             status: 'warning',
+             logs: executionLogs
+           });
            skipped.push({ userId, reason: "Insufficient market data." });
            watchersSkippedCount++;
            return;
@@ -2359,6 +2462,12 @@ Reason: ${activeValidation.reason}`);
 
         if (!isNewCandle) {
           console.log(`[Timeframe Logic] Watcher ${watcher.id} skipped - Same candle already analyzed (${latestClosedCandleTime}). Exiting.`);
+          await logCronBranch('WAITING', 'NO_NEW_CANDLE', {
+            rejectionReason: `Same candle already analyzed (${latestClosedCandleTime})`,
+            finalSignal: 'NO_TRADE',
+            status: 'success',
+            logs: executionLogs
+          });
           skipped.push({ userId, reason: "Same candle already analyzed (no new closed candle)" });
           watchersSkippedBecauseNoNewCandleCount++;
           watchersSkippedCount++;
@@ -2418,12 +2527,15 @@ Reason: ${activeValidation.reason}`);
         );
         const strategyCompilationConfidence = strategyCompilationConfidenceRecord.normalized;
 
+        const zoneBoundaryMode = parseZoneBoundaryModeFromPrefs(prefsRecord);
         const marketStructure = extractMarketStructure(
           candleData,
-          compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors
+          compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors,
+          { zoneBoundaryMode }
         );
         marketStructure.pair = selectedPair;
         marketStructure.timeframe = selectedTimeframe;
+        marketStructure.zoneBoundaryMode = zoneBoundaryMode;
 
         // Pre-calculate if strategy requires a structural zone setup
         const rules = compiledStrategy?.compiled_rules;
@@ -2532,7 +2644,7 @@ Reason: ${activeValidation.reason}`);
           } else {
             // Only upgrade an un-tapped zone when an objectively stronger institutional zone is discovered
             const rejectedList = getRejectedZones(watcher.id);
-            const candidates = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList);
+            const candidates = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
             const topCandidate = candidates[0] || null;
 
             const isSuboptimalZone = topCandidate && (
@@ -2642,6 +2754,13 @@ Reason: ${activeValidation.reason}`);
 
             watchersProcessedCount++;
             isWatcherSkipped = false;
+            await logCronBranch('WAITING_FOR_TAP', 'WAITING_FOR_TAP', {
+              rejectionReason: `Price ${activeCurrentPrice} has not reached marked ${currentZone.type} zone [${currentZone.low} - ${currentZone.high}]`,
+              finalSignal: 'NO_TRADE',
+              decisionScore: 0,
+              status: 'success',
+              logs: executionLogs
+            });
             results.push({ userId, symbol, tradeStatus: 'WAITING_FOR_TAP', result: 'Waiting for zone tap' });
             return;
           } else {
@@ -2663,7 +2782,11 @@ Reason: ${activeValidation.reason}`);
             const { error: tapErr } = await supabase.from("watchers").update({
               zone_data: currentZone,
               zone_status: currentZone.status,
-              zone_tapped_at: new Date().toISOString(),
+              zone_high: currentZone.high,
+              zone_low: currentZone.low,
+              zone_type: currentZone.type,
+              zone_invalidation_level: currentZone.invalidationLevel,
+              zone_tapped_at: currentZone.tappedAt || new Date().toISOString(),
               updated_at: new Date().toISOString()
             }).eq("id", watcher.id).eq("status", "active");
 
@@ -2691,7 +2814,7 @@ Reason: ${activeValidation.reason}`);
           }
 
           const rejectedList = getRejectedZones(watcher.id);
-          const candidates = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList);
+          const candidates = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
           
           let discoveredZone: MarkedZone | null = null;
           let curationReason = '';
@@ -2811,6 +2934,13 @@ Reason: ${activeValidation.reason}`);
 
               watchersProcessedCount++;
               isWatcherSkipped = false;
+              await logCronBranch('WAITING_FOR_TAP', 'ZONE_IDENTIFIED', {
+                rejectionReason: `Marked ${discoveredZone.type} zone [${discoveredZone.low} - ${discoveredZone.high}]; waiting for price tap`,
+                finalSignal: 'NO_TRADE',
+                decisionScore: 0,
+                status: 'success',
+                logs: executionLogs
+              });
               results.push({ userId, symbol, tradeStatus: 'WAITING_FOR_TAP', result: 'ZONE_IDENTIFIED — Zone marked, waiting for tap' });
               return;
             }
@@ -2844,6 +2974,13 @@ Reason: ${activeValidation.reason}`);
 
               watchersProcessedCount++;
               isWatcherSkipped = false;
+              await logCronBranch('NO_DISTINCT_ZONE_FOUND', 'NO_DISTINCT_ZONE_FOUND', {
+                rejectionReason: 'No distinct zone identified.',
+                finalSignal: 'NO_TRADE',
+                decisionScore: 0,
+                status: 'success',
+                logs: executionLogs
+              });
               results.push({ userId, symbol, tradeStatus: 'NO_DISTINCT_ZONE_FOUND', result: 'No distinct zone identified.' });
               return;
             } else {
@@ -2889,6 +3026,13 @@ Reason: ${activeValidation.reason}`);
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch(currentZone ? 'WAITING_FOR_TAP' : 'NO_DISTINCT_ZONE_FOUND', currentZone ? 'WAITING_FOR_TAP' : 'NO_DISTINCT_ZONE_FOUND', {
+            rejectionReason: currentZone ? `WAITING_FOR_TAP — Waiting for price to enter marked ${currentZone.type} zone [${currentZone.low} - ${currentZone.high}].` : 'No distinct zone identified.',
+            finalSignal: 'NO_TRADE',
+            decisionScore: 0,
+            status: 'success',
+            logs: executionLogs
+          });
           results.push({ userId, symbol: selectedPair, tradeStatus: currentZone ? 'WAITING_FOR_TAP' : 'NO_DISTINCT_ZONE_FOUND', result: currentZone ? 'WAITING_FOR_TAP — Awaiting price retest of marked zone.' : 'No distinct zone identified.' });
           return;
         }
@@ -3118,6 +3262,13 @@ Action: LOCAL_NO_TRADE (Gemini API Bypassed - Quota 100% Preserved)
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('DETERMINISTIC_PREFILTER', 'NO_TRADE', {
+            rejectionReason: (analysis.reasoning && analysis.reasoning[0]) || decisionResult.explanation || 'Deterministic pre-filter rejected setup',
+            finalSignal: 'NO_TRADE',
+            decisionScore: decisionResult.decision_score,
+            status: 'warning',
+            logs: executionLogs
+          });
           results.push({ userId, symbol, tradeStatus: 'WAITING', result: 'Pre-filtered NO_TRADE' });
           return;
         }
@@ -4304,6 +4455,13 @@ Output ONLY valid JSON.
 
             watchersProcessedCount++;
             isWatcherSkipped = false;
+            await logCronBranch('QUALITY_GATE', 'NO_TRADE', {
+              rejectionReason: qualityReason,
+              finalSignal: 'NO_TRADE',
+              decisionScore: decisionResult.decision_score,
+              status: 'warning',
+              logs: executionLogs
+            });
             results.push({ userId, symbol, tradeStatus: 'WAITING', result: `Setup rejected: ${qualityReason}` });
             return;
         }
@@ -4365,6 +4523,13 @@ Output ONLY valid JSON.
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('DAILY_LOSS_LOCKOUT', 'DAILY_LOSS_LOCKED', {
+            rejectionReason: preSizingDailyLoss.reason,
+            finalSignal: 'NO_TRADE',
+            decisionScore: decisionResult.decision_score,
+            status: 'warning',
+            logs: executionLogs
+          });
           results.push({ userId, symbol, tradeStatus: 'DAILY_LOSS_LOCKED', result: preSizingDailyLoss.reason });
           return;
         }
@@ -4491,6 +4656,13 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('POSITION_SIZING_REJECT', 'NO_TRADE', {
+            rejectionReason: posSizeResult.skipReason,
+            finalSignal: 'NO_TRADE',
+            decisionScore: decisionResult.decision_score,
+            status: 'warning',
+            logs: executionLogs
+          });
           results.push({ userId, symbol, tradeStatus: 'WAITING', result: `Position sizing rejected: ${posSizeResult.skipReason}` });
           return;
         }
@@ -4645,6 +4817,13 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('HIGH_SPREAD_GATE', spreadGateOutcome.status, {
+            rejectionReason: gateReason,
+            finalSignal: 'NO_TRADE',
+            decisionScore: decisionResult.decision_score,
+            status: 'warning',
+            logs: executionLogs
+          });
           results.push({
             userId,
             symbol,
@@ -4795,6 +4974,9 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
               allowed: propFirmGateOutcome.allowed,
               blockReason: propFirmGateOutcome.blockReason,
               blockCategory: propFirmGateOutcome.blockCategory,
+              authorizationDeferred: Boolean(propFirmGateOutcome.authorizationDeferred || !propFirmGateOutcome.allowed),
+              temporaryDataUnavailable: Boolean(propFirmGateOutcome.temporaryDataUnavailable),
+              zonePreserved: Boolean(!propFirmGateOutcome.allowed && currentZone),
               firmName: propFirmGateOutcome.firmName,
               accountPhase: propFirmGateOutcome.accountPhase,
               resetBoundaryUtc: propFirmGateOutcome.resetBoundaryUtc,
@@ -4806,6 +4988,15 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
         if (!propFirmGateOutcome.allowed) {
           const propBlockReason = propFirmGateOutcome.blockReason || 'Blocked by Prop Firm Rule Engine.';
           const isConfigFailure = propFirmGateOutcome.blockCategory === 'INVALID_ACCOUNT_CONFIG';
+          const isTemporaryDataUnavailable = Boolean(
+            propFirmGateOutcome.temporaryDataUnavailable ||
+            propFirmGateOutcome.blockCategory === 'PROP_FIRM_DATA_UNAVAILABLE' ||
+            propBlockReason === 'PROP_FIRM_TRADE_HISTORY_UNAVAILABLE' ||
+            propBlockReason === 'PROP_FIRM_OPEN_WATCHERS_UNAVAILABLE' ||
+            propBlockReason === 'PROP_FIRM_FLOATING_PNL_UNAVAILABLE'
+          );
+          const shouldRetrySameCandle = isTemporaryDataUnavailable || isConfigFailure;
+
           analysis.signal = 'NO_TRADE';
           analysis.reasoning = [`[PropFirmGate] ${propBlockReason}`];
 
@@ -4814,44 +5005,51 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
             zoneDetected: Boolean(currentZone),
             executionEligibility: {
               eligible: false,
-              category: propFirmGateOutcome.blockCategory || 'PROP_FIRM_RULE_BLOCKED',
+              category: propFirmGateOutcome.blockCategory || (isTemporaryDataUnavailable ? 'PROP_FIRM_DATA_UNAVAILABLE' : 'PROP_FIRM_RULE_BLOCKED'),
+              authorizationDeferred: true,
+              temporaryDataUnavailable: isTemporaryDataUnavailable,
+              zonePreserved: Boolean(currentZone),
               reason: propBlockReason,
               accountContext: decisionSnapshot.accountContext
             }
           };
 
-          if (currentZone && !isConfigFailure) {
-            const rejectReason = `Prop Firm Gate rejected: ${propBlockReason}`;
-            recordRejectedZone(watcher.id, currentZone, rejectReason);
-            activeZonesMemoryMap.delete(watcher.id);
-            console.log(`[ZONE REJECTED BY PROP FIRM GATE] Watcher ID: ${watcher.id} (${selectedPair}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type}) was rejected by Prop Firm Gate (${propBlockReason}). Clearing zone to prevent dwelling.`);
+          if (currentZone) {
+            // Trade authorization is blocked/deferred — preserve the valid marked zone without calling recordRejectedZone
+            // or nullifying zone columns so subsequent scans can re-evaluate trade authorization without rediscovering or duplicating it.
+            activeZonesMemoryMap.set(watcher.id, currentZone);
+            console.log(`[PROP FIRM GATE AUTH DEFERRED] Watcher ID: ${watcher.id} (${selectedPair}): Execution blocked (${propBlockReason}); preserving valid zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type}) without marking rejected.`);
+
+            const watcherUpdatePayload: Record<string, any> = {
+              zone_data: currentZone,
+              zone_status: currentZone.status || 'ZONE_TAPPED',
+              zone_high: currentZone.high,
+              zone_low: currentZone.low,
+              zone_type: currentZone.type,
+              zone_invalidation_level: currentZone.invalidationLevel,
+              last_scan_at: new Date().toISOString(),
+              updated_at: new Date().toISOString()
+            };
+            if (!shouldRetrySameCandle) {
+              watcherUpdatePayload.last_analyzed_closed_candle_time = latestClosedCandleTime;
+            }
 
             await supabase
               .from("watchers")
-              .update({
-                zone_data: null,
-                zone_status: 'NO_ZONE',
-                zone_high: null,
-                zone_low: null,
-                zone_type: null,
-                zone_invalidation_level: null,
-                zone_tapped_at: null,
-                last_scan_at: new Date().toISOString(),
-                last_analyzed_closed_candle_time: latestClosedCandleTime,
-                updated_at: new Date().toISOString()
-              })
+              .update(watcherUpdatePayload)
               .eq("id", watcher.id)
               .eq("status", "active");
-
-            currentZone = null;
           } else {
+            const watcherUpdatePayload: Record<string, any> = {
+              last_scan_at: new Date().toISOString(),
+              updated_at: new Date().toISOString()
+            };
+            if (!shouldRetrySameCandle) {
+              watcherUpdatePayload.last_analyzed_closed_candle_time = latestClosedCandleTime;
+            }
             await supabase
               .from("watchers")
-              .update({
-                last_scan_at: new Date().toISOString(),
-                last_analyzed_closed_candle_time: latestClosedCandleTime,
-                updated_at: new Date().toISOString()
-              })
+              .update(watcherUpdatePayload)
               .eq("id", watcher.id)
               .eq("status", "active");
           }
@@ -4886,6 +5084,13 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
 
           watchersProcessedCount++;
           isWatcherSkipped = false;
+          await logCronBranch('PROP_FIRM_GATE', 'NO_TRADE', {
+            rejectionReason: propBlockReason,
+            finalSignal: 'NO_TRADE',
+            decisionScore: decisionResult.decision_score,
+            status: 'warning',
+            logs: executionLogs
+          });
           results.push({ userId, symbol, tradeStatus: 'WAITING', result: `Prop Firm Gate blocked: ${propBlockReason}` });
           return;
         }
@@ -5545,16 +5750,12 @@ Source: ${brokerQuote.source}`);
         }
 
         addLog("Scan Completed", "success");
-        // Save execution logs to Supabase
-        await supabase.from('execution_logs').insert({
-          watcher_id: watcher.id,
-          user_id: userId,
-          pair: selectedPair,
-          run_time: new Date().toISOString(),
-          logs: executionLogs,
-          final_signal: analysis.signal,
-          decision_score: decisionResult.decision_score,
-          status: 'success'
+        await logCronBranch('SIGNAL_SENT', analysis.signal || 'NO_TRADE', {
+          rejectionReason: alertSent ? null : (alertReason || null),
+          finalSignal: analysis.signal,
+          decisionScore: decisionResult.decision_score,
+          status: 'success',
+          logs: executionLogs
         });
 
         watchersProcessedCount++;
@@ -5563,8 +5764,13 @@ Source: ${brokerQuote.source}`);
       } catch (err: any) {
         const fallbackCtx: WatcherLogContext = typeof logCtx !== 'undefined' ? logCtx : await resolveWatcherUserContext(supabase, watcher);
         logWatcherError('WATCHER ERROR', fallbackCtx, err);
-        
-        errors.push({ userId, error: err.message || "Unknown error" });
+        await logCronBranch('ERROR', 'ERROR', {
+          rejectionReason: sanitizeErrorMessage(err, 'Unknown error'),
+          finalSignal: 'NO_TRADE',
+          status: 'error',
+          logs: executionLogs
+        });
+        errors.push({ userId, error: sanitizeErrorMessage(err, 'Unknown error') });
         watchersSkippedCount++;
       }
       } finally {
@@ -5669,22 +5875,14 @@ Source: ${brokerQuote.source}`);
       }
     }
 
-    // Cleanup old logs (keep only last 500 runs) if time permits
+    // Cleanup execution logs older than 14 days so one high-frequency user never evicts another user's recent logs
     if (hasProcessingTimeRemaining()) {
       try {
-        const { data: cutoffData } = await supabase
+        const retentionCutoffIso = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+        await supabase
           .from('execution_logs')
-          .select('run_time')
-          .order('run_time', { ascending: false })
-          .range(500, 500)
-          .maybeSingle();
-
-        if (cutoffData) {
-          await supabase
-            .from('execution_logs')
-            .delete()
-            .lt('run_time', cutoffData.run_time);
-        }
+          .delete()
+          .lt('run_time', retentionCutoffIso);
       } catch (e) {
         console.error("Failed to cleanup old logs:", e);
       }

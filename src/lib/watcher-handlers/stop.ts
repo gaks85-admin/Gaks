@@ -45,7 +45,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
     }
 
-    const supabase = supabaseOverride || getSupabase(token);
+    const supabase = supabaseOverride || getSupabase();
 
     // Cryptographically verify JWT server-side — never trust body.userId to bypass ownership
     const {

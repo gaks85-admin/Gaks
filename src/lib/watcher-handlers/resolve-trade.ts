@@ -7,6 +7,7 @@ import { diagnoseLossOutcome, LossPostMortem } from '../trade-post-mortem-engine
 import { sanitizeErrorMessage } from '../secret-sanitizer.js';
 import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js';
 import { computeTradeRealizedNetPnl, handleDailyLossPostEventCheck } from '../daily-loss-guard.js';
+import { verifyAdminAuth } from '../auth-admin.js';
 
 async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -56,40 +57,53 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
 
-  let userId = req.body.userId;
+  let authenticatedUserId: string | null = null;
   try {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.substring(7) : authHeader;
+    const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : authHeader.trim();
     if (token) {
-      const { data: { user } } = await supabase.auth.getUser(token);
-      if (user) userId = user.id;
+      const { data: { user }, error: authError } = await supabase.auth.getUser(token);
+      if (!authError && user) authenticatedUserId = user.id;
     }
   } catch (err) {
     console.warn("Auth token lookup failed:", sanitizeErrorMessage(err));
   }
 
-  if (!userId) {
+  if (!authenticatedUserId) {
     return res.status(401).json({ success: false, error: "Authentication required" });
   }
 
-  const { watcherId, exitPrice, resolutionType, notes } = req.body;
+  const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+  const { watcherId, exitPrice, resolutionType, notes } = req.body || {};
 
   if (!watcherId) {
     return res.status(400).json({ success: false, error: "Missing watcherId" });
   }
 
   try {
-    // 1. Fetch the active watcher
+    // 1. Fetch the exact target watcher first
     const { data: watcher, error: watcherErr } = await supabase
       .from('watchers')
       .select('*')
       .eq('id', watcherId)
-      .eq('user_id', userId)
       .maybeSingle();
 
     if (watcherErr || !watcher) {
       return res.status(404).json({ success: false, error: "Active watcher not found" });
     }
+
+    if (watcher.user_id !== authenticatedUserId) {
+      const adminCheck = await verifyAdminAuth(req, supabase);
+      if (!adminCheck.isAdmin) {
+        return res.status(403).json({ success: false, error: "Forbidden: Cannot resolve another user's watcher trade." });
+      }
+    }
+
+    if (requestedUserId && requestedUserId !== watcher.user_id) {
+      return res.status(400).json({ success: false, error: "User ID mismatch for target watcher." });
+    }
+
+    const userId = watcher.user_id;
 
     if (watcher.trade_status !== 'ACTIVE') {
       return res.status(400).json({

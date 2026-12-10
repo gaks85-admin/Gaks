@@ -12,6 +12,13 @@ CREATE TABLE IF NOT EXISTS public.execution_logs (
     decision_score NUMERIC,
     status TEXT DEFAULT 'success', -- 'success', 'error', 'warning'
     error_message TEXT,
+    timeframe TEXT,
+    account_type TEXT,
+    execution_source TEXT DEFAULT 'cron',
+    branch TEXT,
+    result TEXT,
+    rejection_reason TEXT,
+    account_context JSONB DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -22,12 +29,7 @@ ALTER TABLE public.execution_logs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY admin_all_logs ON public.execution_logs
     FOR SELECT
     TO authenticated
-    USING (
-        EXISTS (
-            SELECT 1 FROM public.profiles
-            WHERE profiles.id = auth.uid() AND profiles.role = 'admin'
-        )
-    );
+    USING (public.is_admin());
 
 -- Policy for users to read their own logs
 CREATE POLICY user_own_logs ON public.execution_logs
@@ -35,7 +37,15 @@ CREATE POLICY user_own_logs ON public.execution_logs
     TO authenticated
     USING (user_id = auth.uid());
 
+-- Policy for service_role backend workers
+CREATE POLICY service_role_all_logs ON public.execution_logs
+    FOR ALL
+    TO service_role
+    USING (true)
+    WITH CHECK (true);
+
 -- Index for performance
-CREATE INDEX idx_execution_logs_watcher_id ON public.execution_logs(watcher_id);
-CREATE INDEX idx_execution_logs_user_id ON public.execution_logs(user_id);
-CREATE INDEX idx_execution_logs_run_time ON public.execution_logs(run_time DESC);
+CREATE INDEX IF NOT EXISTS idx_execution_logs_watcher_id ON public.execution_logs(watcher_id);
+CREATE INDEX IF NOT EXISTS idx_execution_logs_user_id ON public.execution_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_execution_logs_run_time ON public.execution_logs(run_time DESC);
+CREATE INDEX IF NOT EXISTS idx_execution_logs_user_watcher_time ON public.execution_logs(user_id, watcher_id, run_time DESC);

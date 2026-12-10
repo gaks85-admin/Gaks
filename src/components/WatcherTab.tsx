@@ -20,6 +20,7 @@ import {
 import { WatchlistItem } from '../types';
 import { normalizeSymbol } from '../../lib/market-utils';
 import { getMarketStatusBadge } from '../lib/market-hours';
+import { computeZoneOverlayRect } from '../lib/zone-settings';
 
 import { TradeHistory } from './TradeHistory';
 
@@ -57,7 +58,7 @@ export interface WatcherTabProps {
   startAiMarketWatcher: (symbol: string, tf: string) => void;
   isAdmin: boolean;
   triggerNotification: (msg: string, type?: 'success' | 'error' | 'info') => void;
-  getSparklinePaths: (points?: number[], width?: number, height?: number) => { lineD: string; fillD: string };
+  getSparklinePaths: (points?: number[], width?: number, height?: number, bounds?: { min?: number; max?: number }) => { lineD: string; fillD: string };
   handleRemovePair: (symbol: string) => void;
   geminiKeyExists?: boolean;
   onGoToSettings?: () => void;
@@ -742,7 +743,23 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
               if (!pair) return null;
               const isBullish = pair.direction === 'Bullish';
               const isBearish = pair.direction === 'Bearish';
-              const { lineD, fillD } = getSparklinePaths(pair.history, 100, 24);
+              const isMatchingWatcherPair =
+                Boolean(watcherZone) &&
+                normalizeSymbol(pair.symbol) === normalizeSymbol(watcherSearch) &&
+                typeof watcherZone?.high === 'number' &&
+                typeof watcherZone?.low === 'number' &&
+                Number.isFinite(watcherZone.high) &&
+                Number.isFinite(watcherZone.low);
+              const zoneOverlayRect =
+                isMatchingWatcherPair && watcherZone
+                  ? computeZoneOverlayRect(pair.history || [], Number(watcherZone.high), Number(watcherZone.low), 24, 3)
+                  : null;
+              const { lineD, fillD } = getSparklinePaths(
+                pair.history,
+                100,
+                24,
+                zoneOverlayRect ? { min: zoneOverlayRect.min, max: zoneOverlayRect.max } : undefined
+              );
               const marketBadge = getMarketStatusBadge(pair.symbol);
               
               return (
@@ -825,32 +842,19 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                         <svg className="w-full h-full overflow-visible" viewBox="0 0 100 24" preserveAspectRatio="none">
                           {/* Zone Marking Logic (Stage 8) */}
                           {(() => {
-                            if (watcherZone && normalizeSymbol(pair.symbol) === normalizeSymbol(watcherSearch)) {
-                              if (pair.history && pair.history.length >= 2 && watcherZone.high && watcherZone.low) {
-                                const min = Math.min(...pair.history);
-                                const max = Math.max(...pair.history);
-                                const range = max - min || 1;
-                                const height = 24;
-                                
-                                const yHigh = height - ((watcherZone.high - min) / range) * (height - 6) - 3;
-                                const yLow = height - ((watcherZone.low - min) / range) * (height - 6) - 3;
-                                
-                                const rectY = Math.min(yHigh, yLow);
-                                const rectH = Math.max(2, Math.abs(yHigh - yLow));
-                                const isBuyZone = watcherZone.direction === 'BUY' || watcherZone.type?.includes('DEMAND') || watcherZone.type?.includes('BULLISH');
-                                
-                                return (
-                                  <rect 
-                                    x="0" 
-                                    y={rectY} 
-                                    width="100" 
-                                    height={rectH} 
-                                    fill={isBuyZone ? "#10b981" : "#f43f5e"} 
-                                    fillOpacity="0.25"
-                                    className="animate-pulse"
-                                  />
-                                );
-                              }
+                            if (zoneOverlayRect && watcherZone) {
+                              const isBuyZone = watcherZone.direction === 'BUY' || watcherZone.type?.includes('DEMAND') || watcherZone.type?.includes('BULLISH');
+                              return (
+                                <rect
+                                  x="0"
+                                  y={zoneOverlayRect.y}
+                                  width="100"
+                                  height={zoneOverlayRect.height}
+                                  fill={isBuyZone ? "#10b981" : "#f43f5e"}
+                                  fillOpacity="0.25"
+                                  className="animate-pulse"
+                                />
+                              );
                             }
                             return null;
                           })()}

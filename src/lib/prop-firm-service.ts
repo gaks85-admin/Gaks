@@ -39,6 +39,7 @@ export interface AccountTypeTokens {
   maxDailyLoss?: number;
   maxDailyLossExplicitInvalid?: boolean;
   analysisMode?: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
+  zoneBoundaryMode?: 'FULL_CANDLE' | 'BODY_TO_WICK';
 }
 
 const isPropToken = (token: string): boolean => (
@@ -103,6 +104,7 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
   let maxDailyLoss: number | undefined;
   let maxDailyLossExplicitInvalid = false;
   let analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY' | undefined;
+  let zoneBoundaryMode: 'FULL_CANDLE' | 'BODY_TO_WICK' | undefined;
 
   for (const seg of segments) {
     const upper = seg.toUpperCase();
@@ -127,6 +129,11 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
       if (modeVal === 'HYBRID' || modeVal === 'RULE_ONLY' || modeVal === 'AI_ONLY') {
         analysisMode = modeVal;
       }
+    } else if (upper.startsWith('ZONEMODE:')) {
+      const zmVal = upper.slice(9).trim();
+      if (zmVal === 'FULL_CANDLE' || zmVal === 'BODY_TO_WICK') {
+        zoneBoundaryMode = zmVal;
+      }
     }
   }
 
@@ -138,7 +145,8 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
     fixedLotSize,
     maxDailyLoss,
     maxDailyLossExplicitInvalid,
-    analysisMode
+    analysisMode,
+    zoneBoundaryMode
   };
 }
 

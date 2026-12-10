@@ -20,6 +20,7 @@ export interface ReplayOptions {
   historicalTimestamp?: string | number;
   skipGemini?: boolean;
   userApiKeyOverride?: string;
+  supabaseOverride?: any;
 }
 
 export interface MarketDataSnapshot {
@@ -216,10 +217,10 @@ function extractStrategyText(userStrategyRaw?: string | null, strategyId?: strin
  * Runs a full diagnostic scan and replay for a market watcher without side effects.
  */
 export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promise<DiagnosticReport> {
-  const supabase = getSupabase();
+  const supabase = options.supabaseOverride || getSupabase();
   const executionStartTime = new Date().toISOString();
 
-  // 1. Fetch Watcher and User Profile
+  // 1. Fetch Watcher, User Profile, and Trading Preferences strictly for watcher.user_id
   const { data: watcher, error: watcherErr } = await supabase
     .from('watchers')
     .select('*')
@@ -231,11 +232,18 @@ export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promis
   }
 
   const userId = watcher.user_id;
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('*')
-    .eq('id', userId)
-    .maybeSingle();
+  const [{ data: profile }, { data: prefsRecord }] = await Promise.all([
+    supabase
+      .from('profiles')
+      .select('*')
+      .eq('id', userId)
+      .maybeSingle(),
+    supabase
+      .from('trading_preferences')
+      .select('*')
+      .eq('user_id', userId)
+      .maybeSingle()
+  ]);
 
   const selectedPair = (options.pair || watcher.selected_pair || 'BTCUSD').trim().toUpperCase();
   const selectedTimeframe = (options.timeframe || watcher.selected_timeframe || 'M5').trim().toUpperCase();
@@ -306,12 +314,12 @@ export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promis
     timezone_normalization: 'UTC'
   };
 
-  // 4. Extract Strategy and Risk Rules
-  const rawStrategyText = extractStrategyText(profile?.strategy_text || watcher.strategy_text, watcher.strategy_id);
+  // 4. Extract Strategy and Risk Rules strictly from watcher.user_id
+  const rawStrategyText = extractStrategyText(prefsRecord?.strategy_text || profile?.strategy_text || watcher.strategy_text, watcher.strategy_id);
   const compiledStrategy = compileStrategy(rawStrategyText);
   const strategyHash = computeHash(rawStrategyText);
 
-  const accountConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
+  const accountConfig = await resolveAuthoritativeAccountConfig({ userId, prefsRecord: prefsRecord ?? null, supabase });
   const fallbackRiskPrefs = extractRiskPreferences(profile?.risk_preferences || watcher.risk_preferences, userId);
   const accountBalance = accountConfig.valid ? accountConfig.accountSize : (fallbackRiskPrefs.accountSize || watcher.account_size || watcher.account_balance || 10000);
   const riskPercent = accountConfig.valid ? accountConfig.riskPercentage : (fallbackRiskPrefs.riskPercentage || watcher.risk_percentage || 1.0);

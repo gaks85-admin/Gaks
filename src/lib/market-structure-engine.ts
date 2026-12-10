@@ -1,5 +1,6 @@
 import { Candle } from './strategy-engine.js';
 import { CompilerOutput } from './strategy-compiler/types.js';
+import { ZoneBoundaryMode } from './zone-settings.js';
 import {
   ALL_CONCEPT_MODULES,
   ConceptModuleId,
@@ -74,6 +75,7 @@ export interface MarketStructure {
   latestCandles: Candle[];
   activatedModules?: ConceptModuleId[];
   moduleResults?: Record<string, ConceptModuleResult>;
+  zoneBoundaryMode?: ZoneBoundaryMode;
   [key: string]: any;
 }
 
@@ -105,7 +107,8 @@ function emptyMarketStructure(): MarketStructure {
  */
 export function extractMarketStructure(
   candles: Candle[],
-  blueprintOrDetectors?: string[] | StrategyBlueprint | CompilerOutput
+  blueprintOrDetectors?: string[] | StrategyBlueprint | CompilerOutput,
+  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
 ): MarketStructure {
   if (!candles || candles.length < 5) {
     return emptyMarketStructure();
@@ -165,6 +168,9 @@ export function extractMarketStructure(
     overrideModuleIds = blueprint.activatedModuleIds;
   }
 
-  const report = executeStrategyBlueprint(blueprint, candles, { overrideModuleIds });
+  const report = executeStrategyBlueprint(blueprint, candles, {
+    overrideModuleIds,
+    zoneBoundaryMode: options?.zoneBoundaryMode
+  });
   return report.marketStructure as MarketStructure;
 }

@@ -1,4 +1,5 @@
 import { Candle } from '../strategy-engine.js';
+import { normalizeZoneBoundaryMode, ZoneBoundaryMode } from '../zone-settings.js';
 import { CompilerOutput, CompiledRules } from '../strategy-compiler/types.js';
 import { normalizeRuleId } from '../strategy-compiler/normalizer.js';
 import { RULE_WEIGHTS } from '../rule-weight-engine.js';
@@ -210,6 +211,7 @@ export interface ExecuteBlueprintOptions {
   timeframe?: string;
   now?: Date;
   existingMarketStructure?: Record<string, any>;
+  zoneBoundaryMode?: ZoneBoundaryMode;
   /**
    * Optional explicit override of which module IDs to run (defaults to blueprint.activatedModuleIds).
    */
@@ -292,7 +294,10 @@ export function executeStrategyBlueprint(
       volatilityLevel: currentPrice > 0 && atr > currentPrice * 0.02 ? 'HIGH' : 'NORMAL'
     },
     latestCandles: sortedCandles.slice(-20),
-    ...(options.existingMarketStructure || {})
+    ...(options.existingMarketStructure || {}),
+    zoneBoundaryMode: normalizeZoneBoundaryMode(
+      options.zoneBoundaryMode ?? options.existingMarketStructure?.zoneBoundaryMode
+    )
   };
 
   // Preserve computed fractal swings when caller didn't supply pre-existing non-empty swings

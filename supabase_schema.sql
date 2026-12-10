@@ -235,16 +235,10 @@ CREATE POLICY "Users can delete own telegram connections"
   FOR DELETE
   USING (auth.uid() = user_id);
 
--- Additional lookup policies to allow server-side webhook integrations 
--- utilizing the secure 48-character crypto token as pre-shared authorization
-CREATE POLICY "Allow server-side lookups by secure token"
+CREATE POLICY "Service role full access on telegram_connections"
   ON public.telegram_connections
-  FOR SELECT
-  USING (true);
-
-CREATE POLICY "Allow server-side updates by secure token"
-  ON public.telegram_connections
-  FOR UPDATE
+  FOR ALL
+  TO service_role
   USING (true)
   WITH CHECK (true);
 
@@ -332,10 +326,10 @@ CREATE POLICY "Users can delete own market watchers"
   FOR DELETE
   USING (auth.uid() = user_id);
 
--- Additional policy to allow server-side lookup/update
-CREATE POLICY "Allow server-side updates"
+CREATE POLICY "Service role full access on market_watchers"
   ON public.market_watchers
   FOR ALL
+  TO service_role
   USING (true)
   WITH CHECK (true);
 
@@ -524,6 +518,23 @@ CREATE POLICY delete_own_watcher ON public.watchers
   TO authenticated
   USING (auth.uid() = user_id);
 
+CREATE POLICY "Admin can select all watchers" ON public.watchers
+  FOR SELECT
+  TO authenticated
+  USING (public.is_admin());
+
+CREATE POLICY "Admin can update all watchers" ON public.watchers
+  FOR UPDATE
+  TO authenticated
+  USING (public.is_admin())
+  WITH CHECK (public.is_admin());
+
+CREATE POLICY "Service role full access on watchers" ON public.watchers
+  FOR ALL
+  TO service_role
+  USING (true)
+  WITH CHECK (true);
+
 -- Performance optimization indexes for standard lookup queries
 CREATE INDEX IF NOT EXISTS idx_watchers_user_id ON public.watchers(user_id);
 CREATE INDEX IF NOT EXISTS idx_watchers_status ON public.watchers(status);
@@ -563,16 +574,17 @@ CREATE TABLE IF NOT EXISTS public.notification_logs (
 ALTER TABLE public.notification_logs ENABLE ROW LEVEL SECURITY;
 
 -- Create Policies for notification_logs
-CREATE POLICY "Allow authenticated read on notification_logs"
+CREATE POLICY "Admin can read notification_logs"
   ON public.notification_logs
   FOR SELECT
   TO authenticated
-  USING (true);
+  USING (public.is_admin());
 
-CREATE POLICY "Allow authenticated insert on notification_logs"
+CREATE POLICY "Service role full access on notification_logs"
   ON public.notification_logs
-  FOR INSERT
-  TO authenticated
+  FOR ALL
+  TO service_role
+  USING (true)
   WITH CHECK (true);
 
 COMMENT ON TABLE public.notification_logs IS 'Tracks simulated test alerts and system delivery pipeline telemetry for monitoring.';
@@ -629,6 +641,19 @@ CREATE POLICY "Users can delete own evaluations"
   ON public.watcher_evaluations
   FOR DELETE
   USING (auth.uid() = user_id);
+
+CREATE POLICY "Admin can select all evaluations"
+  ON public.watcher_evaluations
+  FOR SELECT
+  TO authenticated
+  USING (public.is_admin());
+
+CREATE POLICY "Service role full access on watcher_evaluations"
+  ON public.watcher_evaluations
+  FOR ALL
+  TO service_role
+  USING (true)
+  WITH CHECK (true);
 
 -- Indexes for performance optimization on analytics queries
 CREATE INDEX IF NOT EXISTS idx_watcher_eval_user_id ON public.watcher_evaluations(user_id);
@@ -790,8 +815,20 @@ ALTER TABLE public.signal_fingerprints ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "Allow service role full access on signal_fingerprints"
 ON public.signal_fingerprints
 FOR ALL
+TO service_role
 USING (true)
 WITH CHECK (true);
+
+CREATE POLICY "Users can read own signal fingerprints"
+ON public.signal_fingerprints
+FOR SELECT
+TO authenticated
+USING (
+  EXISTS (
+    SELECT 1 FROM public.watchers w
+    WHERE w.id = signal_fingerprints.watcher_id AND w.user_id = auth.uid()
+  )
+);
 
 -- =========================================================================
 -- PROFIT GOALS SCHEMA

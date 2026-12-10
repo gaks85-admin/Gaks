@@ -52,6 +52,8 @@ import {
   evaluateAndEnforceDailyLossGate,
   handleDailyLossPostEventCheck
 } from "../daily-loss-guard.js";
+import { parseZoneBoundaryModeFromPrefs } from "../zone-settings.js";
+import { recordWatcherExecutionLog } from "../watcher-logger.js";
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: 'RULE_ONLY' | 'HYBRID' | 'AI_ONLY' | null = null;
@@ -245,20 +247,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
   const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
   const requestedWatcherId = typeof req.body?.watcherId === 'string' ? req.body.watcherId.trim() : '';
 
-  if (requestedUserId && requestedUserId !== authenticatedUserId) {
-    const adminCheck = await verifyAdminAuth(req, supabase);
-    if (!adminCheck.isAdmin) {
-      return res.status(403).json({
-        success: false,
-        error: "Forbidden: Cannot trigger scan for another user."
-      });
-    }
-  }
-
-  const userId = requestedUserId || authenticatedUserId;
-
   try {
-    // 3. Locate Target Watcher & Reject Stopped Watchers (Never Reactivate)
+    // 3. Locate Target Watcher FIRST & Reject Stopped Watchers (Never Reactivate)
+    // Owner identity must always come strictly from watcher.user_id, never caller/admin profile.
     let watcher: any = null;
     if (requestedWatcherId) {
       const { data: targeted, error: targetErr } = await supabase
@@ -285,6 +276,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         }
       }
 
+      if (requestedUserId && requestedUserId !== targeted.user_id) {
+        return res.status(400).json({
+          success: false,
+          error: "User ID mismatch for target watcher."
+        });
+      }
+
       if (targeted.status !== 'active') {
         return res.status(409).json({
           success: false,
@@ -296,10 +294,21 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
       watcher = targeted;
     } else {
+      if (requestedUserId && requestedUserId !== authenticatedUserId) {
+        const adminCheck = await verifyAdminAuth(req, supabase);
+        if (!adminCheck.isAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: "Forbidden: Cannot trigger scan for another user."
+          });
+        }
+      }
+
+      const lookupUserId = requestedUserId || authenticatedUserId;
       let watcherQuery = supabase
         .from("watchers")
         .select("*")
-        .eq("user_id", userId);
+        .eq("user_id", lookupUserId);
 
       if (req.body?.symbol || req.body?.selected_pair) {
         watcherQuery = watcherQuery.eq("selected_pair", req.body?.symbol || req.body?.selected_pair);
@@ -327,6 +336,37 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       watcher = activeCandidate;
     }
 
+    // Authoritative owner ID for every downstream account, preference, key, and log query.
+    const userId: string = watcher.user_id;
+    let resolvedAccountType = 'UNKNOWN';
+    let resolvedAccountContext: Record<string, any> | null = null;
+    const logManualBranch = async (
+      branch: string,
+      result: string,
+      opts: {
+        rejectionReason?: string | null;
+        finalSignal?: string | null;
+        decisionScore?: number | null;
+        status?: 'success' | 'warning' | 'error';
+      } = {}
+    ) => {
+      await recordWatcherExecutionLog(supabase, {
+        watcherId: watcher.id,
+        userId,
+        accountType: resolvedAccountType,
+        symbol: watcher.selected_pair || 'UNKNOWN',
+        timeframe: watcher.selected_timeframe || 'H1',
+        executionSource: 'manual',
+        branch,
+        result,
+        rejectionReason: opts.rejectionReason ?? null,
+        finalSignal: opts.finalSignal ?? result,
+        decisionScore: opts.decisionScore ?? null,
+        status: opts.status,
+        accountContext: resolvedAccountContext
+      });
+    };
+
     // =====================================================================
     // STATE 2 — ACTIVE TRADE MONITORING (Parity with Cron Engine)
     // =====================================================================
@@ -350,10 +390,17 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           updated_at: new Date().toISOString()
         }).eq("id", watcher.id).eq("status", "active");
 
+        await logManualBranch('ACTIVE', 'HEALED_TO_WAITING', {
+          rejectionReason: activeValidation.reason,
+          finalSignal: 'WAIT',
+          status: 'warning'
+        });
+
         return res.status(200).json({
           success: true,
           data: {
             watcher_id: watcher.id,
+            user_id: userId,
             pair: watcher.selected_pair,
             signal: 'WAIT',
             status: 'WAITING',
@@ -591,10 +638,16 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           console.warn("[Manual Scan] Post-SL daily loss check error:", sanitizeErrorMessage(dlPostErr));
         }
 
+        await logManualBranch('ACTIVE_SL_HIT', 'SL_HIT', {
+          finalSignal: 'NO_TRADE',
+          status: 'warning'
+        });
+
         return res.status(200).json({
           success: true,
           data: {
             watcher_id: watcher.id,
+            user_id: userId,
             pair: symbol,
             signal: 'NO_TRADE',
             status: 'COOLDOWN',
@@ -724,10 +777,16 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           updated_at: new Date().toISOString()
         }).eq("id", watcher.id).eq("status", "active");
 
+        await logManualBranch('ACTIVE_TP_HIT', 'TP_HIT', {
+          finalSignal: 'NO_TRADE',
+          status: 'success'
+        });
+
         return res.status(200).json({
           success: true,
           data: {
             watcher_id: watcher.id,
+            user_id: userId,
             pair: symbol,
             signal: 'NO_TRADE',
             status: 'COOLDOWN',
@@ -758,10 +817,16 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         console.warn("[Manual Scan] Holding daily loss check error:", sanitizeErrorMessage(holdDlErr));
       }
 
+      await logManualBranch('ACTIVE_HOLDING', holdingDailyLossOutcome?.locked ? 'DAILY_LOSS_LOCKED' : 'HOLDING', {
+        finalSignal: 'WAIT',
+        status: holdingDailyLossOutcome?.locked ? 'warning' : 'success'
+      });
+
       return res.status(200).json({
         success: true,
         data: {
           watcher_id: watcher.id,
+          user_id: userId,
           pair: symbol,
           signal: 'WAIT',
           status: holdingDailyLossOutcome?.locked ? 'DAILY_LOSS_LOCKED' : 'ACTIVE',
@@ -785,10 +850,16 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         watcher.trade_status = 'WAITING';
       } else {
         const remainingSec = Math.max(0, Math.round((cooldownUntil - Date.now()) / 1000));
+        await logManualBranch('COOLDOWN', 'COOLDOWN', {
+          rejectionReason: `Cooldown active (${remainingSec}s remaining)`,
+          finalSignal: 'WAIT',
+          status: 'info' as any
+        });
         return res.status(200).json({
           success: true,
           data: {
             watcher_id: watcher.id,
+            user_id: userId,
             pair: watcher.selected_pair,
             signal: 'WAIT',
             status: 'COOLDOWN',
@@ -813,8 +884,25 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       supabase
     });
 
+    resolvedAccountType = accountConfig.accountType === 'prop' ? 'PROP_FIRM' : 'PERSONAL';
+    resolvedAccountContext = {
+      accountType: accountConfig.accountType,
+      accountTypeLabel: accountConfig.accountTypeLabel,
+      firmName: accountConfig.firmName,
+      accountPhase: accountConfig.accountPhase,
+      accountSize: accountConfig.accountSize,
+      riskPercentage: accountConfig.riskPercentage,
+      riskBudgetDollar: accountConfig.riskBudgetDollar,
+      configSource: accountConfig.configSource
+    };
+
     if (!accountConfig.valid) {
       console.warn(`[Manual Scan] Account config invalid for watcher ${watcher.id} (${accountConfig.errorCode}): ${accountConfig.errorMessage}`);
+      await logManualBranch('INVALID_ACCOUNT_CONFIG', 'NO_TRADE', {
+        rejectionReason: `${accountConfig.errorCode}: ${accountConfig.errorMessage}`,
+        finalSignal: 'NO_TRADE',
+        status: 'error'
+      });
       return res.status(400).json({
         success: false,
         status: 'INVALID_ACCOUNT_CONFIG',
@@ -862,10 +950,17 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     if (!preScanDailyLoss.allowed) {
       console.warn(`[DAILY LOSS LOCKOUT] Manual Scan halted for watcher ${watcher.id} (${watcher.selected_pair}): ${preScanDailyLoss.reason}`);
+      await logManualBranch('DAILY_LOSS_LOCKOUT', 'DAILY_LOSS_LOCKED', {
+        rejectionReason: `${preScanDailyLoss.reasonCode}: ${preScanDailyLoss.reason}`,
+        finalSignal: 'NO_TRADE',
+        status: 'warning'
+      });
       return res.json({
         success: true,
         data: {
           watcher_id: watcher.id,
+          user_id: userId,
+          account_type: resolvedAccountType,
           pair: watcher.selected_pair,
           signal: 'NO_TRADE',
           confidence: 0,
@@ -922,10 +1017,17 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         : (isQuota ? 'MARKET_DATA_PROVIDER_QUOTA_EXHAUSTED' : (tsResult.reason || 'Insufficient market candle data.'));
       
       console.warn(`[MANUAL SCAN MARKET DATA] Watcher ${watcher.id} (${symbol}): ${failReason}`);
+      await logManualBranch('MARKET_DATA_UNAVAILABLE', isWeekendClosed ? 'MARKET_CLOSED_WEEKEND' : 'NO_TRADE', {
+        rejectionReason: failReason,
+        finalSignal: 'NO_TRADE',
+        status: 'warning'
+      });
       return res.json({
         success: true,
         data: {
           watcher_id: watcher.id,
+          user_id: userId,
+          account_type: resolvedAccountType,
           pair: symbol,
           signal: 'NO_TRADE',
           confidence: 0,
@@ -943,10 +1045,17 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     const integrity = validateMarketDataIntegrity(symbol, candleData);
     if (!integrity.valid) {
       console.log(`[Market Data Integrity] Watcher ${watcher.id} (${symbol}) failed integrity check: ${integrity.reason}`);
+      await logManualBranch('MARKET_DATA_INTEGRITY', 'NO_TRADE', {
+        rejectionReason: integrity.reason,
+        finalSignal: 'NO_TRADE',
+        status: 'warning'
+      });
       return res.json({
         success: true,
         data: {
           watcher_id: watcher.id,
+          user_id: userId,
+          account_type: resolvedAccountType,
           pair: symbol,
           signal: 'NO_TRADE',
           confidence: 0,
@@ -959,12 +1068,15 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     const scanStart = Date.now();
 
     // 7. Extract Market Structure & Compile Strategy
+    const zoneBoundaryMode = parseZoneBoundaryModeFromPrefs(prefsRecord);
     const marketStructure = extractMarketStructure(
       candleData,
-      compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors
+      compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors,
+      { zoneBoundaryMode }
     );
     marketStructure.pair = symbol;
     marketStructure.timeframe = selectedTimeframe;
+    marketStructure.zoneBoundaryMode = zoneBoundaryMode;
 
     // Enforce Higher Timeframe (HTF: 4H / 1D) Trend Alignment (User Default Requirement)
     const htfPreference = compiledStrategy.compiled_rules?.preferred_htf || 'H4';
@@ -1020,7 +1132,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     }
 
     const rejectedList = getRejectedZones(watcher.id);
-    const candidateZones = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList);
+    const candidateZones = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
     const topCandidate = candidateZones[0] || null;
 
     let lastZoneEval: ZoneEvaluationResult | null = null;
@@ -1098,10 +1210,18 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
           console.log(`[WAITING FOR ZONE TAP] Manual Scan - Watcher ${watcher.id} (${symbol}): Price ${activeCurrentPrice} is outside marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type} ${currentZone.direction}). Waiting for price retest to trigger reversal.`);
 
+          await logManualBranch('WAITING_FOR_TAP', 'WAITING_FOR_TAP', {
+            rejectionReason: `Price ${activeCurrentPrice} outside marked ${currentZone.type} zone [${currentZone.low} - ${currentZone.high}]`,
+            finalSignal: 'NO_TRADE',
+            status: 'success'
+          });
+
           return res.json({
             success: true,
             data: {
               watcher_id: watcher.id,
+              user_id: userId,
+              account_type: resolvedAccountType,
               pair: symbol,
               signal: 'NO_TRADE',
               confidence: 0,
@@ -1113,10 +1233,15 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         } else {
           // Zone is tapped! Proceed to confirmation analysis in the same scan cycle
           currentZone = zoneEval.updatedZone;
+          activeZonesMemoryMap.set(watcher.id, currentZone);
           await supabase.from("watchers").update({
             zone_data: currentZone,
             zone_status: 'ZONE_TAPPED',
-            zone_tapped_at: new Date().toISOString(),
+            zone_high: currentZone.high,
+            zone_low: currentZone.low,
+            zone_type: currentZone.type,
+            zone_invalidation_level: currentZone.invalidationLevel,
+            zone_tapped_at: currentZone.tappedAt || new Date().toISOString(),
             last_scan_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
           }).eq("id", watcher.id).eq("status", "active");
@@ -1141,7 +1266,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       }
 
       const rejectedList = getRejectedZones(watcher.id);
-      const discoveredZone = identifyMarkedZone(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList);
+      const discoveredZone = identifyMarkedZone(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
       if (discoveredZone) {
         const isTappedImmediately = isPriceInOrTappingZone(discoveredZone, latestClosedCandle, activeCurrentPrice);
         if (isTappedImmediately) {
@@ -1182,10 +1307,17 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           }).eq("id", watcher.id).eq("status", "active");
 
           console.log(`[ZONE_IDENTIFIED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Newly discovered zone [${discoveredZone.low} - ${discoveredZone.high}]. Status: WAITING_FOR_TAP.`);
+          await logManualBranch('WAITING_FOR_TAP', 'ZONE_IDENTIFIED', {
+            rejectionReason: `Marked ${discoveredZone.type} zone [${discoveredZone.low} - ${discoveredZone.high}]; waiting for price tap`,
+            finalSignal: 'NO_TRADE',
+            status: 'success'
+          });
           return res.json({
             success: true,
             data: {
               watcher_id: watcher.id,
+              user_id: userId,
+              account_type: resolvedAccountType,
               pair: symbol,
               signal: 'NO_TRADE',
               confidence: 0,
@@ -1198,10 +1330,17 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       } else {
         if (requiresZoneSetup) {
           console.log(`[NO_DISTINCT_ZONE_FOUND] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): No qualifying Supply or Demand zone was identified. Strategy requires a structural zone.`);
+          await logManualBranch('NO_DISTINCT_ZONE_FOUND', 'NO_DISTINCT_ZONE_FOUND', {
+            rejectionReason: 'No distinct zone identified.',
+            finalSignal: 'NO_TRADE',
+            status: 'success'
+          });
           return res.json({
             success: true,
             data: {
               watcher_id: watcher.id,
+              user_id: userId,
+              account_type: resolvedAccountType,
               pair: symbol,
               signal: 'NO_TRADE',
               confidence: 0,
@@ -1218,16 +1357,25 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     if (requiresZoneSetup && (!currentZone || currentZone.status === 'WAITING_FOR_TAP')) {
       console.log(`[ZONE RETEST GUARD] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Zone status is ${currentZone?.status || 'NO_ZONE'}. Awaiting price retest of marked zone before decision evaluation.`);
+      const guardBranch = currentZone ? 'WAITING_FOR_TAP' : 'NO_DISTINCT_ZONE_FOUND';
+      const guardReason = currentZone ? `WAITING_FOR_TAP — Price is outside marked ${currentZone.type} zone [${currentZone.low} - ${currentZone.high}]. Waiting for price retest to trigger reversal.` : 'No distinct zone identified.';
+      await logManualBranch(guardBranch, guardBranch, {
+        rejectionReason: guardReason,
+        finalSignal: 'NO_TRADE',
+        status: 'success'
+      });
       return res.json({
         success: true,
         data: {
           watcher_id: watcher.id,
+          user_id: userId,
+          account_type: resolvedAccountType,
           pair: symbol,
           signal: 'NO_TRADE',
           confidence: 0,
-          status: currentZone ? 'WAITING_FOR_TAP' : 'NO_DISTINCT_ZONE_FOUND',
+          status: guardBranch,
           zone: currentZone,
-          reasoning: [currentZone ? `WAITING_FOR_TAP — Price is outside marked ${currentZone.type} zone [${currentZone.low} - ${currentZone.high}]. Waiting for price retest to trigger reversal.` : 'No distinct zone identified.']
+          reasoning: [guardReason]
         }
       });
     }
@@ -2222,8 +2370,18 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           console.warn(`[Explainability Engine Warning] Failed to log spread gate evaluation:`, evalErr);
         }
 
+        await logManualBranch('HIGH_SPREAD_GATE', spreadGateOutcome.status, {
+          rejectionReason: gateReason,
+          finalSignal: 'NO_TRADE',
+          decisionScore: decisionResult.decision_score,
+          status: 'warning'
+        });
+
         return res.json({
           success: true,
+          watcher_id: watcher.id,
+          user_id: userId,
+          account_type: resolvedAccountType,
           status: spreadGateOutcome.status,
           spreadGateStatus: spreadGateOutcome.status,
           spreadEvaluation: spreadGateOutcome.auditRecord,
@@ -2414,9 +2572,11 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       gates: gatesList
     });
 
+    const propFirmGateBlocked = Boolean(propFirmGateOutcome && propFirmGateOutcome.allowed === false);
     const executionBlockedByConfig =
       posSizeResult?.rejectionCategory === 'INVALID_ACCOUNT_CONFIG' ||
       propFirmGateOutcome?.blockCategory === 'INVALID_ACCOUNT_CONFIG';
+    const preserveZoneDueToAuthBlock = executionBlockedByConfig || propFirmGateBlocked;
 
     const executionEligibility = (analysis.signal === 'BUY' || analysis.signal === 'SELL')
       ? {
@@ -2430,6 +2590,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
             (propFirmGateOutcome && !propFirmGateOutcome.allowed ? propFirmGateOutcome.blockCategory : undefined) ||
             posSizeResult?.rejectionCategory ||
             (riskResult?.skipReason ? 'RISK_OR_QUALITY_GATE' : 'NO_SETUP'),
+          authorizationDeferred: Boolean(propFirmGateOutcome?.authorizationDeferred || propFirmGateBlocked),
+          zonePreserved: Boolean(preserveZoneDueToAuthBlock && currentZone),
           reason: riskResult?.skipReason || (analysis.reasoning?.join?.('; ') || 'No setup executed')
         };
 
@@ -2456,6 +2618,9 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
               allowed: propFirmGateOutcome.allowed,
               blockReason: propFirmGateOutcome.blockReason,
               blockCategory: propFirmGateOutcome.blockCategory,
+              authorizationDeferred: Boolean(propFirmGateOutcome.authorizationDeferred || propFirmGateBlocked),
+              temporaryDataUnavailable: Boolean(propFirmGateOutcome.temporaryDataUnavailable),
+              zonePreserved: Boolean(preserveZoneDueToAuthBlock && currentZone),
               details: propFirmGateOutcome.details,
               checks: propFirmGateOutcome.decision?.checks || []
             }
@@ -2469,7 +2634,10 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       analysis.signal = 'NO_TRADE';
     }
 
-    if ((analysis.signal === 'NO_TRADE' || (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) && currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED') && !executionBlockedByConfig) {
+    if (preserveZoneDueToAuthBlock && currentZone) {
+      activeZonesMemoryMap.set(watcher.id, currentZone);
+      console.log(`[PROP FIRM AUTH DEFERRED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Execution blocked (${propFirmGateOutcome?.blockReason || posSizeResult?.rejectionCategory || 'CONFIG_BLOCK'}), preserving valid zone [${currentZone.low} - ${currentZone.high}] for subsequent authorization retry.`);
+    } else if ((analysis.signal === 'NO_TRADE' || (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) && currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED')) {
       const rejectReason = analysis.reasoning?.join('; ') || 'Manual scan quality control rejected setup';
       recordRejectedZone(watcher.id, currentZone, rejectReason);
       console.log(`[ZONE REJECTED BY QUALITY CONTROL] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] was rejected by quality control: ${rejectReason}. Clearing zone to prevent dwelling. Waiting for another zone to appear.`);
@@ -2534,7 +2702,37 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       console.warn(`[Explainability Engine Warning] Failed to log scan evaluation:`, evalErr);
     }
 
-    return res.json({ success: true, analysis });
+    const finalBranch =
+      analysis.signal !== 'NO_TRADE'
+        ? 'SIGNAL_READY'
+        : propFirmGateBlocked
+        ? 'PROP_FIRM_GATE'
+        : newsGateOutcome && !newsGateOutcome.allowed
+        ? 'ECONOMIC_NEWS_GATE'
+        : posSizeResult && !posSizeResult.accepted
+        ? 'POSITION_SIZING_REJECT'
+        : 'WAITING';
+    const finalReason =
+      analysis.signal !== 'NO_TRADE'
+        ? null
+        : riskResult.skipReason ||
+          (Array.isArray(analysis.reasoning) ? analysis.reasoning.join('; ') : null) ||
+          'No setup found';
+
+    await logManualBranch(finalBranch, analysis.signal || 'NO_TRADE', {
+      rejectionReason: finalReason,
+      finalSignal: analysis.signal || 'NO_TRADE',
+      decisionScore: decisionResult.decision_score,
+      status: analysis.signal !== 'NO_TRADE' ? 'success' : 'warning'
+    });
+
+    return res.json({
+      success: true,
+      watcher_id: watcher.id,
+      user_id: userId,
+      account_type: resolvedAccountType,
+      analysis
+    });
 
   } catch (err: any) {
     const safeMsg = sanitizeErrorMessage(err);

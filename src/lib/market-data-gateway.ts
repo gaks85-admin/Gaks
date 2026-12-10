@@ -506,7 +506,7 @@ export class MarketDataGateway {
       };
     }
 
-    const key = apiKeyOverride || this.primaryApiKey;
+    const key = apiKeyOverride || this.primaryApiKey || process.env.TWELVE_DATA_API_KEY_PRIMARY || process.env.TWELVE_DATA_API_KEY || '';
     if (!key) {
       return { isValid: false, reason: 'Twelve Data API key not configured' };
     }
@@ -615,7 +615,7 @@ export class MarketDataGateway {
       return cached ? cached.price : null;
     }
 
-    const key = apiKeyOverride || this.primaryApiKey;
+    const key = apiKeyOverride || this.primaryApiKey || process.env.TWELVE_DATA_API_KEY_PRIMARY || process.env.TWELVE_DATA_API_KEY || '';
     if (!key) return null;
 
     const promise = (async (): Promise<number | null> => {
@@ -736,7 +736,7 @@ export class MarketDataGateway {
       return blockedResult;
     }
 
-    const key = options?.apiKeyOverride || this.primaryApiKey;
+    const key = options?.apiKeyOverride || this.primaryApiKey || process.env.TWELVE_DATA_API_KEY_PRIMARY || process.env.TWELVE_DATA_API_KEY || '';
     if (!key) {
       const missingKeyResult: LiveQuoteResult = {
         available: false,
@@ -1032,7 +1032,7 @@ export class MarketDataGateway {
       };
     }
 
-    const key = apiKeyOverride || this.primaryApiKey;
+    const key = apiKeyOverride || this.primaryApiKey || process.env.TWELVE_DATA_API_KEY_PRIMARY || process.env.TWELVE_DATA_API_KEY || '';
     if (!key) {
       return {
         isValid: false,

@@ -19,6 +19,8 @@ import {
 } from '../spread-units.js';
 import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js';
 import { evaluateAndEnforceDailyLossGate } from '../daily-loss-guard.js';
+import { parseZoneBoundaryModeFromPrefs } from '../zone-settings.js';
+import { verifyAdminAuth } from '../auth-admin.js';
 
 /**
  * Self-contained Supabase client initialization.
@@ -143,8 +145,8 @@ function extractActiveStrategyDetails(strategyText: string) {
   return { id: LEGACY_CUSTOM_STRATEGY_UUID, name: 'Legacy Custom Strategy', text: strategyText, isDefault: false };
 }
 
-export default async function handler(req: any, res: any) {
-  let supabase = getSupabase();
+export default async function handler(req: any, res: any, supabaseOverride?: any) {
+  let supabase = supabaseOverride || getSupabase();
   // CORS configuration
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
@@ -154,7 +156,7 @@ export default async function handler(req: any, res: any) {
     return res.status(200).end();
   }
 
-  let userId = req.body?.userId;
+  const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
   let selectedPair = req.body?.selectedPair;
   let selectedTimeframe = req.body?.selectedTimeframe;
 
@@ -162,16 +164,16 @@ export default async function handler(req: any, res: any) {
     console.log("[Watcher Activation] FAILED at Step 0:", {
       step: 0,
       reason: 'Method Not Allowed',
-      user_id: userId,
       selected_pair: selectedPair,
       selected_timeframe: selectedTimeframe
     });
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
 
-  // 1. Verify the user is authenticated (using authorization header)
-  const authHeader = req.headers.authorization || '';
-  const tokenHeader = authHeader.startsWith('Bearer ') ? authHeader.substring(7) : authHeader;
+  // 1. Verify the user is authenticated cryptographically (never trust raw body.userId)
+  const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
+  const tokenHeader = authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : authHeader.trim();
+  let authenticatedUserId: string | null = null;
 
   if (tokenHeader) {
     try {
@@ -181,20 +183,17 @@ export default async function handler(req: any, res: any) {
         console.warn("[Watcher Start] Bearer token auth validation failed:", authError?.message);
       } else {
         console.log("[Watcher Start] Auth success. User ID:", user.id);
-        userId = user.id;
-        // Re-initialize supabase client with user's token to query context-appropriately and bypass RLS constraints
-        supabase = getSupabase(tokenHeader);
+        authenticatedUserId = user.id;
       }
     } catch (err: any) {
       console.warn("[Watcher Start] Bearer token verification error:", err.message);
     }
   }
 
-  if (!userId) {
+  if (!authenticatedUserId) {
     console.log("[Watcher Activation] FAILED at Step 1:", {
       step: 1,
       reason: "Authentication failed. You must be authenticated to start the AI Market Watcher.",
-      user_id: userId,
       selected_pair: selectedPair,
       selected_timeframe: selectedTimeframe
     });
@@ -202,6 +201,18 @@ export default async function handler(req: any, res: any) {
       success: false,
       error: "Authentication failed. You must be authenticated to start the AI Market Watcher."
     });
+  }
+
+  let userId = authenticatedUserId;
+  if (requestedUserId && requestedUserId !== authenticatedUserId) {
+    const adminCheck = await verifyAdminAuth(req, supabase);
+    if (!adminCheck.isAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: "Forbidden: Cannot start a Market Watcher for another user."
+      });
+    }
+    userId = requestedUserId;
   }
   
   if (!selectedPair) {
@@ -730,13 +741,16 @@ export default async function handler(req: any, res: any) {
       });
 
       if (candlesRes.isValid && candlesRes.candles && candlesRes.candles.length >= 10) {
+        const zoneBoundaryMode = parseZoneBoundaryModeFromPrefs(prefsRecord);
         const compiledStrategy = compileStrategy(strategyDetails.text);
         const marketStructure = extractMarketStructure(
           candlesRes.candles,
-          compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors
+          compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors,
+          { zoneBoundaryMode }
         );
         marketStructure.pair = canonicalSym;
         marketStructure.timeframe = finalTimeframe;
+        marketStructure.zoneBoundaryMode = zoneBoundaryMode;
         const htfTrendResult = await resolveHigherTimeframeTrend(
           canonicalSym,
           candlesRes.candles,
@@ -754,7 +768,7 @@ export default async function handler(req: any, res: any) {
         const latestCandle = candlesRes.candles[candlesRes.candles.length - 1];
         const activePrice = latestCandle?.close || 0;
 
-        const markedZone = identifyMarkedZone(candlesRes.candles, marketStructure, compiledStrategy, activePrice);
+        const markedZone = identifyMarkedZone(candlesRes.candles, marketStructure, compiledStrategy, activePrice, undefined, { zoneBoundaryMode });
         if (markedZone) {
           markedZone.status = 'WAITING_FOR_TAP';
           initialZoneData = markedZone;

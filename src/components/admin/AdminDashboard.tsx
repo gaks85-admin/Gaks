@@ -3159,11 +3159,31 @@ const SettingsPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
 // ----------------------------------------------------
 const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
   const [logs, setLogs] = useState<any[]>([]);
+  const [users, setUsers] = useState<any[]>([]);
+  const [selectedUserId, setSelectedUserId] = useState<string>('');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'cron' | 'manual'>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
   const [loading, setLoading] = useState(true);
+
+  const fetchUsers = async () => {
+    try {
+      const res = await fetchWithAuth('/api/admin/users');
+      const json = await res.json();
+      if (json.success && Array.isArray(json.users)) {
+        setUsers(json.users);
+      }
+    } catch {
+      // Non-fatal; user dropdown still builds from loaded logs
+    }
+  };
 
   const fetchLogs = async () => {
     try {
-      const res = await fetchWithAuth('/api/admin/logs');
+      const params = new URLSearchParams();
+      if (selectedUserId) params.set('userId', selectedUserId);
+      if (sourceFilter !== 'all') params.set('executionSource', sourceFilter);
+      const qs = params.toString();
+      const res = await fetchWithAuth(`/api/admin/logs${qs ? `?${qs}` : ''}`);
       const json = await res.json();
       if (json.success) {
         setLogs(json.logs || []);
@@ -3176,21 +3196,79 @@ const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
   };
 
   useEffect(() => {
+    fetchUsers();
+  }, []);
+
+  useEffect(() => {
+    setLoading(true);
     fetchLogs();
     const interval = setInterval(fetchLogs, 10000); // Auto-refresh every 10s
     return () => clearInterval(interval);
-  }, []);
+  }, [selectedUserId, sourceFilter]);
+
+  const userOptions = users.length > 0
+    ? users.map((u: any) => ({ id: u.id, label: u.email || u.username || u.id }))
+    : Array.from(
+        new Map(
+          logs
+            .filter((l: any) => l.user_id)
+            .map((l: any) => [l.user_id, { id: l.user_id, label: l.user_email || l.user_id }])
+        ).values()
+      );
+
+  const filteredLogs = logs.filter((run) => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      String(run.pair || '').toLowerCase().includes(q) ||
+      String(run.watcher_id || '').toLowerCase().includes(q) ||
+      String(run.user_id || '').toLowerCase().includes(q) ||
+      String(run.user_email || '').toLowerCase().includes(q) ||
+      String(run.branch || '').toLowerCase().includes(q) ||
+      String(run.rejection_reason || '').toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="p-6 space-y-6">
-      <div className="flex justify-between items-center pb-2 border-b border-zinc-200 dark:border-zinc-900">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-3 border-b border-zinc-200 dark:border-zinc-900">
         <div>
           <h3 className="text-lg font-bold text-zinc-950 dark:text-white font-display">Live Operational Logs</h3>
-          <p className="text-xs text-zinc-500">Real-time execution trace grouped by cron run. Auto-refreshes every 10s.</p>
+          <p className="text-xs text-zinc-500">Per-watcher execution trace isolated by owner user ID, account type, and trigger source. Auto-refreshes every 10s.</p>
         </div>
-        <button onClick={fetchLogs} className="p-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer">
-          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={selectedUserId}
+            onChange={(e) => setSelectedUserId(e.target.value)}
+            className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-700 dark:text-zinc-200"
+          >
+            <option value="">All Users</option>
+            {userOptions.map((u: any) => (
+              <option key={u.id} value={u.id}>
+                {u.label} ({String(u.id).slice(0, 8)})
+              </option>
+            ))}
+          </select>
+          <select
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value as 'all' | 'cron' | 'manual')}
+            className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-700 dark:text-zinc-200"
+          >
+            <option value="all">All Sources</option>
+            <option value="cron">Cron Only</option>
+            <option value="manual">Manual / Force Scan</option>
+          </select>
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Filter by Watcher ID, user, pair, branch..."
+            className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-700 dark:text-zinc-200 w-56"
+          />
+          <button onClick={fetchLogs} className="p-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer">
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </div>
 
       {loading && logs.length === 0 ? (
@@ -3198,34 +3276,66 @@ const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
           <RefreshCw className="w-8 h-8 animate-spin text-sky-500 mb-3" />
           <p className="text-xs text-zinc-500">Fetching latest execution logs...</p>
         </div>
-      ) : logs.length === 0 ? (
+      ) : filteredLogs.length === 0 ? (
         <div className="p-12 text-center text-zinc-500 border border-dashed border-zinc-200 dark:border-zinc-900 rounded-2xl bg-zinc-50 dark:bg-zinc-950/20">
           <Terminal className="w-8 h-8 mx-auto mb-2 text-zinc-700" />
-          <p className="text-xs font-semibold">No execution logs found in Supabase.</p>
+          <p className="text-xs font-semibold">No matching execution logs found in Supabase.</p>
         </div>
       ) : (
         <div className="space-y-4">
-          {logs.map((run) => (
+          {filteredLogs.map((run) => (
             <div key={run.id} className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-900 rounded-2xl overflow-hidden shadow-sm dark:shadow-xl">
-              <div className="px-5 py-3 bg-zinc-50 dark:bg-zinc-900/50 border-b border-zinc-200 dark:border-zinc-900 flex justify-between items-center">
-                <div className="flex items-center gap-3">
-                  <div className={`w-2 h-2 rounded-full ${run.status === 'success' ? 'bg-zinc-800 dark:bg-white' : 'bg-red-500'}`} />
-                  <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">{run.pair}</span>
+              <div className="px-5 py-3 bg-zinc-50 dark:bg-zinc-900/50 border-b border-zinc-200 dark:border-zinc-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className={`w-2 h-2 rounded-full ${run.status === 'success' ? 'bg-emerald-500' : run.status === 'warning' ? 'bg-amber-500' : 'bg-red-500'}`} />
+                  <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">{run.pair}</span>
+                  {run.timeframe && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-[10px] font-mono text-zinc-700 dark:text-zinc-300">
+                      {run.timeframe}
+                    </span>
+                  )}
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                    String(run.account_type || '').toUpperCase().includes('PROP')
+                      ? 'bg-violet-500/10 text-violet-500 border border-violet-500/20'
+                      : 'bg-sky-500/10 text-sky-500 border border-sky-500/20'
+                  }`}>
+                    {run.account_type || 'UNKNOWN'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-[10px] font-mono uppercase text-zinc-600 dark:text-zinc-300">
+                    {run.execution_source || 'cron'}
+                  </span>
+                  <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300">
+                    {run.user_email || run.user_id || 'Unknown User'}
+                  </span>
+                  <span className="text-[10px] text-zinc-500 font-mono">
+                    owner:{String(run.user_id || 'unknown').slice(0, 8)} • watcher:{String(run.watcher_id || 'unknown').slice(0, 8)}
+                  </span>
                   <span className="text-[10px] text-zinc-500 font-mono">{new Date(run.run_time).toLocaleString()}</span>
                 </div>
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-3">
                   <div className="text-[10px]">
-                    <span className="text-zinc-500">Signal: </span>
-                    <span className={`font-bold ${run.final_signal === 'BUY' ? 'text-zinc-800 dark:text-zinc-200' : run.final_signal === 'SELL' ? 'text-red-500 dark:text-red-400' : 'text-zinc-400'}`}>
-                      {run.final_signal || 'N/A'}
+                    <span className="text-zinc-500">Branch: </span>
+                    <span className="font-mono font-bold text-zinc-800 dark:text-zinc-200">{run.branch || 'UNKNOWN'}</span>
+                  </div>
+                  <div className="text-[10px]">
+                    <span className="text-zinc-500">Result: </span>
+                    <span className={`font-bold ${run.final_signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : run.final_signal === 'SELL' ? 'text-red-500 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-300'}`}>
+                      {run.result || run.final_signal || 'N/A'}
                     </span>
                   </div>
-                  <div className="text-[10px]">
-                    <span className="text-zinc-500">Score: </span>
-                    <span className="font-bold text-zinc-800 dark:text-zinc-200">{run.decision_score?.toFixed(1)}%</span>
-                  </div>
+                  {typeof run.decision_score === 'number' && (
+                    <div className="text-[10px]">
+                      <span className="text-zinc-500">Score: </span>
+                      <span className="font-bold text-zinc-800 dark:text-zinc-200">{run.decision_score.toFixed(1)}%</span>
+                    </div>
+                  )}
                 </div>
               </div>
+              {run.rejection_reason && (
+                <div className="px-5 py-2 bg-amber-500/5 border-b border-zinc-200 dark:border-zinc-900 text-[11px] text-amber-700 dark:text-amber-400 font-mono">
+                  Reason: {run.rejection_reason}
+                </div>
+              )}
               <div className="p-4 bg-zinc-50/50 dark:bg-black/40 font-mono text-[10px] space-y-1 max-h-60 overflow-y-auto">
                 {run.logs?.map((log: any, idx: number) => (
                   <div key={idx} className="flex gap-3">

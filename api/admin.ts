@@ -30,7 +30,14 @@ import {
   listBacktestRuns,
   deleteBacktestRun
 } from '../src/lib/backtest-persistence-service.js';
+import fs from 'fs';
+import path from 'path';
+import { getSupabase } from '../lib/supabase-server.js';
+import { executeBoundedGeminiCall, runGeminiRequest as runGeminiWrapperRequest } from '../src/lib/geminiWrapper.js';
+import { defaultEconomicEventService } from '../src/lib/economic-event-service.js';
 import { runBacktest } from '../src/lib/backtest-engine.js';
+import scanHandler from '../src/lib/watcher-handlers/scan.js';
+import { resolveAuthoritativeAccountConfig } from '../src/lib/account-config-resolver.js';
 
 export async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -64,8 +71,6 @@ export async function runGeminiRequest(supabase: any, userId: string, prompt: st
     return await runGeminiWrapperRequest(supabase, userId, prompt, model, config);
 }
 
-import { executeBoundedGeminiCall, runGeminiRequest as runGeminiWrapperRequest } from '../src/lib/geminiWrapper.js';
-
 async function generateContentWithDiagnostics(ai: any, params: any) {
   const res = await executeBoundedGeminiCall(
     ai,
@@ -84,10 +89,6 @@ async function generateContentWithDiagnostics(ai: any, params: any) {
   }
   return { text: res.text };
 }
-
-import fs from 'fs';
-import path from 'path';
-import { getSupabase } from '../lib/supabase-server.js';
 
 async function logHealthTest(service: string, status: string, responseTime: number, message: string, error: string | null) {
   try {
@@ -193,21 +194,70 @@ async function settings_handler(req: any, res: any) {
   }
 }
 
-async function signals_handler(req: any, res: any) {
-  const supabase = getSupabase();
+async function signals_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
-    const { data } = await supabase.from('watcher_evaluations').select('*').order('created_at', { ascending: false }).limit(50);
-    return res.status(200).json({ success: true, signals: data || [] });
+    const userIdFilter = typeof req.query?.userId === 'string' ? req.query.userId.trim() : '';
+    const watcherIdFilter = typeof req.query?.watcherId === 'string' ? req.query.watcherId.trim() : '';
+    const limit = Math.min(Math.max(Number(req.query?.limit) || 50, 1), 200);
+
+    let query = supabase
+      .from('watcher_evaluations')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (userIdFilter) query = query.eq('user_id', userIdFilter);
+    if (watcherIdFilter) query = query.eq('watcher_id', watcherIdFilter);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const rows = data || [];
+    const userIds = Array.from(new Set(rows.map((r: any) => r.user_id).filter(Boolean)));
+    let profileMap = new Map<string, any>();
+    if (userIds.length > 0) {
+      const { data: profiles } = await supabase
+        .from('profiles')
+        .select('id, email, full_name')
+        .in('id', userIds);
+      profileMap = new Map((profiles || []).map((p: any) => [p.id, p]));
+    }
+
+    const enriched = rows.map((row: any) => {
+      const prof = profileMap.get(row.user_id);
+      const snapshotSignal = row?.decision_snapshot?.attribution?.direction || row?.decision_snapshot?.signal;
+      const inferredSignal =
+        snapshotSignal ||
+        (row.trade_sent ? 'BUY' : null) ||
+        row.recommendation ||
+        'NO_TRADE';
+      const confidence =
+        typeof row.decision_score === 'number'
+          ? Math.round(row.decision_score)
+          : 0;
+      return {
+        ...row,
+        email: prof?.email || row.user_id || 'Unknown User',
+        username: prof?.full_name || prof?.email || 'Unknown',
+        signal_type: inferredSignal,
+        confidence,
+        delivery_status: row.trade_sent ? 'delivered' : 'local',
+        timestamp: row.created_at
+      };
+    });
+
+    return res.status(200).json({ success: true, signals: enriched });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
   }
 }
 
-async function stats_handler(req: any, res: any) {
-  const supabase = getSupabase();
+async function stats_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
@@ -631,6 +681,80 @@ async function watchers_action_handler(req: any, res: any, supabase: any) {
       );
     }
 
+    if (normalizedAction === 'force_scan') {
+      if (!watcherId) {
+        return res.status(400).json({ success: false, error: 'Watcher ID is required for force scan.' });
+      }
+
+      const { data: targetWatcher, error: targetErr } = await supabase
+        .from('watchers')
+        .select('*')
+        .eq('id', watcherId)
+        .maybeSingle();
+
+      if (targetErr) {
+        return res.status(500).json({ success: false, error: sanitizeErrorMessage(targetErr) });
+      }
+      if (!targetWatcher) {
+        return res.status(404).json({ success: false, error: 'Watcher not found.' });
+      }
+
+      let capturedStatus = 200;
+      let capturedBody: any = null;
+      const scanReq = {
+        method: 'POST',
+        headers: req.headers,
+        body: { watcherId }
+      };
+      const scanRes = {
+        setHeader: () => undefined,
+        end: () => undefined,
+        status(code: number) {
+          capturedStatus = code;
+          return this;
+        },
+        json(payload: any) {
+          capturedBody = payload;
+          return payload;
+        }
+      };
+
+      await scanHandler(scanReq, scanRes, supabase);
+
+      if (capturedStatus >= 400 || !capturedBody?.success) {
+        return res.status(capturedStatus || 500).json(
+          capturedBody || { success: false, error: 'Force scan failed.' }
+        );
+      }
+
+      const analysis = capturedBody.analysis || null;
+      const scanData = capturedBody.data || null;
+      const signalsList: any[] = [];
+      if (analysis && (analysis.signal === 'BUY' || analysis.signal === 'SELL')) {
+        signalsList.push({
+          pair: targetWatcher.selected_pair,
+          direction: analysis.signal,
+          entryPrice: analysis.entryPrice,
+          stopLoss: analysis.stopLoss,
+          takeProfit: analysis.takeProfit,
+          riskRewardRatio: analysis.riskRewardStr || analysis.riskReward || 'N/A',
+          confidenceScore: analysis.confidence ?? 0,
+          aiReasoning: Array.isArray(analysis.reasoning) ? analysis.reasoning.join(' ') : (analysis.reasoning || '')
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        watcher_id: watcherId,
+        user_id: capturedBody.user_id || scanData?.user_id || targetWatcher.user_id,
+        account_type: capturedBody.account_type || scanData?.account_type || null,
+        message: `Force scan completed for ${targetWatcher.selected_pair} (owner ${targetWatcher.user_id}).`,
+        analysis,
+        data: scanData,
+        signals: signalsList
+      });
+    }
+
     if (normalizedAction === 'delete') {
       if (!watcherId) {
         return res.status(400).json({ success: false, error: 'Watcher ID is required for deletion.' });
@@ -677,8 +801,8 @@ async function watchers_action_handler(req: any, res: any, supabase: any) {
   }
 }
 
-async function zone_history_handler(req: any, res: any) {
-  const supabase = getSupabase();
+async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
@@ -794,16 +918,136 @@ async function inspector_candles_handler(req: any, res: any) {
   return res.status(200).json({ success: true, candles: [] });
 }
 
-async function inspector_watcher_details_handler(req: any, res: any) {
-  return res.status(200).json({ success: true });
+async function inspector_watcher_details_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+
+  try {
+    const watcherId = String(req.query?.watcherId || req.body?.watcherId || '').trim();
+    if (!watcherId) {
+      return res.status(400).json({ success: false, error: 'watcherId is required.' });
+    }
+
+    const { data: watcher, error: wErr } = await supabase
+      .from('watchers')
+      .select('*')
+      .eq('id', watcherId)
+      .maybeSingle();
+
+    if (wErr) throw wErr;
+    if (!watcher) {
+      return res.status(404).json({ success: false, error: 'Watcher not found.' });
+    }
+
+    const ownerId = watcher.user_id;
+    const [profileRes, prefsRes, propFirmRes, execLogsRes, evalLogsRes] = await Promise.all([
+      supabase.from('profiles').select('id, email, full_name, role').eq('id', ownerId).maybeSingle(),
+      supabase.from('trading_preferences').select('*').eq('user_id', ownerId).maybeSingle(),
+      supabase.from('prop_firm_settings').select('*').eq('user_id', ownerId).maybeSingle(),
+      supabase
+        .from('execution_logs')
+        .select('*')
+        .eq('watcher_id', watcherId)
+        .eq('user_id', ownerId)
+        .order('run_time', { ascending: false })
+        .limit(25),
+      supabase
+        .from('watcher_evaluations')
+        .select('*')
+        .eq('watcher_id', watcherId)
+        .eq('user_id', ownerId)
+        .order('created_at', { ascending: false })
+        .limit(25)
+    ]);
+
+    const accountConfig = await resolveAuthoritativeAccountConfig({
+      userId: ownerId,
+      prefsRecord: prefsRes.error ? undefined : (prefsRes.data ?? null),
+      prefsFetchError: prefsRes.error ? prefsRes.error.message : null,
+      propFirmSettings: propFirmRes.error ? undefined : (propFirmRes.data ?? null),
+      propFirmFetchError: propFirmRes.error ? propFirmRes.error.message : null,
+      supabase
+    });
+
+    return res.status(200).json({
+      success: true,
+      watcher,
+      owner: {
+        id: ownerId,
+        email: profileRes.data?.email || null,
+        username: profileRes.data?.full_name || null
+      },
+      account_config: accountConfig,
+      execution_logs: execLogsRes.data || [],
+      evaluations: evalLogsRes.data || []
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+  }
 }
 
-async function explainability_handler(req: any, res: any) {
-  return res.status(200).json({ success: true, stats: {}, logs: [] });
+async function explainability_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+
+  try {
+    const userIdFilter = typeof req.query?.userId === 'string' ? req.query.userId.trim() : '';
+    const watcherIdFilter = typeof req.query?.watcherId === 'string' ? req.query.watcherId.trim() : '';
+    const limit = Math.min(Math.max(Number(req.query?.limit) || 100, 1), 250);
+
+    let query = supabase
+      .from('watcher_evaluations')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+
+    if (userIdFilter) query = query.eq('user_id', userIdFilter);
+    if (watcherIdFilter) query = query.eq('watcher_id', watcherIdFilter);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const rows = data || [];
+    const userIds = Array.from(new Set(rows.map((r: any) => r.user_id).filter(Boolean)));
+    let profileMap = new Map<string, any>();
+    if (userIds.length > 0) {
+      const { data: profiles } = await supabase.from('profiles').select('id, email, full_name').in('id', userIds);
+      profileMap = new Map((profiles || []).map((p: any) => [p.id, p]));
+    }
+
+    const total = rows.length;
+    const sentCount = rows.filter((r: any) => r.trade_sent).length;
+    const avgScore = total > 0
+      ? Number((rows.reduce((sum: number, r: any) => sum + (Number(r.decision_score) || 0), 0) / total).toFixed(1))
+      : 0;
+    const avgDurationMs = total > 0
+      ? Math.round(rows.reduce((sum: number, r: any) => sum + (Number(r.scan_duration_ms) || 0), 0) / total)
+      : 0;
+
+    return res.status(200).json({
+      success: true,
+      stats: {
+        total_scans: total,
+        signals_sent: sentCount,
+        avg_decision_score: avgScore,
+        avg_scan_duration_ms: avgDurationMs
+      },
+      logs: rows.map((r: any) => ({
+        ...r,
+        user_email: profileMap.get(r.user_id)?.email || r.user_id || 'Unknown User'
+      }))
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+  }
 }
 
-async function system_health_handler(req: any, res: any) {
-  const supabase = getSupabase();
+async function system_health_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
@@ -893,8 +1137,87 @@ async function system_health_handler(req: any, res: any) {
   }
 }
 
-async function logs_handler(req: any, res: any) {
-  return res.status(200).json({ success: true, logs: [] });
+async function logs_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+
+  try {
+    const userIdFilter = typeof req.query?.userId === 'string' ? req.query.userId.trim() : '';
+    const watcherIdFilter = typeof req.query?.watcherId === 'string' ? req.query.watcherId.trim() : '';
+    const pairFilter = typeof req.query?.pair === 'string' ? req.query.pair.trim().toUpperCase() : '';
+    const sourceFilterRaw = typeof req.query?.executionSource === 'string'
+      ? req.query.executionSource.trim().toLowerCase()
+      : (typeof req.query?.source === 'string' ? req.query.source.trim().toLowerCase() : '');
+    const limit = Math.min(Math.max(Number(req.query?.limit) || 50, 1), 200);
+
+    let query = supabase
+      .from('execution_logs')
+      .select('*')
+      .order('run_time', { ascending: false })
+      .limit(limit);
+
+    if (userIdFilter) query = query.eq('user_id', userIdFilter);
+    if (watcherIdFilter) query = query.eq('watcher_id', watcherIdFilter);
+    if (pairFilter) query = query.eq('pair', pairFilter);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const rawRows = data || [];
+    const userIds = Array.from(new Set(rawRows.map((r: any) => r.user_id).filter(Boolean)));
+    const watcherIds = Array.from(new Set(rawRows.map((r: any) => r.watcher_id).filter(Boolean)));
+
+    const [profilesRes, watchersRes] = await Promise.all([
+      userIds.length > 0
+        ? supabase.from('profiles').select('id, email, full_name').in('id', userIds)
+        : Promise.resolve({ data: [] }),
+      watcherIds.length > 0
+        ? supabase.from('watchers').select('id, selected_pair, selected_timeframe, status').in('id', watcherIds)
+        : Promise.resolve({ data: [] })
+    ]);
+
+    const profileMap = new Map<string, any>(((profilesRes as any)?.data || []).map((p: any) => [p.id, p]));
+    const watcherMap = new Map<string, any>(((watchersRes as any)?.data || []).map((w: any) => [w.id, w]));
+
+    let enriched = rawRows.map((row: any) => {
+      const prof = profileMap.get(row.user_id);
+      const w = watcherMap.get(row.watcher_id);
+      const metaEntry = Array.isArray(row.logs)
+        ? [...row.logs].reverse().find((l: any) => l && typeof l === 'object' && (l.branch || l.execution_source || l.account_type))
+        : null;
+
+      const resolvedSource = row.execution_source || metaEntry?.execution_source || 'cron';
+      const resolvedAccountType = row.account_type || metaEntry?.account_type || row?.account_context?.accountType?.toUpperCase() || 'UNKNOWN';
+      const resolvedBranch = row.branch || metaEntry?.branch || 'UNKNOWN';
+      const resolvedResult = row.result || metaEntry?.result || row.final_signal || 'COMPLETED';
+      const resolvedReason = row.rejection_reason ?? metaEntry?.rejection_reason ?? row.error_message ?? null;
+      const resolvedTimeframe = row.timeframe || metaEntry?.timeframe || w?.selected_timeframe || 'H1';
+
+      return {
+        ...row,
+        user_email: prof?.email || row.user_id || 'Unknown User',
+        username: prof?.full_name || prof?.email || 'Unknown',
+        symbol: row.pair || w?.selected_pair || 'UNKNOWN',
+        timeframe: resolvedTimeframe,
+        watcher_status: w?.status || null,
+        account_type: resolvedAccountType,
+        execution_source: resolvedSource,
+        branch: resolvedBranch,
+        result: resolvedResult,
+        rejection_reason: resolvedReason
+      };
+    });
+
+    if (sourceFilterRaw === 'cron' || sourceFilterRaw === 'manual') {
+      enriched = enriched.filter((r: any) => String(r.execution_source || '').toLowerCase() === sourceFilterRaw);
+    }
+
+    return res.status(200).json({ success: true, logs: enriched });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+  }
 }
 
 async function send_test_alert_handler(req: any, res: any) {
@@ -953,8 +1276,6 @@ async function send_test_alert_handler(req: any, res: any) {
     return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
   }
 }
-
-import { defaultEconomicEventService } from '../src/lib/economic-event-service.js';
 
 async function sync_economic_events_handler(req: any, res: any) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -1172,17 +1493,25 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     const matchedPath = req.headers['x-matched-path'] || req.headers['x-original-url'] || req.url || '';
     const parsedUrl = new URL(matchedPath, 'http://localhost');
     const pathname = parsedUrl.pathname || '';
+    if (!req.query) {
+      req.query = {};
+    }
+    parsedUrl.searchParams.forEach((value, key) => {
+      if (req.query[key] === undefined) {
+        req.query[key] = value;
+      }
+    });
 
     // Precise route matching to avoid overlap between /run and /runs
     if (pathname.endsWith('/backtest/runs')) return backtest_runs_handler(req, res);
     if (pathname.endsWith('/backtest/run')) return backtest_run_handler(req, res);
     if (pathname.endsWith('/backtest/datasets')) return backtest_dataset_handler(req, res);
     if (pathname.endsWith('/sync-economic-events')) return sync_economic_events_handler(req, res);
-    if (pathname.endsWith('/logs')) return logs_handler(req, res);
-    if (pathname.endsWith('/system-health')) return system_health_handler(req, res);
+    if (pathname.endsWith('/logs')) return logs_handler(req, res, supabase);
+    if (pathname.endsWith('/system-health')) return system_health_handler(req, res, supabase);
     if (pathname.endsWith('/performance')) return performance_handler(req, res);
-    if (pathname.endsWith('/stats')) return stats_handler(req, res);
-    if (pathname.endsWith('/explainability')) return explainability_handler(req, res);
+    if (pathname.endsWith('/stats')) return stats_handler(req, res, supabase);
+    if (pathname.endsWith('/explainability')) return explainability_handler(req, res, supabase);
     if (pathname.endsWith('/users/search')) return users_search_handler(req, res);
     if (pathname.endsWith('/notifications/history')) return notifications_history_handler(req, res);
     if (pathname.endsWith('/notifications/send')) return notifications_send_handler(req, res);
@@ -1191,13 +1520,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     if (pathname.endsWith('/watchers/action')) return watchers_action_handler(req, res, supabase);
     if (pathname.endsWith('/watchers')) return watchers_handler(req, res, supabase);
     if (pathname.endsWith('/inspector/candles')) return inspector_candles_handler(req, res);
-    if (pathname.endsWith('/inspector/watcher-details')) return inspector_watcher_details_handler(req, res);
-    if (pathname.endsWith('/signals')) return signals_handler(req, res);
-    if (pathname.endsWith('/zone-history')) return zone_history_handler(req, res);
+    if (pathname.endsWith('/inspector/watcher-details')) return inspector_watcher_details_handler(req, res, supabase);
+    if (pathname.endsWith('/signals')) return signals_handler(req, res, supabase);
+    if (pathname.endsWith('/zone-history')) return zone_history_handler(req, res, supabase);
     if (pathname.endsWith('/health')) return health_handler(req, res);
     if (pathname.endsWith('/settings')) return settings_handler(req, res);
     if (pathname.endsWith('/send-test-alert')) return send_test_alert_handler(req, res);
-    return stats_handler(req, res);
+    return stats_handler(req, res, supabase);
   } catch (err: any) {
     return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
   }

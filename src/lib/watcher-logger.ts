@@ -1,10 +1,31 @@
 import { redactSecretsInText, sanitizeErrorMessage, sanitizeObjectForLog } from './secret-sanitizer.js';
 
 export interface WatcherLogContext {
+  userId?: string;
   userEmail: string;
   watcherId: string;
   pair: string;
   timeframe: string;
+  accountType?: string;
+  executionSource?: 'cron' | 'manual';
+}
+
+export interface WatcherExecutionLogEntry {
+  watcherId: string;
+  userId: string;
+  userEmail?: string | null;
+  accountType: string;
+  symbol: string;
+  timeframe: string;
+  executionSource: 'cron' | 'manual';
+  branch: string;
+  result: string;
+  rejectionReason?: string | null;
+  finalSignal?: string | null;
+  decisionScore?: number | null;
+  status?: 'success' | 'warning' | 'error';
+  accountContext?: Record<string, any> | null;
+  logs?: Array<{ time: string; message: string; type: 'info' | 'success' | 'error' | 'warning' }>;
 }
 
 export function isDebugMode(): boolean {
@@ -28,7 +49,9 @@ export function formatShortUser(user?: string): string {
 }
 
 export function logWatcherStart(ctx: WatcherLogContext, status: string = 'ACTIVE'): void {
-  console.log(`[WATCHER] user=${formatShortUser(ctx.userEmail)} | watcher=${formatShortId(ctx.watcherId)} | pair=${ctx.pair} | tf=${ctx.timeframe} | status=${status}`);
+  console.log(
+    `[WATCHER] user_id=${ctx.userId || 'unknown'} | user=${formatShortUser(ctx.userEmail)} | watcher_id=${ctx.watcherId || 'unknown'} | account_type=${ctx.accountType || 'UNKNOWN'} | pair=${ctx.pair} | tf=${ctx.timeframe} | source=${ctx.executionSource || 'cron'} | status=${status}`
+  );
 }
 
 export function logWatcherResult(
@@ -43,11 +66,11 @@ export function logWatcherResult(
   const duration = details.durationMs !== undefined ? `${details.durationMs}ms` : '0ms';
 
   if (result === 'TRADE') {
-    console.log(`[WATCHER] user=${user} | watcher=${watcher} | pair=${pair} | tf=${tf} | result=TRADE | signal=${details.signal || 'BUY'} | lot=${details.lot ?? '0.01'} | sl=${details.sl ?? 'N/A'} | tp=${details.tp ?? 'N/A'} | duration=${duration}`);
+    console.log(`[WATCHER] user_id=${ctx.userId || 'unknown'} | user=${user} | watcher=${watcher} | pair=${pair} | tf=${tf} | result=TRADE | signal=${details.signal || 'BUY'} | lot=${details.lot ?? '0.01'} | sl=${details.sl ?? 'N/A'} | tp=${details.tp ?? 'N/A'} | duration=${duration}`);
   } else if (result === 'ERROR') {
-    console.log(`[WATCHER] user=${user} | watcher=${watcher} | pair=${pair} | tf=${tf} | result=ERROR | reason=${redactSecretsInText(details.reason || 'unknown_error')} | duration=${duration}`);
+    console.log(`[WATCHER] user_id=${ctx.userId || 'unknown'} | user=${user} | watcher=${watcher} | pair=${pair} | tf=${tf} | result=ERROR | reason=${redactSecretsInText(details.reason || 'unknown_error')} | duration=${duration}`);
   } else {
-    console.log(`[WATCHER] user=${user} | watcher=${watcher} | pair=${pair} | tf=${tf} | result=NO_TRADE | reason=${redactSecretsInText(details.reason || 'no_setup')} | duration=${duration}`);
+    console.log(`[WATCHER] user_id=${ctx.userId || 'unknown'} | user=${user} | watcher=${watcher} | pair=${pair} | tf=${tf} | result=NO_TRADE | reason=${redactSecretsInText(details.reason || 'no_setup')} | duration=${duration}`);
   }
 }
 
@@ -57,7 +80,7 @@ export function formatWatcherHeader(eventName: string, ctx: WatcherLogContext): 
   const pair = ctx.pair || 'unknown';
   const timeframe = ctx.timeframe || 'unknown';
 
-  return `[${eventName}] User: ${email} | Watcher: ${watcherId} | Pair: ${pair} | TF: ${timeframe}`;
+  return `[${eventName}] UserID: ${ctx.userId || 'unknown'} | User: ${email} | Watcher: ${watcherId} | Pair: ${pair} | TF: ${timeframe}`;
 }
 
 /**
@@ -71,13 +94,13 @@ export async function resolveWatcherUserContext(
   const watcherId = watcher?.id || 'unknown';
   const pair = watcher?.selected_pair || watcher?.pair || 'unknown';
   const timeframe = watcher?.selected_timeframe || watcher?.timeframe || 'H1';
-  const userId = watcher?.user_id;
+  const userId = watcher?.user_id || 'unknown';
 
-  if (!userId) {
+  if (!watcher?.user_id) {
     if (isDebugMode()) {
       console.error(`[WATCHER CONTEXT ERROR] Watcher: ${watcherId} | Reason: Watcher has no user ID`);
     }
-    return { userEmail: 'unknown', watcherId, pair, timeframe };
+    return { userId, userEmail: 'unknown', watcherId, pair, timeframe };
   }
 
   // 1. Try profiles table (selecting existing valid columns: email, full_name)
@@ -93,7 +116,7 @@ export async function resolveWatcherUserContext(
         console.error(`[WATCHER CONTEXT ERROR] Watcher: ${watcherId} | Reason: Profiles query error - ${redactSecretsInText(profileErr.message)}`);
       }
     } else if (profile && profile.email && profile.email.trim() !== '') {
-      return { userEmail: profile.email.trim(), watcherId, pair, timeframe };
+      return { userId, userEmail: profile.email.trim(), watcherId, pair, timeframe };
     } else if (profile && (!profile.email || profile.email.trim() === '')) {
       if (isDebugMode()) {
         console.warn(`[WATCHER CONTEXT ERROR] Watcher: ${watcherId} | Reason: User profile record found for ${userId} but email is missing`);
@@ -114,7 +137,7 @@ export async function resolveWatcherUserContext(
           console.error(`[WATCHER CONTEXT ERROR] Watcher: ${watcherId} | Reason: Auth user lookup failed - ${redactSecretsInText(authErr.message)}`);
         }
       } else if (authUser?.user?.email && authUser.user.email.trim() !== '') {
-        return { userEmail: authUser.user.email.trim(), watcherId, pair, timeframe };
+        return { userId, userEmail: authUser.user.email.trim(), watcherId, pair, timeframe };
       } else if (authUser?.user) {
         if (isDebugMode()) {
           console.warn(`[WATCHER CONTEXT ERROR] Watcher: ${watcherId} | Reason: Auth user record found for ${userId} but email is missing`);
@@ -135,7 +158,104 @@ export async function resolveWatcherUserContext(
     }
   }
 
-  return { userEmail: 'unknown', watcherId, pair, timeframe };
+  return { userId, userEmail: 'unknown', watcherId, pair, timeframe };
+}
+
+export async function recordWatcherExecutionLog(
+  supabase: any,
+  entry: WatcherExecutionLogEntry
+): Promise<boolean> {
+  const safeReason = entry.rejectionReason ? redactSecretsInText(String(entry.rejectionReason)) : null;
+  const safeResult = redactSecretsInText(String(entry.result || 'COMPLETED'));
+  const safeBranch = redactSecretsInText(String(entry.branch || 'UNKNOWN'));
+  const safeAccountType = String(entry.accountType || 'UNKNOWN').toUpperCase();
+  const nowIso = new Date().toISOString();
+  const timeLabel = nowIso.slice(11, 19);
+
+  console.log(
+    `[WATCHER_EXECUTION] watcher_id=${entry.watcherId} | user_id=${entry.userId} | account_type=${safeAccountType} | symbol=${entry.symbol} | timeframe=${entry.timeframe} | execution_source=${entry.executionSource} | branch=${safeBranch} | result=${safeResult}${safeReason ? ` | rejection_reason=${safeReason}` : ''}`
+  );
+
+  if (!supabase || typeof supabase.from !== 'function') {
+    return false;
+  }
+
+  const structuredMetaEntry = {
+    time: timeLabel,
+    type: entry.status || (safeReason ? 'warning' : 'info'),
+    message: `[${entry.executionSource.toUpperCase()}] [${safeBranch}] ${safeResult}${safeReason ? ` — ${safeReason}` : ''}`,
+    watcher_id: entry.watcherId,
+    user_id: entry.userId,
+    account_type: safeAccountType,
+    symbol: entry.symbol,
+    timeframe: entry.timeframe,
+    execution_source: entry.executionSource,
+    branch: safeBranch,
+    result: safeResult,
+    rejection_reason: safeReason
+  };
+
+  const mergedLogs = [
+    ...(Array.isArray(entry.logs) ? entry.logs : []),
+    structuredMetaEntry
+  ];
+
+  const fullPayload: Record<string, any> = {
+    watcher_id: entry.watcherId,
+    user_id: entry.userId,
+    pair: entry.symbol,
+    timeframe: entry.timeframe,
+    account_type: safeAccountType,
+    execution_source: entry.executionSource,
+    branch: safeBranch,
+    result: safeResult,
+    rejection_reason: safeReason,
+    account_context: entry.accountContext || null,
+    run_time: nowIso,
+    logs: mergedLogs,
+    final_signal: entry.finalSignal || safeResult,
+    decision_score: typeof entry.decisionScore === 'number' ? entry.decisionScore : null,
+    status: entry.status || (safeReason ? 'warning' : 'success'),
+    error_message: safeReason
+  };
+
+  try {
+    const { error } = await supabase.from('execution_logs').insert(fullPayload);
+    if (!error) {
+      return true;
+    }
+
+    const msg = String(error.message || '').toLowerCase();
+    const code = String(error.code || '');
+    const isMissingColumn =
+      code === '42703' ||
+      code === 'PGRST204' ||
+      msg.includes('column') ||
+      msg.includes('schema cache') ||
+      msg.includes('execution_source') ||
+      msg.includes('account_type') ||
+      msg.includes('rejection_reason');
+
+    if (isMissingColumn) {
+      const legacyPayload = {
+        watcher_id: entry.watcherId,
+        user_id: entry.userId,
+        pair: entry.symbol,
+        run_time: nowIso,
+        logs: mergedLogs,
+        final_signal: entry.finalSignal || safeResult,
+        decision_score: typeof entry.decisionScore === 'number' ? entry.decisionScore : null,
+        status: entry.status || (safeReason ? 'warning' : 'success'),
+        error_message: safeReason
+      };
+      const fallbackRes = await supabase.from('execution_logs').insert(legacyPayload);
+      return !fallbackRes.error;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export function logWatcherEvent(eventName: string, ctx: WatcherLogContext, details?: string | Record<string, any>): void {
@@ -161,7 +281,7 @@ export function logWatcherEvent(eventName: string, ctx: WatcherLogContext, detai
 export function logWatcherError(eventName: string, ctx: WatcherLogContext, error: any, details?: Record<string, any>): void {
   const shortId = formatShortId(ctx.watcherId);
   const errMsg = sanitizeErrorMessage(error, 'Unknown error');
-  console.error(`[WATCHER] ERROR | pair=${ctx.pair} | watcher=${shortId} | reason=${errMsg}`);
+  console.error(`[WATCHER] ERROR | user_id=${ctx.userId || 'unknown'} | pair=${ctx.pair} | watcher=${shortId} | reason=${errMsg}`);
   if (isDebugMode()) {
     const header = formatWatcherHeader(eventName, ctx);
     let body = `Error: ${errMsg}`;

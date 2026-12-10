@@ -1,6 +1,11 @@
 import { Candle } from './strategy-engine.js';
 import { MarketStructure, FVG, SwingLevel, extractMarketStructure } from './market-structure-engine.js';
 import { CompilerOutput } from './strategy-compiler/types.js';
+import {
+  computeOrderBlockBounds,
+  normalizeZoneBoundaryMode,
+  ZoneBoundaryMode
+} from './zone-settings.js';
 
 export type ZoneType =
   | 'SUPPORT'
@@ -52,6 +57,7 @@ export interface MarkedZone {
   htfTrend?: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
   htfTimeframe?: string;
   htfReason?: string;
+  zoneBoundaryMode?: ZoneBoundaryMode;
   displacementOrigin?: DisplacementOrigin;
 }
 
@@ -300,7 +306,8 @@ export function identifyCandidateZones(
   marketStructure: MarketStructure,
   compiledStrategy?: CompilerOutput | null,
   currentPrice?: number,
-  rejectedZones?: RejectedZoneRecord[]
+  rejectedZones?: RejectedZoneRecord[],
+  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
 ): MarkedZone[] {
   if (!candles || candles.length < 2) return [];
 
@@ -310,6 +317,9 @@ export function identifyCandidateZones(
   const trend = marketStructure?.trend || 'SIDEWAYS';
   const pair = marketStructure?.pair || 'MARKET';
   const { atr, buffer } = calculateBuffer(sortedCandles, activePrice, pair);
+  const zoneBoundaryMode = normalizeZoneBoundaryMode(
+    options?.zoneBoundaryMode ?? marketStructure?.zoneBoundaryMode
+  );
 
   // Strategy preference filtering: 100% align with user's configured rules
   const rules = compiledStrategy?.compiled_rules;
@@ -454,14 +464,7 @@ export function identifyCandidateZones(
       const qualifiesDemand = isDownCandle || isOriginLow || isLowerWickRejection;
 
       if (qualifiesDemand && zoneHeight >= minZoneHeight) {
-        const obLow = Number(c.low.toFixed(5));
-        let obHigh = Number(Math.max(c.open, c.close).toFixed(5));
-        if (obHigh - obLow < minZoneHeight) {
-          obHigh = Number(Math.min(c.high, obLow + minZoneHeight).toFixed(5));
-        }
-        if (obHigh <= obLow) {
-          obHigh = Number(c.high.toFixed(5));
-        }
+        const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'BUY', zoneBoundaryMode, minZoneHeight);
 
         // Upward institutional displacement check:
         let displacementIdx = -1;
@@ -578,7 +581,8 @@ export function identifyCandidateZones(
                   `Displacement: +${maxDisplacement.toFixed(4)}`
                 ],
                 reasoning: `Institutional Demand Zone / Bullish Order Block [${obLow} - ${obHigh}] confirmed with structural displacement.${hasStructuralBreak ? ' (BOS / Swing High Broken)' : ''}${isOriginLow ? ' [Origin Swing Low]' : ''}`,
-                candleIndex: i
+                candleIndex: i,
+                zoneBoundaryMode
               });
             }
           }
@@ -602,14 +606,7 @@ export function identifyCandidateZones(
       const qualifiesSupply = isUpCandle || isOriginHigh || isUpperWickRejection;
 
       if (qualifiesSupply && zoneHeight >= minZoneHeight) {
-        const obHigh = Number(c.high.toFixed(5));
-        let obLow = Number(Math.min(c.open, c.close).toFixed(5));
-        if (obHigh - obLow < minZoneHeight) {
-          obLow = Number(Math.max(c.low, obHigh - minZoneHeight).toFixed(5));
-        }
-        if (obHigh <= obLow) {
-          obLow = Number(c.low.toFixed(5));
-        }
+        const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'SELL', zoneBoundaryMode, minZoneHeight);
 
         // Downward institutional displacement check:
         let displacementIdx = -1;
@@ -726,7 +723,8 @@ export function identifyCandidateZones(
                   `Displacement: -${maxDisplacement.toFixed(4)}`
                 ],
                 reasoning: `Institutional Supply Zone / Bearish Order Block [${obLow} - ${obHigh}] confirmed with structural displacement.${hasStructuralBreak ? ' (BOS / Swing Low Broken)' : ''}${isOriginHigh ? ' [Origin Swing High]' : ''}`,
-                candleIndex: i
+                candleIndex: i,
+                zoneBoundaryMode
               });
             }
           }
@@ -912,12 +910,20 @@ export function identifyCandidateZones(
     }
   }
 
+  const getZoneTier = (type: ZoneType): number => {
+    if (type === 'BULLISH_ORDER_BLOCK' || type === 'BEARISH_ORDER_BLOCK') return 3;
+    if (type === 'BULLISH_FVG' || type === 'BEARISH_FVG') return 2;
+    if (type === 'SWING_LOW_LIQUIDITY' || type === 'SWING_HIGH_LIQUIDITY') return 1;
+    return 0;
+  };
+
   // Deduplicate overlapping candidate zones:
   // Multiple adjacent candles in a single swing must NOT flood candidate list with duplicate levels.
-  // Merge overlapping candidates and preserve the true structural peak (SELL) or valley (BUY).
+  // Merge overlapping candidates, preferring primary institutional structures (OB / FVG) over padded S/R bands,
+  // and preserving the true structural peak (SELL) or valley (BUY) within the same priority tier.
   const distinctCandidates: MarkedZone[] = [];
   for (const candidate of filteredCandidates) {
-    const overlappingIdx = distinctCandidates.findIndex(existing => 
+    const overlappingIdx = distinctCandidates.findIndex(existing =>
       existing.direction === candidate.direction &&
       Math.max(existing.low, candidate.low) <= Math.min(existing.high, candidate.high)
     );
@@ -926,6 +932,15 @@ export function identifyCandidateZones(
       distinctCandidates.push(candidate);
     } else {
       const existing = distinctCandidates[overlappingIdx];
+      const existingTier = getZoneTier(existing.type);
+      const candidateTier = getZoneTier(candidate.type);
+      if (candidateTier < existingTier) {
+        continue;
+      }
+      if (candidateTier > existingTier) {
+        distinctCandidates[overlappingIdx] = candidate;
+        continue;
+      }
       if (candidate.direction === 'SELL') {
         // For supply, retain the candidate with the higher structural peak (or higher strength)
         if (candidate.high > existing.high || (candidate.high === existing.high && candidate.strength > existing.strength)) {
@@ -975,9 +990,10 @@ export function identifyMarkedZone(
   marketStructure: MarketStructure,
   compiledStrategy?: CompilerOutput | null,
   currentPrice?: number,
-  rejectedZones?: RejectedZoneRecord[]
+  rejectedZones?: RejectedZoneRecord[],
+  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
 ): MarkedZone | null {
-  const candidates = identifyCandidateZones(candles, marketStructure, compiledStrategy, currentPrice, rejectedZones);
+  const candidates = identifyCandidateZones(candles, marketStructure, compiledStrategy, currentPrice, rejectedZones, options);
   return candidates[0] || null;
 }
 

@@ -1,4 +1,9 @@
 import { Candle } from '../strategy-engine.js';
+import {
+  computeOrderBlockBounds,
+  normalizeZoneBoundaryMode,
+  ZoneBoundaryMode
+} from '../zone-settings.js';
 import { computeInstrumentBuffer, detectFractalSwings } from './primitives.js';
 import {
   ConceptExecutionContext,
@@ -20,6 +25,7 @@ export interface OrderBlockDetectionOptions {
   chochList?: any[];
   enforceUnmitigated?: boolean;
   lookbackBars?: number;
+  zoneBoundaryMode?: ZoneBoundaryMode;
 }
 
 /**
@@ -57,6 +63,7 @@ export function detectOrderBlocks(
   const chochList = options.chochList || [];
   const enforceUnmitigated = options.enforceUnmitigated !== false;
   const lookbackBars = options.lookbackBars || 120;
+  const zoneBoundaryMode = normalizeZoneBoundaryMode(options.zoneBoundaryMode);
 
   const minZoneHeight = Math.max(atr * 0.04, 0.00001);
   const detected: DetectedOrderBlock[] = [];
@@ -84,12 +91,7 @@ export function detectOrderBlocks(
     const isLowerWickRejection = zoneHeight > 0 && (Math.min(c.open, c.close) - c.low) / zoneHeight >= 0.25;
 
     if (isDownCandle || isOriginLow || isLowerWickRejection) {
-      const obLow = Number(c.low.toFixed(5));
-      let obHigh = Number(Math.max(c.open, c.close).toFixed(5));
-      if (obHigh - obLow < minZoneHeight) {
-        obHigh = Number(Math.min(c.high, obLow + minZoneHeight).toFixed(5));
-      }
-      if (obHigh <= obLow) obHigh = Number(c.high.toFixed(5));
+      const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'BUY', zoneBoundaryMode, minZoneHeight);
 
       let displacementIdx = -1;
       let hasStructuralBreak = false;
@@ -211,12 +213,7 @@ export function detectOrderBlocks(
     const isUpperWickRejection = zoneHeight > 0 && (c.high - Math.max(c.open, c.close)) / zoneHeight >= 0.25;
 
     if (isUpCandle || isOriginHigh || isUpperWickRejection) {
-      const obHigh = Number(c.high.toFixed(5));
-      let obLow = Number(Math.min(c.open, c.close).toFixed(5));
-      if (obHigh - obLow < minZoneHeight) {
-        obLow = Number(Math.max(c.low, obHigh - minZoneHeight).toFixed(5));
-      }
-      if (obHigh <= obLow) obLow = Number(c.low.toFixed(5));
+      const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'SELL', zoneBoundaryMode, minZoneHeight);
 
       let displacementIdx = -1;
       let hasStructuralBreak = false;
@@ -335,6 +332,10 @@ function runOrderBlockConcept(
   const enforceUnmitigated =
     moduleId === 'unmitigated_zone' || ctx.compiledRules.unmitigated_zone !== false;
 
+  const zoneBoundaryMode = normalizeZoneBoundaryMode(
+    ctx.marketStructure?.zoneBoundaryMode ?? ctx.moduleSpec?.params?.zoneBoundaryMode
+  );
+
   // Reuse already detected OBs in the same blueprint execution pass when sibling OB-family modules run
   let allObs: DetectedOrderBlock[] = ctx.marketStructure._detectedOrderBlocks;
   if (!Array.isArray(allObs)) {
@@ -347,7 +348,8 @@ function runOrderBlockConcept(
       fairValueGaps: ctx.marketStructure.fairValueGaps || [],
       bosList: ctx.marketStructure.BOS || [],
       chochList: ctx.marketStructure.CHOCH || [],
-      enforceUnmitigated
+      enforceUnmitigated,
+      zoneBoundaryMode
     });
     ctx.marketStructure._detectedOrderBlocks = allObs;
   }

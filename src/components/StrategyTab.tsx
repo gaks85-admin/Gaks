@@ -8,6 +8,11 @@ import {
   sanitizeSpreadSymbolKey,
   tryGetSpreadUnitSpec
 } from '../lib/spread-units';
+import {
+  DEFAULT_ZONE_BOUNDARY_MODE,
+  ZONE_BOUNDARY_MODE_OPTIONS,
+  ZoneBoundaryMode
+} from '../lib/zone-settings';
 import ProfitGoalOptimizer from './ProfitGoalOptimizer';
 
 export interface StrategyTabProps {
@@ -90,6 +95,8 @@ export interface StrategyTabProps {
   setMaxSpreadPips: (val: string) => void;
   symbolSpreadLimits: Record<string, number>;
   setSymbolSpreadLimits: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+  zoneBoundaryMode?: ZoneBoundaryMode;
+  setZoneBoundaryMode?: (val: ZoneBoundaryMode) => void;
   preferredSessions: string[];
   toggleSession: (session: string) => void;
   preferredTimeframes: string[];
@@ -182,6 +189,8 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   setMaxSpreadPips,
   symbolSpreadLimits,
   setSymbolSpreadLimits,
+  zoneBoundaryMode = DEFAULT_ZONE_BOUNDARY_MODE,
+  setZoneBoundaryMode,
   preferredSessions,
   toggleSession,
   preferredTimeframes,
@@ -1092,6 +1101,40 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                       </div>
                     </div>
                   )}
+                </div>
+              </div>
+
+              {/* Zone Boundary Calculation Mode */}
+              <div className="space-y-2.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <label className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                    Zone Boundary Calculation
+                  </label>
+                  <span className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                    {zoneBoundaryMode === 'FULL_CANDLE' ? 'Full Candle (High–Low)' : 'Body to Extreme Wick'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {ZONE_BOUNDARY_MODE_OPTIONS.map((opt) => {
+                    const isSelected = zoneBoundaryMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setZoneBoundaryMode?.(opt.value)}
+                        className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? 'bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-950 dark:border-zinc-100 shadow-sm'
+                            : 'bg-white dark:bg-zinc-950/40 border-zinc-200 dark:border-zinc-900 text-zinc-600 dark:text-zinc-400 hover:border-zinc-400 dark:hover:border-zinc-800'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{opt.label}</div>
+                        <p className={`text-[10px] mt-1 leading-relaxed ${isSelected ? 'text-zinc-300 dark:text-zinc-600' : 'text-zinc-500'}`}>
+                          {opt.description}
+                        </p>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

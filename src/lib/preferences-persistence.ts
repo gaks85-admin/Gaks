@@ -1,4 +1,9 @@
 import { encodeAccountTypeWithSpread } from './spread-units.js';
+import {
+  encodeAccountTypeWithZoneMode,
+  normalizeZoneBoundaryMode,
+  ZoneBoundaryMode
+} from './zone-settings.js';
 
 export interface SpreadPayloadValues {
   high_spread_protection_enabled: boolean;
@@ -10,6 +15,7 @@ export interface SaveTradingPreferencesParams {
   userId: string;
   payload: Record<string, any>;
   spreadSettings?: SpreadPayloadValues;
+  zoneBoundaryMode?: ZoneBoundaryMode;
 }
 
 export interface SaveTradingPreferencesResult {
@@ -25,7 +31,8 @@ const OPTIONAL_PREFERENCE_COLUMNS = [
   'high_spread_protection_enabled',
   'max_spread_pips',
   'symbol_spread_limits',
-  'max_daily_loss'
+  'max_daily_loss',
+  'zone_boundary_mode'
 ] as const;
 
 export function isMissingSpreadColumnsError(err: any): boolean {
@@ -166,6 +173,19 @@ export async function saveTradingPreferencesRemote(
     fullPayload.symbol_spread_limits = spreadSettings.symbol_spread_limits;
   }
 
+  const effectiveZoneMode = params.zoneBoundaryMode ?? (
+    typeof fullPayload.zone_boundary_mode === 'string' && fullPayload.zone_boundary_mode.trim()
+      ? normalizeZoneBoundaryMode(fullPayload.zone_boundary_mode)
+      : undefined
+  );
+  if (effectiveZoneMode) {
+    fullPayload.account_type = encodeAccountTypeWithZoneMode(
+      fullPayload.account_type || 'personal',
+      effectiveZoneMode
+    );
+    fullPayload.zone_boundary_mode = effectiveZoneMode;
+  }
+
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const { data, error } = await executeUpsertWithConfirmation(supabaseClient, fullPayload);
@@ -191,6 +211,7 @@ export async function saveTradingPreferencesRemote(
         delete corePayload.max_spread_pips;
         delete corePayload.symbol_spread_limits;
         delete corePayload.max_daily_loss;
+        delete corePayload.zone_boundary_mode;
 
         const fallbackRes = await executeUpsertWithConfirmation(supabaseClient, corePayload);
         if (!fallbackRes.error) {
