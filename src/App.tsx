@@ -1035,7 +1035,11 @@ export default function App() {
         
         const hasUpdates = prevWatchlist.some(item => {
           const live = liveRates.find(r => normalizeSymbol(r.symbol) === normalizeSymbol(item.symbol));
-          return live && (live.price !== item.price || live.change !== item.change);
+          return live && (
+            live.price !== item.price ||
+            live.change !== item.change ||
+            (Array.isArray(live.candles) && live.candles.length !== (item.candles?.length || 0))
+          );
         });
 
         if (!hasUpdates) return prevWatchlist;
@@ -1048,6 +1052,8 @@ export default function App() {
               price: live.price,
               change: live.change,
               direction: live.change > 0 ? 'Bullish' : live.change < 0 ? 'Bearish' : 'Neutral',
+              history: live.history?.length ? live.history : item.history,
+              candles: Array.isArray(live.candles) && live.candles.length > 0 ? live.candles : item.candles,
               status: live.status
             };
           }
@@ -2563,6 +2569,7 @@ export default function App() {
       confidence: 0,
       direction: live ? (live.change > 0 ? 'Bullish' : live.change < 0 ? 'Bearish' : 'Neutral') : 'Neutral',
       history: live ? live.history : [],
+      candles: live?.candles,
       timeframe: timeframeToWatch,
       status: live ? 'active' : 'unavailable'
     };
@@ -3305,6 +3312,7 @@ export default function App() {
               onResolveTrade={handleResolveTrade}
               isResolvingTrade={isResolvingTrade}
               userId={session?.user?.id}
+              accessToken={session?.access_token}
             />
           )}
 

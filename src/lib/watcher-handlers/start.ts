@@ -9,7 +9,7 @@ import { toCanonicalSymbol, toDisplaySymbol } from '../market-data-gateway.js';
 import { compileStrategy } from '../strategy-compiler.js';
 import { extractMarketStructure } from '../market-structure-engine.js';
 import { resolveHigherTimeframeTrend } from '../htf-trend-engine.js';
-import { identifyMarkedZone } from '../zone-engine.js';
+import { identifyMarkedZone, identifySupplyAndDemandZones, attachZoneDiscoveryContext } from '../zone-engine.js';
 import { redactSecretsInText, sanitizeErrorMessage, sanitizeObjectForLog } from '../secret-sanitizer.js';
 import {
   formatSpreadNumber,
@@ -768,24 +768,26 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         const latestCandle = candlesRes.candles[candlesRes.candles.length - 1];
         const activePrice = latestCandle?.close || 0;
 
-        const markedZone = identifyMarkedZone(candlesRes.candles, marketStructure, compiledStrategy, activePrice, undefined, { zoneBoundaryMode });
+        const zoneDiscovery = identifySupplyAndDemandZones(candlesRes.candles, marketStructure, compiledStrategy, activePrice, undefined, { zoneBoundaryMode });
+        const markedZone = zoneDiscovery.primaryZone;
         if (markedZone) {
           markedZone.status = 'WAITING_FOR_TAP';
-          initialZoneData = markedZone;
+          const enrichedZone = attachZoneDiscoveryContext(markedZone, zoneDiscovery);
+          initialZoneData = enrichedZone;
 
           await supabase.from("watchers").update({
-            zone_data: markedZone,
+            zone_data: enrichedZone,
             zone_status: 'WAITING_FOR_TAP',
-            zone_high: markedZone.high,
-            zone_low: markedZone.low,
-            zone_type: markedZone.type,
-            zone_invalidation_level: markedZone.invalidationLevel,
+            zone_high: enrichedZone.high,
+            zone_low: enrichedZone.low,
+            zone_type: enrichedZone.type,
+            zone_invalidation_level: enrichedZone.invalidationLevel,
             zone_marked_at: new Date().toISOString(),
             updated_at: nowString
           }).eq("id", savedWatcherRow.id);
 
-          initialTrendNotice = `\n\n*HTF Trend:* ${htfTrendResult.timeframe} ${htfTrendResult.trend}\n*Marked Zone:* ${markedZone.type} [${markedZone.low} - ${markedZone.high}] (${markedZone.direction})\n*Status:* WAITING FOR RETEST 🎯 (Price: ${activePrice})`;
-          console.log(`[Watcher Activation Zone Markout] Watcher ID ${savedWatcherRow.id}: Immediately marked ${markedZone.type} [${markedZone.low} - ${markedZone.high}] (${markedZone.direction})`);
+          initialTrendNotice = `\n\n*HTF Trend:* ${htfTrendResult.timeframe} ${htfTrendResult.trend}\n*Marked Zone:* ${enrichedZone.type} [${enrichedZone.low} - ${enrichedZone.high}] (${enrichedZone.direction})\n*Status:* WAITING FOR RETEST 🎯 (Price: ${activePrice})`;
+          console.log(`[Watcher Activation Zone Markout] Watcher ID ${savedWatcherRow.id}: Immediately marked ${enrichedZone.type} [${enrichedZone.low} - ${enrichedZone.high}] (${enrichedZone.direction}) with ${zoneDiscovery.allZones.length} Supply/Demand zone(s).`);
         } else {
           if (htfTrendResult.trend === 'SIDEWAYS' || htfTrendResult.allowedDirection === 'NONE') {
             initialTrendNotice = `\n\n*HTF Trend:* ${htfTrendResult.timeframe} SIDEWAYS / Consolidation\n*Status:* Active. Scanning for structural Supply & Demand POI/Zone formation.`;

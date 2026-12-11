@@ -5,6 +5,9 @@ import watcherResolveTradeHandler from '../src/lib/watcher-handlers/resolve-trad
 import watcherReplayHandler from '../src/lib/watcher-handlers/replay.js';
 import watcherSpreadSettingsHandler from '../src/lib/watcher-handlers/spread-settings.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
+import { getSupabase } from '../lib/supabase-server.js';
+import { defaultMarketDataService } from '../src/lib/market-data-service.js';
+import { toCanonicalSymbol } from '../src/lib/market-data-gateway.js';
 
 export default async function handler(req: any, res: any) {
   // CORS configuration - MUST be first to prevent "Failed to fetch" on preflight
@@ -38,6 +41,44 @@ export default async function handler(req: any, res: any) {
   }
   if (urlPath.includes('/spread-settings')) {
     return watcherSpreadSettingsHandler(req, res);
+  }
+  if (urlPath.includes('/candles')) {
+    try {
+      const authHeader = String(req.headers?.authorization || '');
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      const supabase = getSupabase();
+      const { data: userRes, error: authErr } = await supabase.auth.getUser(token);
+      if (authErr || !userRes?.user) {
+        return res.status(401).json({ success: false, error: 'Invalid session token.' });
+      }
+      const rawPair = String(req.query?.pair || req.query?.symbol || '').trim();
+      const timeframe = String(req.query?.timeframe || req.query?.tf || 'H1').trim().toUpperCase();
+      const limit = Math.min(160, Math.max(40, Number(req.query?.limit || 100)));
+      if (!rawPair) {
+        return res.status(400).json({ success: false, error: 'pair query parameter is required.' });
+      }
+      const canonical = toCanonicalSymbol(rawPair);
+      const mdRes = await defaultMarketDataService.getMarketData({
+        symbol: canonical,
+        timeframe,
+        requiredCount: limit,
+        userId: userRes.user.id,
+        purpose: 'watcher_chart_candles'
+      });
+      return res.status(200).json({
+        success: mdRes.isValid,
+        pair: canonical,
+        timeframe,
+        source: mdRes.fromCache ? 'cache' : 'twelvedata',
+        candles: Array.isArray(mdRes.candles) ? mdRes.candles.slice(-limit) : [],
+        ...(mdRes.reason ? { reason: mdRes.reason } : {})
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+    }
   }
   if (urlPath.includes('/test-rule-consistency')) {
     try {

@@ -28,11 +28,69 @@ export interface OrderBlockDetectionOptions {
   zoneBoundaryMode?: ZoneBoundaryMode;
 }
 
+function detectConsolidationBase(
+  sortedCandles: Candle[],
+  originIdx: number,
+  atr: number
+): { isBase: boolean; baseCount: number; baseStartTimestamp?: string | number } {
+  if (originIdx <= 0) return { isBase: false, baseCount: 1 };
+  const originCandle = sortedCandles[originIdx];
+  const originRange = Math.max(0.00001, Number(originCandle.high) - Number(originCandle.low));
+  if (originRange > atr * 1.45) {
+    return { isBase: false, baseCount: 1 };
+  }
+
+  let baseCount = 1;
+  let baseHigh = Number(originCandle.high);
+  let baseLow = Number(originCandle.low);
+  let startIdx = originIdx;
+
+  let hasOppositeOrSmallBody = Math.abs(Number(originCandle.close) - Number(originCandle.open)) <= atr * 0.35;
+  let allSameDirection = true;
+  const originBullish = Number(originCandle.close) >= Number(originCandle.open);
+
+  for (let b = originIdx - 1; b >= Math.max(0, originIdx - 4); b--) {
+    const bc = sortedCandles[b];
+    const bRange = Math.max(0.00001, Number(bc.high) - Number(bc.low));
+    const bBody = Math.abs(Number(bc.close) - Number(bc.open));
+    const bBullish = Number(bc.close) >= Number(bc.open);
+    const nextHigh = Math.max(baseHigh, Number(bc.high));
+    const nextLow = Math.min(baseLow, Number(bc.low));
+    const overlapsCluster = Number(bc.high) >= baseLow - atr * 0.15 && Number(bc.low) <= baseHigh + atr * 0.15;
+    if (bRange <= atr * 1.25 && overlapsCluster && nextHigh - nextLow <= atr * 1.85) {
+      baseHigh = nextHigh;
+      baseLow = nextLow;
+      baseCount++;
+      startIdx = b;
+      if (bBody <= atr * 0.35 || bBullish !== originBullish) {
+        hasOppositeOrSmallBody = true;
+      }
+      if (bBullish !== originBullish) {
+        allSameDirection = false;
+      }
+    } else {
+      break;
+    }
+  }
+
+  const netDrift = Math.abs(Number(originCandle.close) - Number(sortedCandles[startIdx].open));
+  const clusterRange = Math.max(0.00001, baseHigh - baseLow);
+  const isGenuineSidewaysBase =
+    baseCount >= 2 &&
+    (hasOppositeOrSmallBody || !allSameDirection || netDrift <= Math.max(atr * 0.55, clusterRange * 0.55));
+
+  return {
+    isBase: isGenuineSidewaysBase,
+    baseCount,
+    baseStartTimestamp: sortedCandles[startIdx]?.timestamp
+  };
+}
+
 /**
- * Pure mathematical Order Block detector:
- * Scans recent institutional origin candles that triggered decisive ATR-scaled displacement
- * (and/or structural break / FVG creation), checks invalidation and mitigation taps,
- * and ranks surviving unmitigated demand/supply zones.
+ * Pure mathematical Supply & Demand / Order Block detector:
+ * Scans recent institutional origin candles & consolidation bases that triggered decisive
+ * ATR-scaled displacement, BOS/CHOCH structural breaks, or trend continuation legs,
+ * checks invalidation and mitigation taps, and ranks surviving unmitigated supply/demand zones.
  */
 export function detectOrderBlocks(
   sortedCandles: Candle[],
@@ -62,7 +120,7 @@ export function detectOrderBlocks(
   const bosList = options.bosList || [];
   const chochList = options.chochList || [];
   const enforceUnmitigated = options.enforceUnmitigated !== false;
-  const lookbackBars = options.lookbackBars || 120;
+  const lookbackBars = options.lookbackBars || 160;
   const zoneBoundaryMode = normalizeZoneBoundaryMode(options.zoneBoundaryMode);
 
   const minZoneHeight = Math.max(atr * 0.04, 0.00001);
@@ -89,17 +147,33 @@ export function detectOrderBlocks(
     }
     const isOriginLow = isSwingLow || isLocalValley;
     const isLowerWickRejection = zoneHeight > 0 && (Math.min(c.open, c.close) - c.low) / zoneHeight >= 0.25;
+    const baseInfo = detectConsolidationBase(sortedCandles, i, atr);
 
-    if (isDownCandle || isOriginLow || isLowerWickRejection) {
+    // Continuation context: prior bullish impulse / higher structure before candle i pullback
+    let priorLowestLow = Number(c.low);
+    for (let p = Math.max(0, i - 16); p < i; p++) {
+      if (Number(sortedCandles[p].low) < priorLowestLow) priorLowestLow = Number(sortedCandles[p].low);
+    }
+    const priorBullishLeg = Number(c.low) - priorLowestLow >= atr * 0.75;
+    const hasPriorBullBos = bosList.some((b: any) => b.type === 'BULLISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25));
+
+    if (isDownCandle || isOriginLow || isLowerWickRejection || baseInfo.isBase) {
       const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'BUY', zoneBoundaryMode, minZoneHeight);
+      const invalidation = Number((obLow - buffer).toFixed(5));
 
       let displacementIdx = -1;
       let hasStructuralBreak = false;
+      let causedBos = false;
+      let causedChoch = false;
       let highestHigh = obHigh;
       const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
+      const dispLimit = Math.min(sortedCandles.length, i + 24);
 
-      for (let d = i + 1; d < Math.min(sortedCandles.length, i + 15); d++) {
+      for (let d = i + 1; d < dispLimit; d++) {
         const dc = sortedCandles[d];
+        if (dc.close < invalidation) {
+          break;
+        }
         if (dc.high > highestHigh) highestHigh = dc.high;
         const dispExpansion = dc.close - obHigh;
         const dispBody = dc.close - dc.open;
@@ -110,22 +184,25 @@ export function detectOrderBlocks(
         const brokeSwingHigh = swingHighs.some(
           (sh: any) => sh.index < d && sh.index >= Math.max(0, i - 30) && dc.close > sh.price
         );
-        const hasBosOrChoch =
-          bosList.some((b: any) => b.type === 'BULLISH_BOS' && b.candleIndex >= i && b.candleIndex <= d) ||
-          chochList.some((ch: any) => ch.type === 'BULLISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d);
+        const matchBos = bosList.some((b: any) => b.type === 'BULLISH_BOS' && b.candleIndex >= i && b.candleIndex <= d);
+        const matchChoch = chochList.some((ch: any) => ch.type === 'BULLISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d);
         const createdFvg = fvgs.some(
           (f: any) => f.type === 'BULLISH_FVG' && f.candleIndex >= i && f.candleIndex <= d
         );
 
-        if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingHigh || hasBosOrChoch || createdFvg)) {
+        if (matchBos || brokeSwingHigh) causedBos = true;
+        if (matchChoch) causedChoch = true;
+
+        if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingHigh || matchBos || matchChoch || createdFvg)) {
           displacementIdx = d;
-          hasStructuralBreak = brokeSwingHigh || hasBosOrChoch || createdFvg;
-        } else if (brokeSwingHigh || hasBosOrChoch || createdFvg) {
+          hasStructuralBreak = brokeSwingHigh || matchBos || matchChoch || createdFvg;
+        } else if (brokeSwingHigh || matchBos || matchChoch || createdFvg) {
           hasStructuralBreak = true;
         }
       }
 
-      for (let d = Math.min(sortedCandles.length, i + 15); d < sortedCandles.length; d++) {
+      for (let d = dispLimit; d < sortedCandles.length; d++) {
+        if (sortedCandles[d].close < invalidation) break;
         if (sortedCandles[d].high > highestHigh) highestHigh = sortedCandles[d].high;
       }
 
@@ -139,7 +216,6 @@ export function detectOrderBlocks(
         : maxDisplacement >= Math.max(atr * 0.85, zoneRange * 1.15);
 
       if (displacementIdx !== -1 && hasMeaningfulDeparture) {
-        const invalidation = Number((obLow - buffer).toFixed(5));
         let isInvalidated = false;
         let tapCount = 0;
         let priorTapCount = 0;
@@ -154,6 +230,18 @@ export function detectOrderBlocks(
           }
         }
         const isMitigated = priorTapCount >= 2 || tapCount >= 3;
+        const isContinuation = !isOriginLow && (priorBullishLeg || hasPriorBullishLegWithBos(hasPriorBullBos, causedBos));
+        const zoneSubType: DetectedOrderBlock['zoneSubType'] = causedChoch
+          ? 'CHOCH_ORIGIN'
+          : causedBos
+          ? 'BOS_ORIGIN'
+          : isOriginLow
+          ? 'REVERSAL_ORIGIN'
+          : isContinuation
+          ? 'CONTINUATION'
+          : baseInfo.isBase
+          ? 'CONSOLIDATION_BASE'
+          : 'REVERSAL_ORIGIN';
 
         if (!isInvalidated && (!enforceUnmitigated || !isMitigated) && activePrice >= obLow - buffer * 0.5) {
           const isTappedNow =
@@ -161,8 +249,8 @@ export function detectOrderBlocks(
             (latestCandle.low <= obHigh && latestCandle.close >= invalidation);
           const displacementAtrRatio = maxDisplacement / Math.max(0.0001, atr);
           const displacementScore = Math.min(35, Math.round(displacementAtrRatio * 8));
-          const originBonus = isOriginLow ? 30 : 0;
-          const structuralBonus = hasStructuralBreak ? 20 : 0;
+          const originBonus = isOriginLow ? 30 : (isContinuation ? 22 : (baseInfo.isBase ? 20 : 0));
+          const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
           const freshnessBonus = tapCount === 0 ? 15 : 10;
           const distanceInAtr = Math.abs(activePrice - obHigh) / Math.max(0.0001, atr);
           const proximityScore = Math.max(0, 15 - distanceInAtr);
@@ -186,11 +274,20 @@ export function detectOrderBlocks(
             isTappedNow,
             strength,
             timestamp: c.timestamp,
+            zoneCategory: 'SUPPLY_DEMAND',
+            zoneSubType,
+            causedBos,
+            causedChoch,
+            isContinuation,
+            isFresh: tapCount === 0,
+            originBaseCount: baseInfo.baseCount,
+            originBaseStartTimestamp: baseInfo.baseStartTimestamp,
             evidence: [
-              `Bullish OB [${obLow} - ${obHigh}]`,
+              `Demand Zone [${obLow} - ${obHigh}] (${zoneSubType})`,
               `Displacement +${displacementAtrRatio.toFixed(2)} ATR`,
-              hasStructuralBreak ? 'Confirmed BOS/Swing Break' : 'Impulsive Departure',
-              isMitigated ? `Mitigated (${tapCount} taps)` : `Unmitigated (${tapCount} taps)`
+              causedChoch ? 'Confirmed Bullish CHOCH Origin' : causedBos ? 'Confirmed Bullish BOS Origin' : (isContinuation ? 'Bullish Trend Continuation Demand' : 'Impulsive Departure'),
+              baseInfo.isBase ? `Consolidation Base (${baseInfo.baseCount} candles)` : 'Single Origin Candle',
+              isMitigated ? `Mitigated (${tapCount} taps)` : `Fresh/Unmitigated (${tapCount} taps)`
             ]
           });
         }
@@ -212,16 +309,30 @@ export function detectOrderBlocks(
     const isOriginHigh = isSwingHigh || isLocalPeak;
     const isUpperWickRejection = zoneHeight > 0 && (c.high - Math.max(c.open, c.close)) / zoneHeight >= 0.25;
 
-    if (isUpCandle || isOriginHigh || isUpperWickRejection) {
+    let priorHighestHigh = Number(c.high);
+    for (let p = Math.max(0, i - 16); p < i; p++) {
+      if (Number(sortedCandles[p].high) > priorHighestHigh) priorHighestHigh = Number(sortedCandles[p].high);
+    }
+    const priorBearishLeg = priorHighestHigh - Number(c.high) >= atr * 0.75;
+    const hasPriorBearBos = bosList.some((b: any) => b.type === 'BEARISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25));
+
+    if (isUpCandle || isOriginHigh || isUpperWickRejection || baseInfo.isBase) {
       const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'SELL', zoneBoundaryMode, minZoneHeight);
+      const invalidation = Number((obHigh + buffer).toFixed(5));
 
       let displacementIdx = -1;
       let hasStructuralBreak = false;
+      let causedBos = false;
+      let causedChoch = false;
       let lowestLow = obLow;
       const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
+      const dispLimit = Math.min(sortedCandles.length, i + 24);
 
-      for (let d = i + 1; d < Math.min(sortedCandles.length, i + 15); d++) {
+      for (let d = i + 1; d < dispLimit; d++) {
         const dc = sortedCandles[d];
+        if (dc.close > invalidation) {
+          break;
+        }
         if (dc.low < lowestLow) lowestLow = dc.low;
         const dispExpansion = obLow - dc.close;
         const dispBody = dc.open - dc.close;
@@ -232,22 +343,25 @@ export function detectOrderBlocks(
         const brokeSwingLow = swingLows.some(
           (sl: any) => sl.index < d && sl.index >= Math.max(0, i - 30) && dc.close < sl.price
         );
-        const hasBosOrChoch =
-          bosList.some((b: any) => b.type === 'BEARISH_BOS' && b.candleIndex >= i && b.candleIndex <= d) ||
-          chochList.some((ch: any) => ch.type === 'BEARISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d);
+        const matchBos = bosList.some((b: any) => b.type === 'BEARISH_BOS' && b.candleIndex >= i && b.candleIndex <= d);
+        const matchChoch = chochList.some((ch: any) => ch.type === 'BEARISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d);
         const createdFvg = fvgs.some(
           (f: any) => f.type === 'BEARISH_FVG' && f.candleIndex >= i && f.candleIndex <= d
         );
 
-        if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingLow || hasBosOrChoch || createdFvg)) {
+        if (matchBos || brokeSwingLow) causedBos = true;
+        if (matchChoch) causedChoch = true;
+
+        if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingLow || matchBos || matchChoch || createdFvg)) {
           displacementIdx = d;
-          hasStructuralBreak = brokeSwingLow || hasBosOrChoch || createdFvg;
-        } else if (brokeSwingLow || hasBosOrChoch || createdFvg) {
+          hasStructuralBreak = brokeSwingLow || matchBos || matchChoch || createdFvg;
+        } else if (brokeSwingLow || matchBos || matchChoch || createdFvg) {
           hasStructuralBreak = true;
         }
       }
 
-      for (let d = Math.min(sortedCandles.length, i + 15); d < sortedCandles.length; d++) {
+      for (let d = dispLimit; d < sortedCandles.length; d++) {
+        if (sortedCandles[d].close > invalidation) break;
         if (sortedCandles[d].low < lowestLow) lowestLow = sortedCandles[d].low;
       }
 
@@ -261,7 +375,6 @@ export function detectOrderBlocks(
         : maxDisplacement >= Math.max(atr * 0.85, zoneRange * 1.15);
 
       if (displacementIdx !== -1 && hasMeaningfulDeparture) {
-        const invalidation = Number((obHigh + buffer).toFixed(5));
         let isInvalidated = false;
         let tapCount = 0;
         let priorTapCount = 0;
@@ -276,6 +389,18 @@ export function detectOrderBlocks(
           }
         }
         const isMitigated = priorTapCount >= 2 || tapCount >= 3;
+        const isContinuation = !isOriginHigh && (priorBearishLeg || hasPriorBearBos);
+        const zoneSubType: DetectedOrderBlock['zoneSubType'] = causedChoch
+          ? 'CHOCH_ORIGIN'
+          : causedBos
+          ? 'BOS_ORIGIN'
+          : isOriginHigh
+          ? 'REVERSAL_ORIGIN'
+          : isContinuation
+          ? 'CONTINUATION'
+          : baseInfo.isBase
+          ? 'CONSOLIDATION_BASE'
+          : 'REVERSAL_ORIGIN';
 
         if (!isInvalidated && (!enforceUnmitigated || !isMitigated) && activePrice <= obHigh + buffer * 0.5) {
           const isTappedNow =
@@ -283,8 +408,8 @@ export function detectOrderBlocks(
             (latestCandle.high >= obLow && latestCandle.close <= invalidation);
           const displacementAtrRatio = maxDisplacement / Math.max(0.0001, atr);
           const displacementScore = Math.min(35, Math.round(displacementAtrRatio * 8));
-          const originBonus = isOriginHigh ? 30 : 0;
-          const structuralBonus = hasStructuralBreak ? 20 : 0;
+          const originBonus = isOriginHigh ? 30 : (isContinuation ? 22 : (baseInfo.isBase ? 20 : 0));
+          const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
           const freshnessBonus = tapCount === 0 ? 15 : 10;
           const distanceInAtr = Math.abs(obLow - activePrice) / Math.max(0.0001, atr);
           const proximityScore = Math.max(0, 15 - distanceInAtr);
@@ -308,11 +433,20 @@ export function detectOrderBlocks(
             isTappedNow,
             strength,
             timestamp: c.timestamp,
+            zoneCategory: 'SUPPLY_DEMAND',
+            zoneSubType,
+            causedBos,
+            causedChoch,
+            isContinuation,
+            isFresh: tapCount === 0,
+            originBaseCount: baseInfo.baseCount,
+            originBaseStartTimestamp: baseInfo.baseStartTimestamp,
             evidence: [
-              `Bearish OB [${obLow} - ${obHigh}]`,
+              `Supply Zone [${obLow} - ${obHigh}] (${zoneSubType})`,
               `Displacement -${displacementAtrRatio.toFixed(2)} ATR`,
-              hasStructuralBreak ? 'Confirmed BOS/Swing Break' : 'Impulsive Departure',
-              isMitigated ? `Mitigated (${tapCount} taps)` : `Unmitigated (${tapCount} taps)`
+              causedChoch ? 'Confirmed Bearish CHOCH Origin' : causedBos ? 'Confirmed Bearish BOS Origin' : (isContinuation ? 'Bearish Trend Continuation Supply' : 'Impulsive Departure'),
+              baseInfo.isBase ? `Consolidation Base (${baseInfo.baseCount} candles)` : 'Single Origin Candle',
+              isMitigated ? `Mitigated (${tapCount} taps)` : `Fresh/Unmitigated (${tapCount} taps)`
             ]
           });
         }
@@ -321,6 +455,10 @@ export function detectOrderBlocks(
   }
 
   return detected.sort((a, b) => b.strength - a.strength);
+}
+
+function hasPriorBullishLegWithBos(hasPriorBullBos: boolean, causedBos: boolean): boolean {
+  return hasPriorBullBos && causedBos;
 }
 
 function runOrderBlockConcept(

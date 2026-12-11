@@ -32,6 +32,8 @@ import { diagnoseLossOutcome, LossPostMortem } from "../trade-post-mortem-engine
 import { 
   identifyMarkedZone, 
   identifyCandidateZones,
+  identifySupplyAndDemandZones,
+  attachZoneDiscoveryContext,
   evaluateZoneState, 
   isPriceInOrTappingZone, 
   MarkedZone,
@@ -1132,7 +1134,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     }
 
     const rejectedList = getRejectedZones(watcher.id);
-    const candidateZones = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
+    const zoneDiscovery = identifySupplyAndDemandZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
+    const candidateZones = zoneDiscovery.candidates;
     const topCandidate = candidateZones[0] || null;
 
     let lastZoneEval: ZoneEvaluationResult | null = null;
@@ -1198,7 +1201,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           currentZone = null; // Allows discovering fresh zone below in same cycle
         } else if (!zoneEval.isTapped) {
           // Zone is intact, but price has NOT tapped/retested the zone yet. Wait for retest!
-          currentZone = zoneEval.updatedZone;
+          currentZone = attachZoneDiscoveryContext(zoneEval.updatedZone, zoneDiscovery);
           activeZonesMemoryMap.set(watcher.id, currentZone);
           await supabase.from("watchers").update({
             zone_data: currentZone,
@@ -1232,7 +1235,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           });
         } else {
           // Zone is tapped! Proceed to confirmation analysis in the same scan cycle
-          currentZone = zoneEval.updatedZone;
+          currentZone = attachZoneDiscoveryContext(zoneEval.updatedZone, zoneDiscovery);
           activeZonesMemoryMap.set(watcher.id, currentZone);
           await supabase.from("watchers").update({
             zone_data: currentZone,
@@ -1265,9 +1268,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         });
       }
 
-      const rejectedList = getRejectedZones(watcher.id);
-      const discoveredZone = identifyMarkedZone(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
-      if (discoveredZone) {
+      const rawDiscoveredZone = zoneDiscovery.primaryZone;
+      if (rawDiscoveredZone) {
+        const discoveredZone = attachZoneDiscoveryContext(rawDiscoveredZone, zoneDiscovery);
         const isTappedImmediately = isPriceInOrTappingZone(discoveredZone, latestClosedCandle, activeCurrentPrice);
         if (isTappedImmediately) {
           discoveredZone.status = 'ZONE_TAPPED';
@@ -1467,7 +1470,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     console.log(`[DECISION MODE] ${executionMode}${MARKET_WATCHER_DECISION_MODE_OVERRIDE ? ' (TEMPORARY OVERRIDE)' : ''}`);
 
     // Deterministic Pre-Filtering Gate + Key-Zone Tap Verification
-    const PRE_FILTER_MIN_SCORE = 70;
+    const PRE_FILTER_MIN_SCORE = 75;
     const mandatoryPassed = decisionResult.mandatory_rules_passed !== false;
     const meetsQualityThreshold = (decisionResult.decision_score ?? 0) >= PRE_FILTER_MIN_SCORE;
     const isViableRecommendation = recommendation === 'PASS' || recommendation === 'LIKELY_PASS';
@@ -1968,7 +1971,7 @@ Fallback: NO_TRADE`.trim());
         slValid: Boolean(analysis.stopLoss),
         tpValid: Boolean(analysis.takeProfit),
         rrValid: true,
-        minQualityThreshold: 60,
+        minQualityThreshold: 75,
         historicalProbability: histResult?.historical_probability || 50,
         ruleDetails: decisionResult.rule_details
       });
@@ -1999,7 +2002,7 @@ Fallback: NO_TRADE`.trim());
         });
 
         adaptiveReq = calculateAdaptiveQualityRequirement({
-          baseThreshold: 70,
+          baseThreshold: 75,
           classification: adaptiveResult.classification,
           tier: adaptiveResult.tier,
           expectancyR: adaptiveResult.expectancyR,
@@ -2635,28 +2638,34 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
     }
 
     if (preserveZoneDueToAuthBlock && currentZone) {
-      activeZonesMemoryMap.set(watcher.id, currentZone);
-      console.log(`[PROP FIRM AUTH DEFERRED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Execution blocked (${propFirmGateOutcome?.blockReason || posSizeResult?.rejectionCategory || 'CONFIG_BLOCK'}), preserving valid zone [${currentZone.low} - ${currentZone.high}] for subsequent authorization retry.`);
-    } else if ((analysis.signal === 'NO_TRADE' || (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) && currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED')) {
-      const rejectReason = analysis.reasoning?.join('; ') || 'Manual scan quality control rejected setup';
-      recordRejectedZone(watcher.id, currentZone, rejectReason);
-      console.log(`[ZONE REJECTED BY QUALITY CONTROL] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] was rejected by quality control: ${rejectReason}. Clearing zone to prevent dwelling. Waiting for another zone to appear.`);
-      
+      const preservedZone = attachZoneDiscoveryContext(currentZone, zoneDiscovery, {
+        qualified: false,
+        qualityScore: Math.round(qualityResult?.qualityScore ?? decisionResult.decision_score ?? 0),
+        blockReason: propFirmGateOutcome?.blockReason || posSizeResult?.rejectionCategory || 'CONFIG_BLOCK'
+      });
+      currentZone = preservedZone;
+      activeZonesMemoryMap.set(watcher.id, preservedZone);
+      console.log(`[PROP FIRM AUTH DEFERRED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Execution blocked (${propFirmGateOutcome?.blockReason || posSizeResult?.rejectionCategory || 'CONFIG_BLOCK'}), preserving valid zone [${preservedZone.low} - ${preservedZone.high}] for subsequent authorization retry.`);
+    } else if ((analysis.signal === 'NO_TRADE' || (analysis.signal !== 'BUY' && analysis.signal !== 'SELL')) && currentZone) {
+      const rejectReason = analysis.reasoning?.join('; ') || 'Trade qualification or quality gate threshold (<75%) not met';
+      const preservedZone = attachZoneDiscoveryContext(currentZone, zoneDiscovery, {
+        qualified: false,
+        qualityScore: Math.round(qualityResult?.qualityScore ?? decisionResult.decision_score ?? 0),
+        blockReason: rejectReason
+      });
+      currentZone = preservedZone;
+      activeZonesMemoryMap.set(watcher.id, preservedZone);
+      console.log(`[ZONE MARKED / TRADE NOT QUALIFIED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Valid zone [${preservedZone.low} - ${preservedZone.high}] preserved on chart; trade execution blocked (${rejectReason}).`);
+
       try {
         await supabase.from("watchers").update({
-          zone_data: null,
-          zone_status: 'NO_ZONE',
-          zone_high: null,
-          zone_low: null,
-          zone_type: null,
-          zone_invalidation_level: null,
-          zone_tapped_at: null,
+          zone_data: preservedZone,
+          zone_status: preservedZone.status || 'ZONE_TAPPED',
           last_scan_at: new Date().toISOString(),
           updated_at: new Date().toISOString()
         }).eq("id", watcher.id).eq("status", "active");
-        currentZone = null;
-      } catch (zoneClrErr) {
-        console.warn('[Zone Clear Warning] Failed to clear rejected zone in database:', zoneClrErr);
+      } catch (zonePreserveErr) {
+        console.warn('[Zone Preserve Warning] Failed to update preserved zone metadata:', zonePreserveErr);
       }
     }
 
@@ -2671,7 +2680,7 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
     }
 
     // 10. Telegram Send Decision (No actual telegram sending in manual scan)
-    const shouldSend = analysis.signal !== 'NO_TRADE' && analysis.confidence >= 70;
+    const shouldSend = analysis.signal !== 'NO_TRADE' && analysis.confidence >= 75;
 
     const scanDurationMs = Date.now() - scanStart;
 
@@ -2731,6 +2740,7 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       watcher_id: watcher.id,
       user_id: userId,
       account_type: resolvedAccountType,
+      zone: currentZone,
       analysis
     });
 

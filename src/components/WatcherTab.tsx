@@ -17,12 +17,13 @@ import {
   Activity,
   Zap
 } from 'lucide-react';
-import { WatchlistItem } from '../types';
+import { ChartCandle, WatchlistItem } from '../types';
 import { normalizeSymbol } from '../../lib/market-utils';
 import { getMarketStatusBadge } from '../lib/market-hours';
 import { computeZoneOverlayRect } from '../lib/zone-settings';
 
 import { TradeHistory } from './TradeHistory';
+import { SupplyDemandChart } from './SupplyDemandChart';
 
 export interface ActiveTradeData {
   watcherId?: string;
@@ -75,10 +76,21 @@ export interface WatcherTabProps {
     tappedAt?: string | null;
     htfTrend?: string;
     htfTimeframe?: string;
+    zoneCategory?: string;
+    zoneSubType?: string;
+    originCandle?: string;
+    createdCandleTime?: string;
+    candleIndex?: number;
+    tradeQualified?: boolean;
+    tradeQualityScore?: number;
+    tradeBlockReason?: string | null;
+    markedZones?: any[];
+    srLevels?: any[];
   } | null;
   onResolveTrade?: (watcherId: string, resolutionType: 'TP_HIT' | 'SL_HIT' | 'BREAKEVEN' | 'MANUAL_CLOSE', exitPrice?: number) => Promise<void>;
   isResolvingTrade?: boolean;
   userId?: string;
+  accessToken?: string;
 }
 
 export const WatcherTab: React.FC<WatcherTabProps> = ({
@@ -111,7 +123,50 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
   onResolveTrade,
   isResolvingTrade = false,
   userId,
+  accessToken,
 }) => {
+  const [zoneChartCandles, setZoneChartCandles] = React.useState<ChartCandle[]>([]);
+  const [isLoadingZoneCandles, setIsLoadingZoneCandles] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!isWatcherActive || !watcherSearch || !accessToken) {
+      setZoneChartCandles([]);
+      return;
+    }
+    let cancelled = false;
+    const fetchZoneCandles = async () => {
+      setIsLoadingZoneCandles(true);
+      try {
+        const res = await fetch(
+          `/api/watcher/candles?pair=${encodeURIComponent(watcherSearch)}&timeframe=${encodeURIComponent(watcherTimeframe || 'H1')}&limit=90`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` }
+          }
+        );
+        if (!res.ok) return;
+        const json = await res.json();
+        if (!cancelled && json?.success && Array.isArray(json.candles)) {
+          setZoneChartCandles(json.candles);
+        }
+      } catch {
+        // Fallback to watchlist candles below when network/rate feed is unavailable
+      } finally {
+        if (!cancelled) setIsLoadingZoneCandles(false);
+      }
+    };
+    fetchZoneCandles();
+    const timer = setInterval(fetchZoneCandles, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isWatcherActive, watcherSearch, watcherTimeframe, accessToken, watcherZone?.id]);
+
+  const matchingMonitoredPair = React.useMemo(
+    () => (watchlist || []).find((w) => w && w.symbol && normalizeSymbol(w.symbol) === normalizeSymbol(watcherSearch || '')),
+    [watchlist, watcherSearch]
+  );
+
   // Derive telemetry if activeTrade is available
   const activeTelemetry = React.useMemo(() => {
     if (!activeTrade || !activeTrade.entryPrice || !activeTrade.stopLoss || !activeTrade.takeProfit) {
@@ -396,6 +451,32 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
               </div>
             )}
           </div>
+
+          {watcherZone.tradeQualified === false && (
+            <div className="p-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[11px] flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <div>
+                <span className="font-bold">Zone Marked — Trade Not Authorized</span>
+                {typeof watcherZone.tradeQualityScore === 'number' && (
+                  <span className="ml-1.5 font-mono">(Quality Score: {watcherZone.tradeQualityScore}% / Required &ge; 75%)</span>
+                )}
+                {watcherZone.tradeBlockReason && (
+                  <p className="text-[10px] text-amber-700/90 dark:text-amber-200/80 mt-0.5">{watcherZone.tradeBlockReason}</p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <SupplyDemandChart
+            pair={watcherSearch || matchingMonitoredPair?.symbol || 'MARKET'}
+            timeframe={watcherTimeframe || matchingMonitoredPair?.timeframe || 'H1'}
+            candles={zoneChartCandles.length > 0 ? zoneChartCandles : (matchingMonitoredPair?.candles || [])}
+            primaryZone={typeof watcherZone.high === 'number' && typeof watcherZone.low === 'number' ? (watcherZone as any) : null}
+            markedZones={Array.isArray(watcherZone.markedZones) ? watcherZone.markedZones : undefined}
+            srLevels={Array.isArray(watcherZone.srLevels) ? watcherZone.srLevels : undefined}
+            currentPrice={matchingMonitoredPair?.price}
+            loading={isLoadingZoneCandles}
+          />
         </div>
       )}
 

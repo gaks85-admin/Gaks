@@ -76,6 +76,14 @@ export interface DetectedOrderBlock {
   strength: number;
   timestamp: string | number;
   evidence: string[];
+  zoneCategory?: 'SUPPLY_DEMAND';
+  zoneSubType?: 'REVERSAL_ORIGIN' | 'BOS_ORIGIN' | 'CHOCH_ORIGIN' | 'CONTINUATION' | 'CONSOLIDATION_BASE';
+  causedBos?: boolean;
+  causedChoch?: boolean;
+  isContinuation?: boolean;
+  isFresh?: boolean;
+  originBaseCount?: number;
+  originBaseStartTimestamp?: string | number;
 }
 
 export interface DetectedLiquidityPool {

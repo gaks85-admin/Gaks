@@ -179,6 +179,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             change,
             sentiment,
             history: validCloses.length > 0 ? validCloses : [basePrice, currentPrice],
+            candles: candles.slice(-90),
             status: 'active'
           };
         } catch (err) {

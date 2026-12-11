@@ -202,3 +202,272 @@ export function computeZoneOverlayRect(
     yLow
   };
 }
+
+export interface ChartCandleLike {
+  timestamp?: string | number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface ChartZoneProjectionInput {
+  id?: string;
+  type?: string;
+  direction?: 'BUY' | 'SELL';
+  high: number;
+  low: number;
+  invalidationLevel?: number;
+  status?: string;
+  zoneCategory?: string;
+  zoneSubType?: string;
+  createdCandleTime?: string;
+  originCandle?: string;
+  candleIndex?: number;
+  strength?: number;
+  tradeQualified?: boolean;
+  tradeQualityScore?: number;
+}
+
+export interface ChartZoneRectProjection {
+  id: string;
+  direction: 'BUY' | 'SELL';
+  type: string;
+  subTypeLabel: string;
+  high: number;
+  low: number;
+  xStart: number;
+  xEnd: number;
+  width: number;
+  y: number;
+  height: number;
+  originIndex: number;
+  extendsToFuture: boolean;
+  status: string;
+  tradeQualified: boolean;
+  tradeQualityScore?: number;
+}
+
+export interface ChartSrLevelProjection {
+  id: string;
+  type: 'SUPPORT' | 'RESISTANCE';
+  price: number;
+  low: number;
+  high: number;
+  y: number;
+}
+
+export function formatZoneOriginLabel(zoneSubType?: string, zoneType?: string): string {
+  switch (zoneSubType) {
+    case 'BOS_ORIGIN':
+      return 'BOS Origin';
+    case 'CHOCH_ORIGIN':
+      return 'CHOCH Origin';
+    case 'CONTINUATION':
+      return 'Continuation';
+    case 'CONSOLIDATION_BASE':
+      return 'Base Origin';
+    case 'REVERSAL_ORIGIN':
+      return 'Reversal Origin';
+    case 'SUPPORT_LEVEL':
+      return 'Support S/R';
+    case 'RESISTANCE_LEVEL':
+      return 'Resistance S/R';
+    default:
+      if (zoneType?.includes('BULLISH')) return 'Demand Zone';
+      if (zoneType?.includes('BEARISH')) return 'Supply Zone';
+      return (zoneType || 'Zone').replace(/_/g, ' ');
+  }
+}
+
+/**
+ * Projects institutional Supply/Demand zones onto an OHLC SVG canvas with:
+ * - exact upper/lower price boundaries mapped to vertical Y coordinates
+ * - left X edge anchored on the origin candle (or left chart edge if older)
+ * - right X edge extending into reserved right-hand future chart space while valid
+ * Also projects Support/Resistance horizontal levels cleanly separated from Supply/Demand boxes.
+ */
+export function computeChartZoneProjections(params: {
+  candles: ChartCandleLike[];
+  zones: ChartZoneProjectionInput[];
+  srLevels?: ChartZoneProjectionInput[];
+  width?: number;
+  height?: number;
+  padding?: { top?: number; right?: number; bottom?: number; left?: number };
+  futureExtensionPx?: number;
+}): {
+  minPrice: number;
+  maxPrice: number;
+  plotLeft: number;
+  plotRight: number;
+  candlePlotRight: number;
+  plotTop: number;
+  plotBottom: number;
+  zoneRects: ChartZoneRectProjection[];
+  srLines: ChartSrLevelProjection[];
+} {
+  const width = params.width ?? 640;
+  const height = params.height ?? 240;
+  const padTop = params.padding?.top ?? 14;
+  const padRight = params.padding?.right ?? 66;
+  const padBottom = params.padding?.bottom ?? 22;
+  const padLeft = params.padding?.left ?? 8;
+  const futureExtensionPx = params.futureExtensionPx ?? 56;
+
+  const plotLeft = padLeft;
+  const plotRight = Math.max(plotLeft + 40, width - padRight);
+  const candlePlotRight = Math.max(plotLeft + 24, plotRight - futureExtensionPx);
+  const plotTop = padTop;
+  const plotBottom = Math.max(plotTop + 20, height - padBottom);
+  const plotHeight = plotBottom - plotTop;
+  const candleSpanWidth = candlePlotRight - plotLeft;
+
+  const candles = Array.isArray(params.candles) ? params.candles : [];
+  const zones = (Array.isArray(params.zones) ? params.zones : []).filter(
+    (z) =>
+      z &&
+      typeof z.high === 'number' &&
+      Number.isFinite(z.high) &&
+      typeof z.low === 'number' &&
+      Number.isFinite(z.low) &&
+      z.zoneCategory !== 'SUPPORT_RESISTANCE' &&
+      z.type !== 'SUPPORT' &&
+      z.type !== 'RESISTANCE'
+  );
+  const srLevels = (Array.isArray(params.srLevels) ? params.srLevels : []).filter(
+    (s) => s && typeof s.high === 'number' && typeof s.low === 'number'
+  );
+
+  const priceValues: number[] = [];
+  for (const c of candles) {
+    if (Number.isFinite(c.high)) priceValues.push(c.high);
+    if (Number.isFinite(c.low)) priceValues.push(c.low);
+  }
+  for (const z of zones) {
+    priceValues.push(z.high, z.low);
+  }
+  for (const s of srLevels) {
+    priceValues.push((s.high + s.low) / 2);
+  }
+
+  const rawMin = priceValues.length > 0 ? Math.min(...priceValues) : 0;
+  const rawMax = priceValues.length > 0 ? Math.max(...priceValues) : 1;
+  const rawRange = rawMax - rawMin || Math.max(Math.abs(rawMax) * 0.01, 0.0001);
+  const minPrice = rawMin - rawRange * 0.05;
+  const maxPrice = rawMax + rawRange * 0.05;
+  const range = maxPrice - minPrice || 1;
+
+  const priceToY = (p: number) =>
+    plotTop + ((maxPrice - p) / range) * plotHeight;
+
+  const count = Math.max(1, candles.length);
+  const stepX = candleSpanWidth / count;
+
+  const findOriginIndex = (z: ChartZoneProjectionInput): number => {
+    const originTime = z.originCandle || z.createdCandleTime;
+    if (originTime && candles.length > 0) {
+      const originMs = new Date(originTime).getTime();
+      if (!Number.isNaN(originMs)) {
+        let bestIdx = -1;
+        let bestDiff = Infinity;
+        for (let idx = 0; idx < candles.length; idx++) {
+          const ts = candles[idx].timestamp;
+          if (!ts) continue;
+          const cMs = new Date(ts).getTime();
+          if (Number.isNaN(cMs)) continue;
+          const diff = Math.abs(cMs - originMs);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = idx;
+          }
+        }
+        // Only snap to timestamp match if within ~2 bars of spacing
+        const barSpacingMs =
+          candles.length >= 2 && candles[0].timestamp && candles[candles.length - 1].timestamp
+            ? Math.abs(
+                new Date(candles[candles.length - 1].timestamp!).getTime() -
+                  new Date(candles[0].timestamp!).getTime()
+              ) / Math.max(1, candles.length - 1)
+            : 0;
+        if (bestIdx !== -1 && (barSpacingMs === 0 || bestDiff <= barSpacingMs * 2.5)) {
+          return bestIdx;
+        }
+        const firstMs = candles[0].timestamp ? new Date(candles[0].timestamp!).getTime() : NaN;
+        if (!Number.isNaN(firstMs) && originMs < firstMs) {
+          return 0;
+        }
+      }
+    }
+    if (typeof z.candleIndex === 'number' && z.candleIndex >= 0 && z.candleIndex < candles.length) {
+      return z.candleIndex;
+    }
+    return 0;
+  };
+
+  const zoneRects: ChartZoneRectProjection[] = zones.map((z, idx) => {
+    const upper = Math.max(z.high, z.low);
+    const lower = Math.min(z.high, z.low);
+    const yHigh = priceToY(upper);
+    const yLow = priceToY(lower);
+    const y = Math.min(yHigh, yLow);
+    const rectH = Math.max(4, Math.abs(yLow - yHigh));
+
+    const originIdx = findOriginIndex(z);
+    const xStart = candles.length > 0 ? plotLeft + originIdx * stepX : plotLeft;
+    const isTerminal = z.status === 'INVALIDATED' || z.status === 'EXPIRED' || z.status === 'ARCHIVED';
+    const extendsToFuture = !isTerminal;
+    const xEnd = extendsToFuture ? plotRight : candlePlotRight;
+    const rectW = Math.max(12, xEnd - xStart);
+
+    const direction: 'BUY' | 'SELL' =
+      z.direction === 'BUY' || z.type?.includes('BULLISH') || z.type === 'DEMAND'
+        ? 'BUY'
+        : 'SELL';
+
+    return {
+      id: z.id || `zone-${idx}`,
+      direction,
+      type: z.type || (direction === 'BUY' ? 'BULLISH_ORDER_BLOCK' : 'BEARISH_ORDER_BLOCK'),
+      subTypeLabel: formatZoneOriginLabel(z.zoneSubType, z.type),
+      high: upper,
+      low: lower,
+      xStart,
+      xEnd,
+      width: rectW,
+      y,
+      height: rectH,
+      originIndex: originIdx,
+      extendsToFuture,
+      status: z.status || 'WAITING_FOR_TAP',
+      tradeQualified: z.tradeQualified !== false,
+      tradeQualityScore: z.tradeQualityScore
+    };
+  });
+
+  const srLines: ChartSrLevelProjection[] = srLevels.map((s, idx) => {
+    const mid = (s.high + s.low) / 2;
+    const levelType: 'SUPPORT' | 'RESISTANCE' =
+      s.type === 'RESISTANCE' || s.direction === 'SELL' ? 'RESISTANCE' : 'SUPPORT';
+    return {
+      id: s.id || `sr-${idx}`,
+      type: levelType,
+      price: Number(mid.toFixed(5)),
+      low: Math.min(s.low, s.high),
+      high: Math.max(s.low, s.high),
+      y: priceToY(mid)
+    };
+  });
+
+  return {
+    minPrice,
+    maxPrice,
+    plotLeft,
+    plotRight,
+    candlePlotRight,
+    plotTop,
+    plotBottom,
+    zoneRects,
+    srLines
+  };
+}
+

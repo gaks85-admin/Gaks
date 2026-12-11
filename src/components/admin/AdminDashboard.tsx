@@ -12,6 +12,7 @@ import { supabase } from '../../supabaseClient';
 import { LearningPerformanceView } from '../LearningPerformanceView';
 import { AdminUserNotificationSection } from './AdminUserNotificationSection';
 import { BacktestPage } from './BacktestPage';
+import { SupplyDemandChart } from '../SupplyDemandChart';
 
 // ----------------------------------------------------
 // Toast Component
@@ -755,6 +756,8 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
   const [typeFilter, setTypeFilter] = useState('ALL');
   const [selectedZone, setSelectedZone] = useState<any | null>(null);
   const [showRawJson, setShowRawJson] = useState(false);
+  const [inspectorCandles, setInspectorCandles] = useState<any[]>([]);
+  const [loadingInspectorCandles, setLoadingInspectorCandles] = useState(false);
 
   const fetchZoneHistory = async () => {
     setLoading(true);
@@ -778,6 +781,34 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
   useEffect(() => {
     fetchZoneHistory();
   }, []);
+
+  useEffect(() => {
+    if (!selectedZone?.pair) {
+      setInspectorCandles([]);
+      return;
+    }
+    let cancelled = false;
+    const loadCandles = async () => {
+      setLoadingInspectorCandles(true);
+      try {
+        const res = await fetchWithAuth(
+          `/api/admin/inspector/candles?pair=${encodeURIComponent(selectedZone.pair)}&timeframe=${encodeURIComponent(selectedZone.timeframe || 'H1')}&limit=100`
+        );
+        const json = await res.json();
+        if (!cancelled && json?.success && Array.isArray(json.candles)) {
+          setInspectorCandles(json.candles);
+        }
+      } catch {
+        if (!cancelled) setInspectorCandles([]);
+      } finally {
+        if (!cancelled) setLoadingInspectorCandles(false);
+      }
+    };
+    loadCandles();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedZone?.id, selectedZone?.pair, selectedZone?.timeframe]);
 
   const formatPrice = (val: number | string | null | undefined, pair?: string) => {
     if (val === null || val === undefined || isNaN(Number(val))) return '—';
@@ -1203,6 +1234,34 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Section 1b: Interactive Supply & Demand Chart Overlay */}
+            {(selectedZone.priceLevels?.high || (selectedZone.markedZones && selectedZone.markedZones.length > 0)) && (
+              <SupplyDemandChart
+                pair={selectedZone.pair}
+                timeframe={selectedZone.timeframe || 'H1'}
+                candles={inspectorCandles}
+                primaryZone={
+                  selectedZone.rawZoneData && typeof selectedZone.rawZoneData.high === 'number'
+                    ? selectedZone.rawZoneData
+                    : selectedZone.priceLevels?.high && selectedZone.priceLevels?.low
+                    ? {
+                        id: selectedZone.id,
+                        type: selectedZone.zoneType,
+                        direction: selectedZone.signal?.direction || (selectedZone.zoneType?.includes('BEARISH') ? 'SELL' : 'BUY'),
+                        high: Number(selectedZone.priceLevels.high),
+                        low: Number(selectedZone.priceLevels.low),
+                        status: selectedZone.zoneStatus,
+                        createdCandleTime: selectedZone.timing?.createdCandleTime
+                      }
+                    : null
+                }
+                markedZones={selectedZone.markedZones || selectedZone.rawZoneData?.markedZones}
+                srLevels={selectedZone.srLevels || selectedZone.rawZoneData?.srLevels}
+                loading={loadingInspectorCandles}
+                height={250}
+              />
+            )}
 
             {/* Section 2: Why This Signal Was Triggered */}
             <div className="p-4 rounded-2xl bg-sky-500/5 dark:bg-sky-500/10 border border-sky-500/20 space-y-3">

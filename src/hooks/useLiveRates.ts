@@ -7,6 +7,14 @@ export interface ForexPair {
   change: number;
   sentiment: 'Bearish' | 'Bullish' | 'Neutral';
   history: number[];
+  candles?: Array<{
+    timestamp: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume?: number;
+  }>;
   status?: 'active' | 'unavailable';
 }
 
@@ -30,6 +38,7 @@ export function useLiveRates(interval = '1h', range = '5d') {
           change: Number(p.change || 0),
           sentiment: p.sentiment || 'Neutral',
           history: Array.isArray(p.history) ? p.history.filter((h: any) => typeof h === 'number' && !isNaN(h)) : [0, 0, 0, 0, 0, 0, 0],
+          candles: Array.isArray(p.candles) ? p.candles : undefined,
           status: p.status || 'active'
         }));
         setRates(mappedPairs);

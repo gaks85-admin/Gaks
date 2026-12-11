@@ -55,6 +55,8 @@ import { processWithConcurrency } from '../../src/lib/concurrency.js';
 import { 
   identifyMarkedZone, 
   identifyCandidateZones,
+  identifySupplyAndDemandZones,
+  attachZoneDiscoveryContext,
   evaluateZoneState, 
   isPriceInOrTappingZone, 
   MarkedZone, 
@@ -2606,6 +2608,9 @@ Reason: ${activeValidation.reason}`);
         }
 
         let lastZoneEval: ZoneEvaluationResult | null = null;
+        const rejectedList = getRejectedZones(watcher.id);
+        const zoneDiscovery = identifySupplyAndDemandZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
+        const candidates = zoneDiscovery.candidates;
 
         // 1. If an active zone already exists, evaluate its state
         if (currentZone && currentZone.status !== 'INVALIDATED') {
@@ -2643,8 +2648,6 @@ Reason: ${activeValidation.reason}`);
             currentZone = null;
           } else {
             // Only upgrade an un-tapped zone when an objectively stronger institutional zone is discovered
-            const rejectedList = getRejectedZones(watcher.id);
-            const candidates = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
             const topCandidate = candidates[0] || null;
 
             const isSuboptimalZone = topCandidate && (
@@ -2724,7 +2727,7 @@ Reason: ${activeValidation.reason}`);
               decision_snapshot: null
             });
 
-            currentZone = zoneEval.updatedZone;
+            currentZone = attachZoneDiscoveryContext(zoneEval.updatedZone, zoneDiscovery);
             activeZonesMemoryMap.set(watcher.id, currentZone);
 
             const { error: waitErr } = await supabase
@@ -2777,7 +2780,7 @@ Reason: ${activeValidation.reason}`);
               'Action': 'RUNNING_CONFIRMATION_ANALYSIS'
             });
 
-            currentZone = zoneEval.updatedZone;
+            currentZone = attachZoneDiscoveryContext(zoneEval.updatedZone, zoneDiscovery);
             activeZonesMemoryMap.set(watcher.id, currentZone);
             const { error: tapErr } = await supabase.from("watchers").update({
               zone_data: currentZone,
@@ -2813,16 +2816,13 @@ Reason: ${activeValidation.reason}`);
             return;
           }
 
-          const rejectedList = getRejectedZones(watcher.id);
-          const candidates = identifyCandidateZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
-          
           let discoveredZone: MarkedZone | null = null;
           let curationReason = '';
 
           if (candidates.length > 0) {
             // Always use deterministic structural ranking for zone discovery so Gemini quota is preserved
             // exclusively for valid local rule-based setups at a tapped key zone.
-            discoveredZone = candidates[0];
+            discoveredZone = attachZoneDiscoveryContext(candidates[0], zoneDiscovery);
             curationReason = discoveredZone.reasoning;
           }
 
@@ -3141,12 +3141,12 @@ Reason: ${activeValidation.reason}`);
         // =====================================================================
         // DETERMINISTIC PRE-FILTERING GATE (STAGE 2)
         // =====================================================================
-        // Only setups that satisfy mandatory rules, meet the quality score (>= 70%),
+        // Only setups that satisfy mandatory rules, meet the quality score (>= 75%),
         // and possess a viable deterministic recommendation (PASS or LIKELY_PASS)
         // are allowed to invoke the Gemini AI Gate. All non-viable setups immediately
         // resolve locally as NO_TRADE without calling the Gemini API.
         // This preserves 100% of the Gemini free-tier RPM quota and cuts cron latency.
-        const PRE_FILTER_MIN_SCORE = 70;
+        const PRE_FILTER_MIN_SCORE = 75;
         const mandatoryPassed = decisionResult.mandatory_rules_passed !== false;
         const meetsQualityThreshold = (decisionResult.decision_score ?? 0) >= PRE_FILTER_MIN_SCORE;
         const isViableRecommendation = recommendation === 'PASS' || recommendation === 'LIKELY_PASS';
@@ -3208,46 +3208,39 @@ Action: LOCAL_NO_TRADE (Gemini API Bypassed - Quota 100% Preserved)
             failed_rules: decisionResult.failed_rules,
             gemini_used: false,
             trade_sent: false,
-            trade_reason: `Deterministic Pre-Filter Gate: Setup filtered out before Gemini (${decisionResult.explanation || 'Score below 70% threshold'})`,
+            trade_reason: `Deterministic Pre-Filter Gate: Setup filtered out before Gemini (${decisionResult.explanation || 'Score below 75% threshold'})`,
             scan_duration_ms: scanDurationMs,
             decision_snapshot: decisionSnapshot
           });
 
-          if (currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED' || lastZoneEval?.isTapped)) {
+          if (currentZone) {
             const rejectReason = decisionResult.no_trade_reason ||
               decisionResult.explanation ||
-              `Deterministic pre-filter rejected setup (Score: ${decisionResult.decision_score?.toFixed(1) || '0.0'}% < ${PRE_FILTER_MIN_SCORE}%)`;
-            
-            recordRejectedZone(watcher.id, currentZone, rejectReason);
-            activeZonesMemoryMap.delete(watcher.id);
-            console.log(`[ZONE REJECTED BY QUALITY CONTROL] Watcher ID: ${watcher.id} (${selectedPair}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type}) was rejected by deterministic pre-filter gate: ${rejectReason}. Clearing zone to prevent dwelling. Waiting for another zone to appear.`);
+              `Deterministic pre-filter rejected trade qualification (Score: ${decisionResult.decision_score?.toFixed(1) || '0.0'}% < ${PRE_FILTER_MIN_SCORE}%)`;
 
-            logWatcherEvent('ZONE REJECTED BY QUALITY CONTROL', logCtx, {
-              'Zone Type': currentZone.type,
-              'Zone Bounds': `[${currentZone.low} - ${currentZone.high}]`,
-              'Direction': currentZone.direction,
-              'Reason': rejectReason,
-              'Action': 'WAITING_FOR_ANOTHER_ZONE'
+            // Separate Zone Marking from Trade Qualification:
+            // Preserve the structurally valid Supply/Demand zone on the chart with tradeQualified=false
+            // so traders see valid structure even when the < 75% trade-quality threshold or strategy rules block execution.
+            const preservedZone = attachZoneDiscoveryContext(currentZone, zoneDiscovery, {
+              qualified: false,
+              qualityScore: Math.round(decisionResult.decision_score ?? 0),
+              blockReason: rejectReason
             });
+            currentZone = preservedZone;
+            activeZonesMemoryMap.set(watcher.id, preservedZone);
+            console.log(`[ZONE MARKED / TRADE NOT QUALIFIED] Watcher ID: ${watcher.id} (${selectedPair}): Valid zone [${preservedZone.low} - ${preservedZone.high}] (${preservedZone.type}) preserved on chart; trade blocked (${rejectReason}).`);
 
             await supabase
               .from("watchers")
-              .update({ 
-                 zone_data: null,
-                 zone_status: 'NO_ZONE',
-                 zone_high: null,
-                 zone_low: null,
-                 zone_type: null,
-                 zone_invalidation_level: null,
-                 zone_tapped_at: null,
-                 last_scan_at: new Date().toISOString(),
-                 last_analyzed_closed_candle_time: latestClosedCandleTime,
-                 updated_at: new Date().toISOString()
+              .update({
+                zone_data: preservedZone,
+                zone_status: preservedZone.status || 'WAITING_FOR_TAP',
+                last_scan_at: new Date().toISOString(),
+                last_analyzed_closed_candle_time: latestClosedCandleTime,
+                updated_at: new Date().toISOString()
               })
               .eq("id", watcher.id)
               .eq("status", "active");
-
-            currentZone = null;
           } else {
             await supabase
               .from("watchers")
@@ -4323,7 +4316,7 @@ Output ONLY valid JSON.
             });
 
             adaptiveReq = calculateAdaptiveQualityRequirement({
-              baseThreshold: 70,
+              baseThreshold: 75,
               classification: adaptiveResult.classification,
               tier: adaptiveResult.tier,
               expectancyR: adaptiveResult.expectancyR,
@@ -4379,39 +4372,30 @@ Output ONLY valid JSON.
         if (isWaiting) {
             const qualityReason = analysis.reasoning?.join('; ') || 'Quality control features rejected setup';
 
-            // If a marked zone was active and tapped/retested, but rejected: clear zone and wait for another zone
-            if (currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED' || lastZoneEval?.isTapped)) {
-              recordRejectedZone(watcher.id, currentZone, qualityReason);
-              activeZonesMemoryMap.delete(watcher.id);
-
-              console.log(`[ZONE REJECTED BY QUALITY CONTROL] Watcher ID: ${watcher.id} (${selectedPair}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type}) was rejected by quality control: ${qualityReason}. Clearing zone to prevent dwelling. Waiting for another zone to appear.`);
-
-              logWatcherEvent('ZONE REJECTED BY QUALITY CONTROL', logCtx, {
-                'Zone Type': currentZone.type,
-                'Zone Bounds': `[${currentZone.low} - ${currentZone.high}]`,
-                'Direction': currentZone.direction,
-                'Reason': qualityReason,
-                'Action': 'WAITING_FOR_ANOTHER_ZONE'
+            // Separate Zone Marking from Trade Qualification:
+            // Preserve the structurally valid zone (until invalidated/expired) with tradeQualified=false.
+            if (currentZone) {
+              const preservedZone = attachZoneDiscoveryContext(currentZone, zoneDiscovery, {
+                qualified: false,
+                qualityScore: Math.round(qualityResult?.qualityScore ?? decisionResult.decision_score ?? 0),
+                blockReason: qualityReason
               });
+              currentZone = preservedZone;
+              activeZonesMemoryMap.set(watcher.id, preservedZone);
+
+              console.log(`[ZONE MARKED / TRADE BLOCKED] Watcher ID: ${watcher.id} (${selectedPair}): Valid zone [${preservedZone.low} - ${preservedZone.high}] (${preservedZone.type}) preserved on chart; execution blocked by quality/strategy gate (${qualityReason}).`);
 
               await supabase
                 .from("watchers")
-                .update({ 
-                   zone_data: null,
-                   zone_status: 'NO_ZONE',
-                   zone_high: null,
-                   zone_low: null,
-                   zone_type: null,
-                   zone_invalidation_level: null,
-                   zone_tapped_at: null,
+                .update({
+                   zone_data: preservedZone,
+                   zone_status: preservedZone.status || 'ZONE_TAPPED',
                    last_scan_at: new Date().toISOString(),
                    last_analyzed_closed_candle_time: latestClosedCandleTime,
                    updated_at: new Date().toISOString()
                 })
                 .eq("id", watcher.id)
                 .eq("status", "active");
-
-              currentZone = null;
             } else {
               await supabase
                 .from("watchers")
@@ -4596,29 +4580,27 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           };
 
           if (currentZone && !isConfigFailure) {
-            const rejectReason = `Position sizing rejected: ${posSizeResult.skipReason}`;
-            recordRejectedZone(watcher.id, currentZone, rejectReason);
-            activeZonesMemoryMap.delete(watcher.id);
-            console.log(`[ZONE REJECTED BY QUALITY CONTROL] Watcher ID: ${watcher.id} (${selectedPair}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type}) was rejected by position sizing (${posSizeResult.skipReason}). Clearing zone to prevent dwelling. Waiting for another zone to appear.`);
+            const rejectReason = `Position sizing rejected trade execution: ${posSizeResult.skipReason}`;
+            const preservedZone = attachZoneDiscoveryContext(currentZone, zoneDiscovery, {
+              qualified: false,
+              qualityScore: Math.round(qualityResult?.qualityScore ?? decisionResult.decision_score ?? 0),
+              blockReason: rejectReason
+            });
+            currentZone = preservedZone;
+            activeZonesMemoryMap.set(watcher.id, preservedZone);
+            console.log(`[ZONE MARKED / RISK BLOCKED] Watcher ID: ${watcher.id} (${selectedPair}): Valid zone [${preservedZone.low} - ${preservedZone.high}] (${preservedZone.type}) preserved on chart; position sizing blocked trade (${posSizeResult.skipReason}).`);
 
             await supabase
               .from("watchers")
               .update({ 
-                 zone_data: null,
-                 zone_status: 'NO_ZONE',
-                 zone_high: null,
-                 zone_low: null,
-                 zone_type: null,
-                 zone_invalidation_level: null,
-                 zone_tapped_at: null,
+                 zone_data: preservedZone,
+                 zone_status: preservedZone.status || 'ZONE_TAPPED',
                  last_scan_at: new Date().toISOString(),
                  last_analyzed_closed_candle_time: latestClosedCandleTime,
                  updated_at: new Date().toISOString()
               })
               .eq("id", watcher.id)
               .eq("status", "active");
-
-            currentZone = null;
           } else {
             await supabase
               .from("watchers")
@@ -4909,28 +4891,26 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           analysis.reasoning = [`Pre-Execution REJECT: ${finalValidation.rejectionReason}`];
 
           if (currentZone) {
-            const rejectReason = `Pre-execution validation rejected: ${finalValidation.rejectionReason}`;
-            recordRejectedZone(watcher.id, currentZone, rejectReason);
-            activeZonesMemoryMap.delete(watcher.id);
-            console.log(`[ZONE REJECTED BY QUALITY CONTROL] Watcher ID: ${watcher.id} (${selectedPair}): Setup on marked zone [${currentZone.low} - ${currentZone.high}] (${currentZone.type}) was rejected by pre-execution validation (${finalValidation.rejectionReason}). Clearing zone to prevent dwelling. Waiting for another zone to appear.`);
+            const rejectReason = `Pre-execution validation rejected trade execution: ${finalValidation.rejectionReason}`;
+            const preservedZone = attachZoneDiscoveryContext(currentZone, zoneDiscovery, {
+              qualified: false,
+              qualityScore: Math.round(qualityResult?.qualityScore ?? decisionResult.decision_score ?? 0),
+              blockReason: rejectReason
+            });
+            currentZone = preservedZone;
+            activeZonesMemoryMap.set(watcher.id, preservedZone);
+            console.log(`[ZONE MARKED / PRE-EXECUTION BLOCKED] Watcher ID: ${watcher.id} (${selectedPair}): Valid zone [${preservedZone.low} - ${preservedZone.high}] (${preservedZone.type}) preserved on chart; pre-execution blocked trade (${finalValidation.rejectionReason}).`);
 
             await supabase
               .from("watchers")
               .update({ 
-                 zone_data: null,
-                 zone_status: 'NO_ZONE',
-                 zone_high: null,
-                 zone_low: null,
-                 zone_type: null,
-                 zone_invalidation_level: null,
-                 zone_tapped_at: null,
+                 zone_data: preservedZone,
+                 zone_status: preservedZone.status || 'ZONE_TAPPED',
                  last_scan_at: new Date().toISOString(),
                  last_analyzed_closed_candle_time: latestClosedCandleTime,
                  updated_at: new Date().toISOString()
               })
               .eq("id", watcher.id);
-
-            currentZone = null;
           } else {
             await supabase
               .from("watchers")

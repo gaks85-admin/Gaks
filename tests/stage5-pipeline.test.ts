@@ -242,7 +242,7 @@ function generateTestCandles(): Candle[] {
 }
 
 // =========================================================================
-// TEST D: Expired Zone Triggers Replacement Discovery
+// TEST D: Fresh Unmitigated Zone Remains Active (WAITING_FOR_TAP) on Displacement Away
 // =========================================================================
 {
   const watcherId = 'test-watcher-d';
@@ -263,26 +263,24 @@ function generateTestCandles(): Candle[] {
     reasoning: 'Demand zone waiting for tap'
   };
 
-  // Construct a large displacement candle moving > 3.5 ATR away without retrace
+  // Large bullish departure candle moving > 3.5 ATR away without invalidating or mitigating
   const atr = 0.0008;
   const largeCandle: Candle = {
     timestamp: new Date().toISOString(),
     open: 1.1170,
     high: 1.1210,
     low: 1.1168,
-    close: 1.1205, // > 3.5 * ATR (0.0028) above 1.1160 (1.1188 threshold)
+    close: 1.1205, // > 3.5 * ATR (0.0028) above 1.1160
     volume: 5000
   };
 
   const evalResult = evaluateZoneState(zone, largeCandle, 1.1205, atr, [largeCandle]);
-  assert.strictEqual(evalResult.status, 'EXPIRED_WITHOUT_ENTRY', 'Should transition to EXPIRED_WITHOUT_ENTRY');
+  assert.strictEqual(evalResult.status, 'WAITING_FOR_TAP', 'Fresh unmitigated zone must stay WAITING_FOR_TAP until tapped or invalidated');
   assert.strictEqual(evalResult.isTapped, false);
-
-  recordRejectedZone(watcherId, zone, evalResult.reason);
-  assert.strictEqual(getRejectedZones(watcherId).length, 1);
+  assert.strictEqual(evalResult.isInvalidated, false);
 
   clearRejectedZones(watcherId);
-  console.log('✅ Scenario D Passed: Expired zone transitions cleanly and triggers recovery search.');
+  console.log('✅ Scenario D Passed: Fresh unmitigated zone remains active in WAITING_FOR_TAP on departure away.');
 }
 
 // =========================================================================

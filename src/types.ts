@@ -1,3 +1,12 @@
+export interface ChartCandle {
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+}
+
 export interface ForexPair {
   symbol: string;
   name: string;
@@ -5,6 +14,7 @@ export interface ForexPair {
   change: number;
   sentiment: 'Bearish' | 'Bullish' | 'Neutral';
   history: number[];
+  candles?: ChartCandle[];
   status?: 'active' | 'unavailable';
 }
 
@@ -18,6 +28,7 @@ export interface WatchlistItem {
   confidence: number;
   direction: 'Bullish' | 'Bearish' | 'Neutral';
   history: number[];
+  candles?: ChartCandle[];
   timeframe: string;
   status?: 'active' | 'unavailable';
 }

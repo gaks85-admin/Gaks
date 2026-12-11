@@ -6,7 +6,7 @@ import { timeframeToMinutes } from '../src/lib/timeframe.js';
 import { extractRiskPreferences, calculatePositionSize } from '../src/lib/risk-engine.js';
 import { resolveUserGeminiKey } from '../src/lib/gemini-key-resolver.js';
 import { defaultMarketDataService, getMarketDataStats, getRequiredCandleCountForTimeframe } from '../src/lib/market-data-service.js';
-import { marketDataGateway } from '../src/lib/market-data-gateway.js';
+import { marketDataGateway, toCanonicalSymbol } from '../src/lib/market-data-gateway.js';
 import { sendNotificationEmail } from '../src/lib/email-service.js';
 import { verifyAdminAuth } from '../src/lib/auth-admin.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
@@ -890,6 +890,8 @@ async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
           tradeReason: ev?.trade_reason || null,
           gateDetails: ev?.decision_snapshot?.decisionChain || []
         },
+        markedZones: Array.isArray(w.zone_data?.markedZones) ? w.zone_data.markedZones : [],
+        srLevels: Array.isArray(w.zone_data?.srLevels) ? w.zone_data.srLevels : [],
         rawZoneData: w.zone_data
       };
     });
@@ -915,7 +917,38 @@ async function watchers_handler(req: any, res: any, supabase: any) {
 }
 
 async function inspector_candles_handler(req: any, res: any) {
-  return res.status(200).json({ success: true, candles: [] });
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+
+  try {
+    const rawPair = String(req.query?.pair || req.query?.symbol || '').trim();
+    const timeframe = String(req.query?.timeframe || req.query?.tf || 'H1').trim().toUpperCase();
+    const limit = Math.min(180, Math.max(40, Number(req.query?.limit || 110)));
+
+    if (!rawPair) {
+      return res.status(200).json({ success: true, candles: [] });
+    }
+
+    const canonicalPair = toCanonicalSymbol(rawPair);
+    const mdRes = await defaultMarketDataService.getMarketData({
+      symbol: canonicalPair,
+      timeframe,
+      requiredCount: limit,
+      purpose: 'admin_inspector_candles'
+    });
+    return res.status(200).json({
+      success: mdRes.isValid,
+      pair: canonicalPair,
+      timeframe,
+      source: mdRes.fromCache ? 'cache' : 'twelvedata',
+      candles: Array.isArray(mdRes.candles) ? mdRes.candles.slice(-limit) : [],
+      ...(mdRes.reason ? { reason: mdRes.reason } : {})
+    });
+  } catch (err: any) {
+    console.warn('[Admin Inspector Candles Warning]:', sanitizeErrorMessage(err));
+    return res.status(200).json({ success: false, candles: [], error: sanitizeErrorMessage(err) });
+  }
 }
 
 async function inspector_watcher_details_handler(req: any, res: any, supabaseArg?: any) {
