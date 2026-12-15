@@ -5,6 +5,7 @@ import {
   Target, ShieldAlert, Activity, Cpu, Clock
 } from 'lucide-react';
 import { parseAndValidateCSV } from '../../lib/backtest-csv';
+import { SignalBacktestSection } from '../SignalBacktestSection';
 
 interface SimulationRunnerState {
   datasetName: string;
@@ -50,6 +51,7 @@ interface ParsedCandle {
 interface BacktestPageProps {
   fetchWithAuth: (url: string, options?: RequestInit) => Promise<Response>;
   showToast: (message: string, type?: 'success' | 'error') => void;
+  isAdmin?: boolean;
   accountType?: 'personal' | 'prop' | null;
   globalCapital?: string;
   globalRisk?: string;
@@ -63,6 +65,7 @@ interface BacktestPageProps {
 export function BacktestPage({ 
   fetchWithAuth, 
   showToast,
+  isAdmin = true,
   accountType,
   globalCapital,
   globalRisk,
@@ -72,6 +75,7 @@ export function BacktestPage({
   globalFixedLotSize,
   globalRR
 }: BacktestPageProps) {
+  const [backtestMode, setBacktestMode] = useState<'signal' | 'candle'>('signal');
   const [datasets, setDatasets] = useState<BacktestDataset[]>([]);
   const [runs, setRuns] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -375,9 +379,13 @@ export function BacktestPage({
   };
 
   useEffect(() => {
-    loadDatasets();
-    loadRuns();
-  }, []);
+    if (isAdmin) {
+      loadDatasets();
+      loadRuns();
+    } else {
+      setLoading(false);
+    }
+  }, [isAdmin]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -518,8 +526,53 @@ export function BacktestPage({
     }
   };
 
+  const effectiveMode = isAdmin ? backtestMode : 'signal';
+
   return (
     <div className="p-4 sm:p-6 space-y-8">
+      {/* Top Engine Mode Switcher: Signal Backtest vs Candle Backtest */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800/80">
+        <div className="flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 self-start">
+          <button
+            type="button"
+            onClick={() => setBacktestMode('signal')}
+            className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              effectiveMode === 'signal'
+                ? 'bg-white dark:bg-zinc-950 text-zinc-950 dark:text-white shadow-xs'
+                : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+            }`}
+          >
+            Signal Backtest
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setBacktestMode('candle')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                effectiveMode === 'candle'
+                  ? 'bg-white dark:bg-zinc-950 text-zinc-950 dark:text-white shadow-xs'
+                  : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-white'
+              }`}
+            >
+              Candle Backtest
+            </button>
+          )}
+        </div>
+        <span className="text-[11px] text-zinc-500 font-mono">
+          {effectiveMode === 'signal'
+            ? 'Verified Historical Signal Outcomes (backtest_trades · HISTORICAL_RECONCILED)'
+            : 'OHLC Candle Simulation Engine (backtest_runs · SIMULATED)'}
+        </span>
+      </div>
+
+      {effectiveMode === 'signal' ? (
+        <SignalBacktestSection
+          fetchWithAuth={fetchWithAuth}
+          showToast={showToast}
+          isAdmin={isAdmin}
+        />
+      ) : (
+        <>
       {/* Header Banner */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-zinc-200 dark:border-zinc-800/60">
         <div>
@@ -1628,6 +1681,8 @@ export function BacktestPage({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

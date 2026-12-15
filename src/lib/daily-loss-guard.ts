@@ -360,8 +360,8 @@ export function resolveConfiguredDailyLossPolicy(
 
   let configuredLimitAmount = Number(accountConfig.maxDailyLossAmount);
   let limitConfiguredExplicitly = accountConfig.maxDailyLossConfiguredExplicitly !== false;
-  let resetTime = '00:00';
-  let resetTimezone = 'UTC';
+  let resetTime = String(accountConfig.dailyResetTime || '00:00').trim() || '00:00';
+  let resetTimezone = String(accountConfig.dailyResetTimezone || 'UTC').trim() || 'UTC';
 
   if (accountScope === 'prop' && accountConfig.propFirmSettings) {
     const pf: PropFirmSettings = accountConfig.propFirmSettings;
@@ -376,14 +376,14 @@ export function resolveConfiguredDailyLossPolicy(
     configuredLimitAmount =
       pf.daily_loss_limit_type === 'AMOUNT' ? rawLimit : (startingAccountSize * rawLimit) / 100;
     limitConfiguredExplicitly = true;
-    resetTime = pf.daily_reset_time || '00:00';
-    resetTimezone = pf.daily_reset_timezone || 'UTC';
+    resetTime = pf.daily_reset_time || resetTime;
+    resetTimezone = pf.daily_reset_timezone || resetTimezone;
   } else {
     if (accountConfig.maxDailyLossExplicitInvalid) {
       return {
         valid: false,
         errorCode: 'DAILY_LOSS_CONFIG_INVALID',
-        errorMessage: 'Configured Personal maximum daily loss limit is invalid (<= 0 or malformed).'
+        errorMessage: 'Configured Personal maximum daily loss limit is invalid (<= 0, percentage, or malformed).'
       };
     }
     if (!Number.isFinite(configuredLimitAmount) || configuredLimitAmount <= 0) {
@@ -546,6 +546,7 @@ export async function computeAuthoritativeDailyLossSnapshot(params: {
   existingState?: PersistedDailyRiskState | null;
   now?: Date;
   brokerAccount?: BrokerAccount | null;
+  hasBrokerProvider?: boolean;
   executionMode?: string;
   currentMarketPriceBySymbol?: Record<string, number>;
   liveQuotesBySymbol?: Record<string, { bid: number; ask: number; timestamp?: number }>;
@@ -766,11 +767,50 @@ export async function computeAuthoritativeDailyLossSnapshot(params: {
   // Only trust brokerAccount.equity when connected to a real LIVE or explicitly tracked PAPER broker account
   // (never use TheoreticalBrokerProvider's hardcoded dummy $10,000 balance).
   const modeUpper = String(params.executionMode || process.env.EXECUTION_MODE || 'THEORETICAL').toUpperCase();
+  const brokerEquityRaw = params.brokerAccount?.equity;
+  const brokerAccountInvalidOrMissing =
+    (modeUpper === 'LIVE' || modeUpper === 'PAPER') &&
+    params.brokerAccount?.accountId !== 'theo-account' &&
+    (
+      (params.brokerAccount !== undefined && (
+        params.brokerAccount === null ||
+        typeof brokerEquityRaw !== 'number' ||
+        !Number.isFinite(brokerEquityRaw)
+      )) ||
+      (Boolean(params.hasBrokerProvider) && !params.brokerAccount)
+    );
+
+  if (brokerAccountInvalidOrMissing) {
+    return {
+      valid: false,
+      errorCode: 'DAILY_LOSS_DATA_UNAVAILABLE',
+      errorMessage: `${modeUpper} broker account equity is missing or invalid; failing closed.`,
+      accountScope: policy.accountScope,
+      configuredLimitAmount: policy.configuredLimitAmount,
+      startOfDayEquity: 0,
+      currentEquity: 0,
+      realizedPnlToday: 0,
+      priorRealizedPnl: 0,
+      floatingPnl: 0,
+      tradingCostsToday: 0,
+      dailyPnl: 0,
+      dailyLoss: 0,
+      openPositionCount: dedupedOpenWatchers.length,
+      closedTradeCountToday,
+      usedBrokerEquity: false,
+      resetBoundaryUtc: policy.resetBoundaryUtc,
+      nextResetBoundaryUtc: policy.nextResetBoundaryUtc,
+      tradingDayKey: policy.tradingDayKey,
+      snapshotAt: now.toISOString()
+    };
+  }
+
   const hasRealBrokerEquity =
     Boolean(params.brokerAccount) &&
     params.brokerAccount?.accountId !== 'theo-account' &&
     (modeUpper === 'LIVE' || modeUpper === 'PAPER') &&
-    Number.isFinite(Number(params.brokerAccount?.equity));
+    typeof brokerEquityRaw === 'number' &&
+    Number.isFinite(brokerEquityRaw);
 
   const sameDayBaselineExists =
     Boolean(params.existingState) &&
@@ -1017,6 +1057,7 @@ export async function protectAccountOnDailyLossBreach(params: {
   brokerProvider?: BrokerExecutionProvider | null;
   executionMode?: string;
   liveQuotesBySymbol?: Record<string, { bid: number; ask: number; timestamp?: number }>;
+  allowAutoLiquidation?: boolean;
   now?: Date;
 }): Promise<EmergencyProtectionReport> {
   const report: EmergencyProtectionReport = {
@@ -1029,6 +1070,7 @@ export async function protectAccountOnDailyLossBreach(params: {
   const now = params.now ?? new Date();
   const modeUpper = String(params.executionMode || process.env.EXECUTION_MODE || 'THEORETICAL').toUpperCase();
   const isBrokerManaged = Boolean(params.brokerProvider) && (modeUpper === 'LIVE' || modeUpper === 'PAPER');
+  const allowAutoLiquidation = params.allowAutoLiquidation === true;
 
   // 1. Cancel pending risk-increasing entry orders when broker provider supports active orders
   if (isBrokerManaged && params.brokerProvider) {
@@ -1090,10 +1132,10 @@ export async function protectAccountOnDailyLossBreach(params: {
     }
   }
 
-  // Only inspect bot-managed ACTIVE watchers (never external manual broker positions)
-  const botManagedActive = userWatchers.filter(
-    (w: any) => String(w.trade_status || '').toUpperCase() === 'ACTIVE'
-  );
+  // Only liquidate bot-managed ACTIVE positions when explicitly authorized by user emergency-risk policy
+  const botManagedActive = allowAutoLiquidation
+    ? userWatchers.filter((w: any) => String(w.trade_status || '').toUpperCase() === 'ACTIVE')
+    : [];
 
   for (const w of botManagedActive) {
     const symbol = String(w.selected_pair || w.symbol || '').toUpperCase().trim();
@@ -1339,6 +1381,12 @@ export async function evaluateAndEnforceDailyLossGate(
       }
     }
 
+    let resolvedBrokerAccount = params.brokerAccount;
+    const modeUpperGate = String(params.executionMode || process.env.EXECUTION_MODE || 'THEORETICAL').toUpperCase();
+    if (resolvedBrokerAccount === undefined && params.brokerProvider && (modeUpperGate === 'LIVE' || modeUpperGate === 'PAPER')) {
+      resolvedBrokerAccount = await params.brokerProvider.getAccount().catch(() => null);
+    }
+
     // 2. Compute authoritative Equity & Daily P&L snapshot (realized + floating + costs)
     // Pass existingState ONLY if it belongs to the same trading_day_key (so a legitimate new day
     // computes a fresh start_of_day_equity from current verified equity!).
@@ -1349,7 +1397,8 @@ export async function evaluateAndEnforceDailyLossGate(
       policy,
       existingState: isSameTradingDay ? existing : null,
       now,
-      brokerAccount: params.brokerAccount,
+      brokerAccount: resolvedBrokerAccount,
+      hasBrokerProvider: Boolean(params.brokerProvider),
       executionMode: params.executionMode,
       currentMarketPriceBySymbol: params.currentMarketPriceBySymbol,
       liveQuotesBySymbol: params.liveQuotesBySymbol,
@@ -1494,14 +1543,19 @@ export async function evaluateAndEnforceDailyLossGate(
 
       let activeLockedState = savedLock.saved || lockedDraft;
 
-      // Apply open-position & pending-order emergency protection immediately on breach
+      // Apply pending-order & unconfirmed-zone protection immediately on breach;
+      // liquidate existing open positions ONLY when explicitly authorized by user emergency-risk policy.
       if (params.enforceOpenPositionProtectionOnBreach !== false) {
+        const allowAutoLiquidation =
+          params.enforceOpenPositionProtectionOnBreach === true ||
+          params.accountConfig.emergencyLiquidationOnDailyLoss === true;
         emergencyProtection = await protectAccountOnDailyLossBreach({
           supabase: params.supabase,
           userId: params.userId,
           brokerProvider: params.brokerProvider,
           executionMode: params.executionMode,
           liveQuotesBySymbol: params.liveQuotesBySymbol,
+          allowAutoLiquidation,
           now
         });
       }
@@ -1752,11 +1806,14 @@ export async function handleDailyLossPostEventCheck(params: {
   currentMarketPriceBySymbol?: Record<string, number>;
   liveQuotesBySymbol?: Record<string, { bid: number; ask: number; timestamp?: number }>;
   priceQuoteLoader?: (symbol: string) => Promise<{ bid: number; ask: number; timestamp?: number } | null>;
+  enforceOpenPositionProtectionOnBreach?: boolean;
 }): Promise<DailyLossGateOutcome> {
   return evaluateAndEnforceDailyLossGate({
     ...params,
     proposedTradeRisk: 0,
     reserveSlot: false,
-    enforceOpenPositionProtectionOnBreach: true
+    enforceOpenPositionProtectionOnBreach:
+      params.enforceOpenPositionProtectionOnBreach ??
+      Boolean(params.accountConfig?.emergencyLiquidationOnDailyLoss)
   });
 }

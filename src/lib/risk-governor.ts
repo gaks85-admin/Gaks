@@ -18,6 +18,7 @@ export interface RiskGovernorInput {
     maxDailyLossAmount?: number;
     proposedTradeRisk?: number;
   };
+  maxConsecutiveLosses?: number; // Optional explicit user-configured rule; disabled unless > 0
   candidate: {
     pair: string;
     timeframe: string;
@@ -70,24 +71,30 @@ export function evaluateRiskGovernor(input: RiskGovernorInput): RiskGovernorResu
   const reasonCodes: string[] = [];
   let status: GovernorStatus = 'NORMAL';
 
-  // 0. Daily Loss Limit & Remaining Budget Check (Authoritative)
+  // 0. Daily Loss Limit & Remaining Budget Check (Authoritative USD limit — never substitute $100 when configured/supplied)
+  const hasDailyInputs =
+    equityState.dailyPnL !== undefined || equityState.maxDailyLossAmount !== undefined;
   const dailyPnL = equityState.dailyPnL ?? 0;
-  const maxDailyLoss = equityState.maxDailyLossAmount ?? 100;
+  const maxDailyLoss = equityState.maxDailyLossAmount;
   const currentDailyLoss = dailyPnL < 0 ? Math.abs(dailyPnL) : 0;
-  const remainingDailyBudget = Math.max(0, maxDailyLoss - currentDailyLoss);
   const proposedRisk = typeof equityState.proposedTradeRisk === 'number' && Number.isFinite(equityState.proposedTradeRisk)
     ? equityState.proposedTradeRisk
     : 0;
 
-  if (!Number.isFinite(maxDailyLoss) || maxDailyLoss <= 0) {
-    status = 'NO_TRADE';
-    reasonCodes.push('DAILY_LOSS_CONFIG_INVALID');
-  } else if (currentDailyLoss >= maxDailyLoss - 1e-6) {
-    status = 'NO_TRADE';
-    reasonCodes.push('DAILY_LOSS_LIMIT_EXCEEDED');
-  } else if (proposedRisk > remainingDailyBudget + 1e-6) {
-    status = 'NO_TRADE';
-    reasonCodes.push('PROPOSED_RISK_EXCEEDS_DAILY_BUDGET');
+  if (hasDailyInputs) {
+    if (typeof maxDailyLoss !== 'number' || !Number.isFinite(maxDailyLoss) || maxDailyLoss <= 0) {
+      status = 'NO_TRADE';
+      reasonCodes.push('DAILY_LOSS_CONFIG_INVALID');
+    } else {
+      const remainingDailyBudget = Math.max(0, maxDailyLoss - currentDailyLoss);
+      if (currentDailyLoss >= maxDailyLoss - 1e-6) {
+        status = 'NO_TRADE';
+        reasonCodes.push('DAILY_LOSS_LIMIT_EXCEEDED');
+      } else if (proposedRisk > remainingDailyBudget + 1e-6) {
+        status = 'NO_TRADE';
+        reasonCodes.push('PROPOSED_RISK_EXCEEDS_DAILY_BUDGET');
+      }
+    }
   }
 
   const totalTrades = metrics.totalTrades || 0;
@@ -113,13 +120,15 @@ export function evaluateRiskGovernor(input: RiskGovernorInput): RiskGovernorResu
     };
   }
 
-  // Rule C — Consecutive losses
-  if (metrics.consecutiveLosses >= GOVERNOR_THRESHOLDS.CONSECUTIVE_LOSSES_NO_TRADE) {
+  // Rule C — Consecutive losses (disabled by default; enforced ONLY when explicitly configured > 0)
+  if (
+    typeof input.maxConsecutiveLosses === 'number' &&
+    Number.isFinite(input.maxConsecutiveLosses) &&
+    input.maxConsecutiveLosses > 0 &&
+    metrics.consecutiveLosses >= input.maxConsecutiveLosses
+  ) {
     status = 'NO_TRADE';
-    reasonCodes.push('SEVERE_CONSECUTIVE_LOSSES');
-  } else if (metrics.consecutiveLosses >= GOVERNOR_THRESHOLDS.CONSECUTIVE_LOSSES_RESTRICT) {
-    if (status === 'NORMAL') status = 'RESTRICTED_SELECTIVITY';
-    reasonCodes.push('ELEVATED_CONSECUTIVE_LOSSES');
+    reasonCodes.push('CONFIGURED_MAX_CONSECUTIVE_LOSSES');
   }
 
   // Rule D — Drawdown
@@ -184,8 +193,8 @@ Configured Capital: $${equityState.configuredCapital}
 Estimated Equity: $${equityState.estimatedEquity}
 Estimated Drawdown: ${equityState.estimatedDrawdownPercent}%
 Daily PnL: $${dailyPnL.toFixed(2)}
-Max Daily Loss: $${maxDailyLoss.toFixed(2)}
-Status: ${equityState.estimatedDrawdownPercent > 10 || (dailyPnL < 0 && Math.abs(dailyPnL) >= maxDailyLoss * 0.8) ? 'ELEVATED_RISK' : 'NORMAL'}
+Max Daily Loss: ${typeof maxDailyLoss === 'number' && Number.isFinite(maxDailyLoss) ? `$${maxDailyLoss.toFixed(2)}` : 'N/A'}
+Status: ${equityState.estimatedDrawdownPercent > 10 || (typeof maxDailyLoss === 'number' && Number.isFinite(maxDailyLoss) && maxDailyLoss > 0 && dailyPnL < 0 && Math.abs(dailyPnL) >= maxDailyLoss * 0.8) ? 'ELEVATED_RISK' : 'NORMAL'}
 
 [Risk Governor]
 Status: ${status}

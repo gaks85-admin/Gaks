@@ -9,6 +9,7 @@ import liveRatesHandler from './api/live-rates.ts';
 import performanceSnapshotHandler from './api/performance/snapshot.ts';
 import strategySummaryHandler from './api/strategy/summary.ts';
 import telegramWebhookHandler from './api/telegram/webhook.ts';
+import signalBacktestHandler from './api/backtest/signals.ts';
 import { sanitizeErrorMessage } from './src/lib/secret-sanitizer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,6 +39,7 @@ async function startServer() {
 
   // API handlers
   app.all('/api/admin*', (req, res) => adminHandler(req as any, res as any));
+  app.all('/api/backtest/signals*', (req, res) => signalBacktestHandler(req as any, res as any));
   app.all('/api/watcher*', (req, res) => watcherHandler(req as any, res as any));
   app.all('/api/live-rates*', (req, res) => liveRatesHandler(req as any, res as any));
   app.all('/api/cron/market-watcher*', async (req, res) => {

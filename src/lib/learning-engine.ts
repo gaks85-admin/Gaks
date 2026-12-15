@@ -1,4 +1,5 @@
 import { getSupabase } from '../../lib/supabase-server.js';
+import { recordFutureTradeOutcomeEvent } from './future-signal-tracker.js';
 const defaultSupabase = getSupabase();
 
 
@@ -348,6 +349,30 @@ export async function recordCompletedTrade(
 
     // Clear stats cache so new trades are immediately integrated
     clearStatsCache();
+
+    // 5b. Synchronize trade outcome to Signal Backtesting database (backtest_trades & backtest_trade_events)
+    try {
+      if (params.trade_id && params.user_id) {
+        await recordFutureTradeOutcomeEvent(client, {
+          userId: params.user_id,
+          watcherId: params.watcher_id,
+          tradeId: params.trade_id,
+          eventType: payload.outcome || params.outcome || 'MANUAL_CLOSE',
+          eventTimestamp: params.closed_at ? new Date(params.closed_at).toISOString() : (payload.created_at || new Date().toISOString()),
+          price: payload.exit_price ?? params.exit_price,
+          pips: payload.pips,
+          realizedR: payload.realized_r,
+          netPnl: payload.net_pnl,
+          grossPnl: payload.gross_pnl,
+          sourceTable: 'trade_learning',
+          sourceRecordId: (data as any)?.id || params.trade_id,
+          notes: params.notes || null,
+          rawPayload: payload
+        });
+      }
+    } catch (syncErr: any) {
+      console.warn('[Learning Engine] Notice syncing outcome to Signal Backtesting database:', syncErr?.message);
+    }
 
     // 6. Update Profit Goal Progress
     try {

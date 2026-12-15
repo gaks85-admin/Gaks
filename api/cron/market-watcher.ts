@@ -39,13 +39,13 @@ import {
 import { RULE_WEIGHTS } from '../../src/lib/rule-weight-engine.js';
 import { validateMarketDataIntegrity } from '../../src/lib/market-integrity.js';
 import { normalizeConfidence } from '../../src/lib/confidence-engine.js';
-import { evaluateQualityGate, calculateAdaptiveQualityRequirement, calculateConsecutiveLossesForWatcher } from '../../src/lib/quality-gate.js';
+import { evaluateQualityGate, calculateAdaptiveQualityRequirement } from '../../src/lib/quality-gate.js';
 import { checkSignalDeduplication } from '../../src/lib/signal-deduplication.js';
 import { resolveUserGeminiKey, classifyAndRedactGeminiError } from '../../src/lib/gemini-key-resolver.js';
 import { checkAndIncrementGeminiBudget } from '../../src/lib/gemini-budget-tracker.js';
 import { executeBoundedGeminiCall, runGeminiRequest as runGeminiWrapperRequest, GEMINI_MARKET_WATCHER_MODEL } from '../../src/lib/geminiWrapper.js';
 import { validateActiveTradeState, isWatcherDue } from '../../src/lib/trade-validator.js';
-import { computeEquityAnalytics, deriveEquityState, fetchUserCompletedTrades, computeDailyPnL } from '../../src/lib/equity-learning-engine.js';
+import { computeEquityAnalytics, deriveEquityState, fetchUserCompletedTrades } from '../../src/lib/equity-learning-engine.js';
 import { evaluateRiskGovernor } from '../../src/lib/risk-governor.js';
 import { evaluateAdaptiveLearning, fetchCompletedTradesForAdaptiveLearning } from '../../src/lib/adaptive-learning-engine.js';
 import { evaluateAdaptiveExecution } from '../../src/lib/adaptive-execution-engine.js';
@@ -86,6 +86,7 @@ import {
   releaseDailyLossTradeSlot
 } from '../../src/lib/daily-loss-guard.js';
 import { parseZoneBoundaryModeFromPrefs } from '../../src/lib/zone-settings.js';
+import { recordFutureSignalGenerated, recordFutureTradeOutcomeEvent } from '../../src/lib/future-signal-tracker.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -1751,6 +1752,28 @@ Reason: ${activeValidation.reason}`);
               });
               await sendTelegramMessage(telegramChatId, slMsg);
               telegramMessagesSentCount++;
+
+              try {
+                if (activeTradeIdSL) {
+                  await recordFutureTradeOutcomeEvent(supabase, {
+                    userId,
+                    watcherId: watcher.id,
+                    tradeId: activeTradeIdSL,
+                    eventType: 'SL_HIT',
+                    eventTimestamp: new Date().toISOString(),
+                    price: resolvedExitPrice,
+                    pips: -pipsDistance,
+                    realizedR: -1.0,
+                    netPnl: slComputedPnl.netPnl,
+                    grossPnl: slComputedPnl.grossPnl,
+                    sourceTable: 'market_watcher_cron',
+                    sourceRecordId: activeTradeIdSL,
+                    notes: slMsg
+                  });
+                }
+              } catch (evErr: any) {
+                console.warn('[Future Signal Tracker] Notice tracking SL outcome event:', evErr?.message);
+              }
             } catch (tgErr: any) {
               console.error(`[TELEGRAM OUTCOME ERROR] Error sending SL outcome message:`, tgErr);
             }
@@ -1931,6 +1954,28 @@ Reason: ${activeValidation.reason}`);
               });
               await sendTelegramMessage(telegramChatId, tpMsg);
               telegramMessagesSentCount++;
+
+              try {
+                if (activeTradeId) {
+                  await recordFutureTradeOutcomeEvent(supabase, {
+                    userId,
+                    watcherId: watcher.id,
+                    tradeId: activeTradeId,
+                    eventType: 'TP_HIT',
+                    eventTimestamp: new Date().toISOString(),
+                    price: resolvedExitPrice,
+                    pips: pipsDistance,
+                    realizedR: realizedR > 0 ? realizedR : 2.0,
+                    netPnl: tpComputedPnl.netPnl,
+                    grossPnl: tpComputedPnl.grossPnl,
+                    sourceTable: 'market_watcher_cron',
+                    sourceRecordId: activeTradeId,
+                    notes: tpMsg
+                  });
+                }
+              } catch (evErr: any) {
+                console.warn('[Future Signal Tracker] Notice tracking TP outcome event:', evErr?.message);
+              }
             } catch (tgErr: any) {
               console.error(`[TELEGRAM OUTCOME ERROR] Error sending TP outcome message:`, tgErr);
             }
@@ -4201,18 +4246,7 @@ Output ONLY valid JSON.
         let adaptiveReq: any = null;
         let executionResult: any = null;
 
-        // Fetch completed trades to compute consecutive losses for the watcher (Cold Start Protection)
-        let completedTradesForStreak: any[] = [];
-        let consecutiveLosses = 0;
-        try {
-          completedTradesForStreak = await fetchCompletedTradesForAdaptiveLearning(supabase, userId);
-          consecutiveLosses = calculateConsecutiveLossesForWatcher(completedTradesForStreak, watcher.id);
-          console.log(`[Loss-Streak Protection] Watcher ID: ${watcher.id}, Consecutive Losses: ${consecutiveLosses}`);
-        } catch (tradeErr) {
-          console.error('[Completed Trades Fetch Error] Failed to compute consecutive losses:', tradeErr);
-        }
-
-        // Quality Gate Check (QUALITY OVER QUANTITY)
+        // Quality Gate Check (QUALITY OVER QUANTITY — standard 75% baseline; daily risk enforced via Max Daily Loss)
         if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
           qualityResult = evaluateQualityGate({
             ruleScore: ruleDecisionScore,
@@ -4225,7 +4259,6 @@ Output ONLY valid JSON.
             tpValid: Boolean(analysis.takeProfit),
             rrValid: true,
             historicalProbability: histResult.historical_probability,
-            consecutiveLosses: consecutiveLosses,
             ruleDetails: decisionResult.rule_details
           });
 
@@ -4236,12 +4269,12 @@ Output ONLY valid JSON.
           }
         }
 
-        // Equity-Aware Learning & Risk Governor Evaluation
+        // Equity-Aware Learning & Risk Governor Evaluation (using authoritative Daily P&L & configured Max Daily Loss)
         if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
           try {
             const completedTrades = await fetchUserCompletedTrades(supabase, userId);
             const equityMetrics = computeEquityAnalytics(completedTrades);
-            const dailyPnL = computeDailyPnL(completedTrades, accountSize);
+            const dailyPnL = preScanDailyLoss.dailyPnl;
             const equityState = deriveEquityState(accountSize, equityMetrics);
             
             governorResult = evaluateRiskGovernor({
@@ -5619,6 +5652,36 @@ Source: ${brokerQuote.source}`);
         // trade_status = 'ACTIVE', active_trade_id = candidateTradeUuid, entry_price, stop_loss, take_profit, direction, opened_at
         logWatcherEvent('ACTIVE UPDATE START', logCtx, `Updating trade_status = ACTIVE with trade_id: ${candidateTradeUuid}`);
         activeZonesMemoryMap.delete(watcher.id);
+
+        // Automatically track newly generated signal into Signal Backtesting database
+        try {
+          await recordFutureSignalGenerated(supabase, {
+            userId,
+            watcherId: watcher.id,
+            tradeId: candidateTradeUuid || candidateTradeId,
+            signalId: candidateTradeId,
+            symbol: selectedPair,
+            timeframe: selectedTimeframe,
+            direction: analysis.signal,
+            entryPrice: analysis.entryPrice,
+            stopLoss: analysis.stopLoss,
+            takeProfit: analysis.takeProfit,
+            tp1: analysis.tp1 || analysis.takeProfit,
+            tp2: analysis.tp2 || null,
+            tp3: analysis.tp3 || null,
+            lotSize: posSizeResult?.calculatedLotSize ?? null,
+            riskAmount: posSizeResult?.riskAmount ?? null,
+            expectedLoss: posSizeResult?.expectedLoss ?? null,
+            expectedRr: posSizeResult?.actualRr ?? riskRewardStr,
+            confidence: analysis.confidence,
+            strategy: prefsRecord?.strategy_summary || 'Custom Strategy',
+            strategySummary: prefsRecord?.strategy_summary || 'Custom Strategy',
+            timestamp: new Date().toISOString(),
+            rawSignal: signal
+          });
+        } catch (trackerErr: any) {
+          console.warn('[Future Signal Tracker] Notice tracking future signal in cron:', trackerErr?.message);
+        }
         
         let activePayload: any = { 
           trade_status: 'ACTIVE',

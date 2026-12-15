@@ -557,12 +557,15 @@ export default function App() {
     return userProfile?.role === "admin" || session?.user?.email?.trim().toLowerCase() === ADMIN_EMAIL;
   }, [userProfile, session]);
 
-  // Enforce access control on admin-only tabs
+  // Enforce access control on admin-only & authenticated tabs
   useEffect(() => {
-    if (!isAuthLoading && !isAdmin && (activeTab === 'admin' || activeTab === 'backtest')) {
+    if (!isAuthLoading && !isAdmin && activeTab === 'admin') {
       setActiveTab('home');
     }
-  }, [isAuthLoading, isAdmin, activeTab]);
+    if (!isAuthLoading && !session?.user && activeTab === 'backtest') {
+      setActiveTab('home');
+    }
+  }, [isAuthLoading, isAdmin, session, activeTab]);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
     setShowNotification({ message, type: type === 'error' ? 'info' : 'success' });
@@ -1936,10 +1939,24 @@ export default function App() {
       // First ensure local changes are synced to Supabase (so backend checks pass)
       triggerNotification("Synchronizing local setup with Gaks AI...", "info");
       
+      const rawMaxDailyLossStr = String(maxDailyLoss || '').trim();
+      const hasPercentDailyLoss = rawMaxDailyLossStr.includes('%');
+      const parsedWatchMaxDailyLoss = Number(rawMaxDailyLossStr.replace(/[$,\s]/g, ''));
+      if ((accountType === 'personal' || accountType === null) && (hasPercentDailyLoss || !Number.isFinite(parsedWatchMaxDailyLoss) || parsedWatchMaxDailyLoss <= 0)) {
+        const errMsg = "Max Daily Loss Limit must be a positive USD dollar amount greater than $0 (without '%').";
+        setWatcherErrorMessage(errMsg);
+        triggerNotification(errMsg, "error");
+        return;
+      }
+
+      const maxLossCleanStr = Number.isFinite(parsedWatchMaxDailyLoss) && parsedWatchMaxDailyLoss > 0
+        ? String(parsedWatchMaxDailyLoss)
+        : rawMaxDailyLossStr.replace(/[^0-9.]/g, '');
+
       // Save playbooks & preferences to Supabase first so the backend validation doesn't fail on stale cache
       const baseAccountTypeStr = accountType
-        ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`
-        : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxDailyLoss.replace(/[^0-9.]/g, '')}|ANALYSIS:${analysisMode}`;
+        ? `${accountType}|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxLossCleanStr}|ANALYSIS:${analysisMode}`
+        : `personal|MODE:${positionMode}|LOT:${fixedLotSize}|MAXLOSS:${maxLossCleanStr}|ANALYSIS:${analysisMode}`;
       const spreadSyncValidation = validateSpreadProtectionSettingsInput({
         high_spread_protection_enabled: highSpreadProtectionEnabled,
         max_spread_pips: Number(maxSpreadPips),
@@ -1958,6 +1975,9 @@ export default function App() {
           preferred_risk: preferredRisk,
           risk_reward: riskReward,
           account_type: encodedAccountType,
+          ...(Number.isFinite(parsedWatchMaxDailyLoss) && parsedWatchMaxDailyLoss > 0
+            ? { max_daily_loss: parsedWatchMaxDailyLoss }
+            : {}),
           preferred_sessions: preferredSessions,
           preferred_timeframes: preferredTimeframes,
           news_restriction_enabled: personalNewsRestriction,
@@ -2324,10 +2344,14 @@ export default function App() {
       }
     }
 
-    const parsedPersonalMaxDailyLoss = Number(String(maxDailyLoss || '').replace(/[^0-9.-]/g, ''));
+    const rawMaxDailyLossInput = String(maxDailyLoss || '').trim();
+    const cleanedPersonalMaxDailyLoss = rawMaxDailyLossInput.replace(/[$,\s]/g, '');
+    const parsedPersonalMaxDailyLoss = /^-?[0-9]+(?:\.[0-9]+)?$/.test(cleanedPersonalMaxDailyLoss)
+      ? Number(cleanedPersonalMaxDailyLoss)
+      : NaN;
     if (accountType === 'personal' || accountType === null) {
-      if (!Number.isFinite(parsedPersonalMaxDailyLoss) || parsedPersonalMaxDailyLoss <= 0) {
-        const msg = "Max Daily Loss Limit must be a positive USD dollar amount greater than $0.";
+      if (rawMaxDailyLossInput.includes('%') || !Number.isFinite(parsedPersonalMaxDailyLoss) || parsedPersonalMaxDailyLoss <= 0) {
+        const msg = "Max Daily Loss Limit must be a positive USD dollar amount greater than $0 (without '%').";
         setPrefsSaveStatus({ type: 'error', message: msg });
         triggerNotification(msg, "error");
         return;
@@ -3372,22 +3396,27 @@ export default function App() {
             )
           )}
 
-          {/* ==================== TAB 6: BACKTEST (ADMIN ONLY) ==================== */}
+          {/* ==================== TAB 6: BACKTEST ==================== */}
           {activeTab === 'backtest' && (
-            isAdmin ? (
+            session?.user ? (
               <div className="space-y-6">
                 <div className="flex justify-between items-center mb-2 px-1">
                   <div>
                     <h2 className="text-base font-bold tracking-tight text-zinc-900 dark:text-white flex items-center gap-2">
                       <Layers className="w-5 h-5 text-sky-500" />
-                      Deterministic Backtesting Engine
+                      Gaks AI Backtesting Studio
                     </h2>
-                    <p className="text-[11px] text-zinc-500 mt-0.5">Test custom strategy rules on historical premium data with 100% precision.</p>
+                    <p className="text-[11px] text-zinc-500 mt-0.5">
+                      {isAdmin
+                        ? 'Analyze verified historical signal outcomes and run deterministic candle-based simulations.'
+                        : 'Analyze your historical signal performance and simulate starting capital & risk compounding.'}
+                    </p>
                   </div>
                 </div>
                 <BacktestPage 
                   fetchWithAuth={fetchWithAuth} 
-                  showToast={showToast} 
+                  showToast={showToast}
+                  isAdmin={isAdmin}
                   // Configured Risk Sync
                   accountType={accountType}
                   globalCapital={capital === 'Custom' ? customCapital : capital}
@@ -3402,9 +3431,9 @@ export default function App() {
             ) : (
               <div className="p-8 rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e]/60 space-y-4 text-center my-8">
                 <Shield className="w-10 h-10 text-zinc-400 mx-auto" />
-                <h3 className="text-base font-semibold text-zinc-900 dark:text-white">Access Restricted</h3>
+                <h3 className="text-base font-semibold text-zinc-900 dark:text-white">Sign In Required</h3>
                 <p className="text-xs text-zinc-500 max-w-md mx-auto">
-                  The Backtesting Engine is restricted to administrators.
+                  Please sign in to inspect your historical signal backtesting metrics.
                 </p>
                 <button
                   onClick={() => setActiveTab('home')}
@@ -3485,8 +3514,8 @@ export default function App() {
             </div>
           </button>
 
-          {/* Backtest Tab (Admin Only) */}
-          {isAdmin && (
+          {/* Backtest Tab (Signed-in Users: Signal Backtest; Admins: Signal + Candle Backtest) */}
+          {session?.user && (
             <button
               onClick={() => setActiveTab('backtest')}
               className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${

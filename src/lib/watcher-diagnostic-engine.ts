@@ -538,7 +538,7 @@ export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promis
     timestamp: new Date().toISOString()
   });
 
-  // Gate 4: Quality Gate
+  // Gate 4: Quality Gate (standard 75% quality gate; daily risk governed by Max Daily Loss)
   const qualityRes = evaluateQualityGate({
     ruleScore: Math.round(decisionResult.decision_score * 100),
     marketStructure: marketStructure,
@@ -546,8 +546,7 @@ export async function runWatcherDiagnosticReplay(options: ReplayOptions): Promis
     direction: (parsedSetup?.direction || 'NO_TRADE') as 'BUY' | 'SELL' | 'NO_TRADE',
     slValid: true,
     tpValid: true,
-    rrValid: true,
-    consecutiveLosses: 0
+    rrValid: true
   });
 
   gatesList.push({

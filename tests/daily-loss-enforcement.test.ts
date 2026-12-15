@@ -792,7 +792,8 @@ test('11 & 12. Emergency breach protection cancels pending orders, closes only v
       preferred_risk: '1%',
       risk_reward: '1:2',
       max_daily_loss: 1,
-      account_type: 'personal|MAXLOSS:1'
+      emergency_liquidation_on_daily_loss: true,
+      account_type: 'personal|MAXLOSS:1|AUTOLIQ:TRUE'
     }],
     watchers: [
       {
@@ -916,6 +917,58 @@ test('11 & 12. Emergency breach protection cancels pending orders, closes only v
   const jpyWatcher = supabase.tables.watchers.find(w => w.id === 'w-bot-fail');
   assert.equal(eurWatcher?.trade_status, 'COOLDOWN', 'Verified closed bot watcher transitions to COOLDOWN');
   assert.equal(jpyWatcher?.trade_status, 'ACTIVE', 'Unverified close watcher must remain ACTIVE, not falsely closed');
+
+  // Verify default policy WITHOUT emergency liquidation opt-in does NOT auto-liquidate existing open positions
+  clearInMemoryDailyLossTestState();
+  const closedCallsDefault: string[] = [];
+  const defaultBroker: BrokerExecutionProvider = {
+    ...mockBroker,
+    async closePosition(symbol): Promise<boolean> {
+      closedCallsDefault.push(symbol);
+      return true;
+    }
+  };
+  const supabaseDefault = createStatefulMockSupabase({
+    trading_preferences: [{
+      user_id: 'u-dl-no-autoliq',
+      capital: '$100',
+      preferred_risk: '1%',
+      risk_reward: '1:2',
+      max_daily_loss: 1,
+      account_type: 'personal|MAXLOSS:1'
+    }],
+    watchers: [{
+      id: 'w-open-default',
+      user_id: 'u-dl-no-autoliq',
+      status: 'active',
+      trade_status: 'ACTIVE',
+      active_trade_id: 'tr-open-default',
+      selected_pair: 'EURUSD',
+      direction: 'BUY',
+      entry_price: 1.10000,
+      stop_loss: 1.09800,
+      lot_size: 0.01,
+      execution_source: 'LIVE',
+      opened_at: '2026-09-25T14:00:00Z'
+    }]
+  }, 'u-dl-no-autoliq');
+  const defaultCfg = await resolveAuthoritativeAccountConfig({ userId: 'u-dl-no-autoliq', supabase: supabaseDefault });
+  const defaultBreach = await handleDailyLossPostEventCheck({
+    supabase: supabaseDefault,
+    userId: 'u-dl-no-autoliq',
+    accountConfig: defaultCfg,
+    now,
+    brokerProvider: defaultBroker,
+    brokerAccount: {
+      accountId: 'live-broker-2', currency: 'USD', balance: 100, equity: 98.50,
+      marginUsed: 10, marginAvailable: 88.50, unrealizedPnL: -1.50, leveragedAmount: 0, status: 'ENABLED'
+    },
+    executionMode: 'LIVE',
+    liveQuotesBySymbol: { EURUSD: { bid: 1.09850, ask: 1.09852, timestamp: now.getTime() } }
+  });
+  assert.equal(defaultBreach.locked, true);
+  assert.equal(closedCallsDefault.length, 0, 'Existing open positions MUST NOT be auto-liquidated without explicit user authorization');
+  assert.equal(supabaseDefault.tables.watchers[0].trade_status, 'ACTIVE', 'Open watcher stays ACTIVE when auto-liquidation is disabled');
 });
 
 // ---------------------------------------------------------------------------

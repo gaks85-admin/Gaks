@@ -17,7 +17,7 @@ import { normalizeConfidence } from "../confidence-engine.js";
 import { resolveUserGeminiKey, classifyAndRedactGeminiError } from "../gemini-key-resolver.js";
 import { checkAndIncrementGeminiBudget } from "../gemini-budget-tracker.js";
 import { executeBoundedGeminiCall, GEMINI_MARKET_WATCHER_MODEL } from "../geminiWrapper.js";
-import { computeEquityAnalytics, deriveEquityState, fetchUserCompletedTrades, computeDailyPnL } from "../equity-learning-engine.js";
+import { computeEquityAnalytics, deriveEquityState, fetchUserCompletedTrades } from "../equity-learning-engine.js";
 import { evaluateRiskGovernor } from "../risk-governor.js";
 import { evaluateAdaptiveLearning, fetchCompletedTradesForAdaptiveLearning } from "../adaptive-learning-engine.js";
 import { evaluateQualityGate, calculateAdaptiveQualityRequirement } from "../quality-gate.js";
@@ -1958,7 +1958,7 @@ Fallback: NO_TRADE`.trim());
       }
     }
 
-    // Quality Gate Check (QUALITY OVER QUANTITY)
+    // Quality Gate Check (QUALITY OVER QUANTITY — standard 75% baseline; daily risk governed by Max Daily Loss)
     let qualityResult: any = null;
     if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
       qualityResult = evaluateQualityGate({
@@ -1979,6 +1979,7 @@ Fallback: NO_TRADE`.trim());
       if (!qualityResult.passed) {
         console.log(`[Signal Quality] Signal rejected by Quality Gate for ${symbol}: ${qualityResult.reason} (Score: ${qualityResult.qualityScore})`);
         analysis.signal = 'NO_TRADE';
+        analysis.reasoning = [`Quality Gate REJECT: ${qualityResult.reason}`];
       }
     }
 
@@ -2158,12 +2159,12 @@ Reason: ${adaptiveReq.reason}
       }
     }
 
-    // Equity-Aware Learning & Risk Governor Evaluation
+    // Equity-Aware Learning & Risk Governor Evaluation (using authoritative Daily P&L & configured Max Daily Loss)
     if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
       try {
         const completedTrades = await fetchUserCompletedTrades(supabase, userId);
         const equityMetrics = computeEquityAnalytics(completedTrades);
-        const dailyPnL = computeDailyPnL(completedTrades, accountSize);
+        const dailyPnL = preScanDailyLoss.dailyPnl;
         const equityState = deriveEquityState(accountSize, equityMetrics);
         
         governorResult = evaluateRiskGovernor({
@@ -2389,7 +2390,20 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
           spreadGateStatus: spreadGateOutcome.status,
           spreadEvaluation: spreadGateOutcome.auditRecord,
           zone: currentZone,
-          analysis
+          analysis,
+          data: {
+            watcher_id: watcher.id,
+            user_id: userId,
+            account_type: resolvedAccountType,
+            pair: symbol,
+            signal: analysis.signal,
+            confidence: analysis.confidence ?? 0,
+            status: spreadGateOutcome.status,
+            spreadGateStatus: spreadGateOutcome.status,
+            spreadEvaluation: spreadGateOutcome.auditRecord,
+            zone: currentZone,
+            analysis
+          }
         });
       }
     }
@@ -2741,7 +2755,18 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       user_id: userId,
       account_type: resolvedAccountType,
       zone: currentZone,
-      analysis
+      analysis,
+      data: {
+        watcher_id: watcher.id,
+        user_id: userId,
+        account_type: resolvedAccountType,
+        pair: symbol,
+        signal: analysis.signal,
+        confidence: analysis.confidence ?? 0,
+        status: finalBranch,
+        zone: currentZone,
+        analysis
+      }
     });
 
   } catch (err: any) {

@@ -38,6 +38,10 @@ import { defaultEconomicEventService } from '../src/lib/economic-event-service.j
 import { runBacktest } from '../src/lib/backtest-engine.js';
 import scanHandler from '../src/lib/watcher-handlers/scan.js';
 import { resolveAuthoritativeAccountConfig } from '../src/lib/account-config-resolver.js';
+import {
+  runHistoricalReconciliation,
+  getStoredReconciliationReport
+} from '../src/lib/historical-reconciliation-engine.js';
 
 export async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -1498,6 +1502,137 @@ async function backtest_runs_handler(req: any, res: any) {
   }
 }
 
+async function reconciliation_run_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method Not Allowed" });
+
+  // Defense-in-depth: re-verify server-side admin privileges
+  const adminCheck = await verifyAdminAuth(req, supabase);
+  if (!adminCheck.isAdmin || !adminCheck.userId) {
+    return res.status(adminCheck.statusCode || 403).json({
+      success: false,
+      error: adminCheck.error || "Forbidden"
+    });
+  }
+
+  try {
+    const dryRun = Boolean(req.body?.dryRun === true || req.query?.dryRun === 'true');
+    const userIdFilter =
+      typeof req.body?.userId === 'string' && req.body.userId.trim()
+        ? req.body.userId.trim()
+        : typeof req.query?.userId === 'string' && req.query.userId.trim()
+          ? req.query.userId.trim()
+          : null;
+
+    const report = await runHistoricalReconciliation({
+      supabase,
+      triggeredByUserId: adminCheck.userId,
+      triggeredByEmail: adminCheck.email,
+      dryRun,
+      userIdFilter
+    });
+
+    return res.status(200).json({
+      success: true,
+      report
+    });
+  } catch (err: any) {
+    const safeErr = sanitizeErrorMessage(err);
+    console.error('[Admin Reconciliation Run Error]:', safeErr);
+    return res.status(500).json({ success: false, error: safeErr });
+  }
+}
+
+async function reconciliation_report_handler(req: any, res: any, supabaseArg?: any) {
+  const supabase = supabaseArg || getSupabase();
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method !== "GET") return res.status(405).json({ success: false, error: "Method Not Allowed" });
+
+  // Defense-in-depth: re-verify server-side admin privileges
+  const adminCheck = await verifyAdminAuth(req, supabase);
+  if (!adminCheck.isAdmin || !adminCheck.userId) {
+    return res.status(adminCheck.statusCode || 403).json({
+      success: false,
+      error: adminCheck.error || "Forbidden"
+    });
+  }
+
+  try {
+    const live = req.query?.live === 'true' || req.query?.refresh === 'true';
+    const runId = typeof req.query?.runId === 'string' ? req.query.runId.trim() : null;
+    const userIdFilter = typeof req.query?.userId === 'string' && req.query.userId.trim() ? req.query.userId.trim() : null;
+
+    const stored = await getStoredReconciliationReport(supabase, { runId, userIdFilter });
+
+    if (live || !stored.latestRun) {
+      const dryRunReport = await runHistoricalReconciliation({
+        supabase,
+        triggeredByUserId: adminCheck.userId,
+        triggeredByEmail: adminCheck.email,
+        dryRun: true,
+        userIdFilter
+      });
+
+      return res.status(200).json({
+        success: true,
+        source: live ? 'live_dry_run' : 'live_dry_run_initial',
+        schemaReady: stored.schemaReady,
+        report: dryRunReport,
+        recentRuns: stored.recentRuns
+      });
+    }
+
+    const trades = stored.trades || [];
+    const matchedTrades = trades.filter((t: any) =>
+      ['WIN', 'LOSS', 'PARTIAL', 'CANCELLED'].includes(String(t.reconciliation_status || ''))
+    );
+    const ambiguousMatches = trades.filter((t: any) => t.reconciliation_status === 'NEEDS_REVIEW');
+    const unresolvedTrades = trades.filter((t: any) => t.reconciliation_status === 'UNRESOLVED');
+
+    return res.status(200).json({
+      success: true,
+      source: 'stored_run',
+      schemaReady: stored.schemaReady,
+      latestRun: stored.latestRun,
+      recentRuns: stored.recentRuns,
+      eventsCount: stored.eventsCount,
+      report: {
+        runId: stored.latestRun.id,
+        runMode: stored.latestRun.run_mode,
+        startedAt: stored.latestRun.started_at,
+        completedAt: stored.latestRun.completed_at,
+        sourceTablesAudit: stored.latestRun.source_tables_checked || [],
+        summary: stored.latestRun.report_snapshot?.summary || {
+          discoveredSignalsCount: stored.latestRun.discovered_signals_count,
+          matchedTradesCount: stored.latestRun.matched_trades_count,
+          unmatchedOutcomesCount: stored.latestRun.unmatched_outcomes_count,
+          ambiguousMatchesCount: stored.latestRun.ambiguous_matches_count,
+          unresolvedTradesCount: stored.latestRun.unresolved_trades_count,
+          openTradesCount: stored.latestRun.open_trades_count,
+          cancelledTradesCount: stored.latestRun.cancelled_trades_count,
+          partialTradesCount: stored.latestRun.partial_trades_count
+        },
+        perUserBreakdown: stored.latestRun.report_snapshot?.perUserBreakdown || [],
+        discoveredSignals: trades,
+        matchedTrades,
+        unmatchedOutcomes: stored.latestRun.report_snapshot?.unmatchedOutcomes || [],
+        ambiguousMatches,
+        unresolvedTrades,
+        unrecoverableGaps: stored.latestRun.unrecoverable_gaps || []
+      }
+    });
+  } catch (err: any) {
+    const safeErr = sanitizeErrorMessage(err);
+    console.error('[Admin Reconciliation Report Error]:', safeErr);
+    return res.status(500).json({ success: false, error: safeErr });
+  }
+}
+
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
   // CORS configuration
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -1536,6 +1671,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     });
 
     // Precise route matching to avoid overlap between /run and /runs
+    if (pathname.endsWith('/reconciliation/run')) return reconciliation_run_handler(req, res, supabase);
+    if (pathname.endsWith('/reconciliation/report')) return reconciliation_report_handler(req, res, supabase);
     if (pathname.endsWith('/backtest/runs')) return backtest_runs_handler(req, res);
     if (pathname.endsWith('/backtest/run')) return backtest_run_handler(req, res);
     if (pathname.endsWith('/backtest/datasets')) return backtest_dataset_handler(req, res);

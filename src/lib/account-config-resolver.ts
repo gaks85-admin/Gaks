@@ -41,6 +41,9 @@ export interface ResolvedAccountConfig {
   maxDailyRiskStr: string;
   maxDailyLossConfiguredExplicitly?: boolean;
   maxDailyLossExplicitInvalid?: boolean;
+  dailyResetTime?: string;
+  dailyResetTimezone?: string;
+  emergencyLiquidationOnDailyLoss?: boolean;
   analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
   configSource: 'prop_firm_settings' | 'trading_preferences' | 'unavailable';
   firmName: string | null;
@@ -106,6 +109,9 @@ function buildInvalidResult(
     riskRewardStr: '1:2',
     maxDailyLossAmount: 0,
     maxDailyRiskStr: '0%',
+    dailyResetTime: '00:00',
+    dailyResetTimezone: 'UTC',
+    emergencyLiquidationOnDailyLoss: false,
     analysisMode: 'HYBRID',
     configSource: 'unavailable',
     firmName: partial?.firmName ?? null,
@@ -286,6 +292,12 @@ export async function resolveAuthoritativeAccountConfig(
       maxDailyRiskStr,
       maxDailyLossConfiguredExplicitly: true,
       maxDailyLossExplicitInvalid: false,
+      dailyResetTime: String(propFirmSettings.daily_reset_time || '00:00').trim() || '00:00',
+      dailyResetTimezone: String(propFirmSettings.daily_reset_timezone || 'UTC').trim() || 'UTC',
+      emergencyLiquidationOnDailyLoss: Boolean(
+        propFirmSettings.emergency_liquidation_on_daily_loss === true ||
+        tokens.autoLiquidateOnDailyLoss === true
+      ),
       analysisMode,
       configSource: 'prop_firm_settings',
       firmName: firmName || 'Prop Firm',
@@ -339,18 +351,24 @@ export async function resolveAuthoritativeAccountConfig(
 
   if (prefsRecord.max_daily_loss !== undefined && prefsRecord.max_daily_loss !== null && String(prefsRecord.max_daily_loss).trim() !== '') {
     maxDailyLossConfiguredExplicitly = true;
-    const parsedCol = parseNumericField(prefsRecord.max_daily_loss);
-    if (parsedCol !== null && parsedCol > 0) {
-      maxDailyLossAmount = parsedCol;
-    } else {
+    const rawColStr = String(prefsRecord.max_daily_loss).trim();
+    if (rawColStr.includes('%')) {
+      // Dollar-denominated limit must never be confused with a percentage
       maxDailyLossExplicitInvalid = true;
+    } else {
+      const parsedCol = parseNumericField(rawColStr);
+      if (parsedCol !== null && parsedCol > 0) {
+        maxDailyLossAmount = parsedCol;
+      } else {
+        maxDailyLossExplicitInvalid = true;
+      }
     }
-  } else if (tokens.maxDailyLoss !== undefined) {
-    maxDailyLossConfiguredExplicitly = true;
-    maxDailyLossAmount = tokens.maxDailyLoss;
   } else if (tokens.maxDailyLossExplicitInvalid) {
     maxDailyLossConfiguredExplicitly = true;
     maxDailyLossExplicitInvalid = true;
+  } else if (tokens.maxDailyLoss !== undefined) {
+    maxDailyLossConfiguredExplicitly = true;
+    maxDailyLossAmount = tokens.maxDailyLoss;
   } else if (prefsRecord.max_daily_risk !== undefined && prefsRecord.max_daily_risk !== null && String(prefsRecord.max_daily_risk).trim() !== '') {
     maxDailyLossConfiguredExplicitly = true;
     const rawRiskStr = String(prefsRecord.max_daily_risk).trim();
@@ -369,7 +387,7 @@ export async function resolveAuthoritativeAccountConfig(
       userId,
       'personal',
       'INVALID_DAILY_LOSS_LIMIT',
-      `Personal maximum daily loss limit is invalid (${String(prefsRecord.max_daily_loss ?? prefsRecord.max_daily_risk ?? 'invalid')}). Set a positive dollar amount (> $0).`,
+      `Personal maximum daily loss limit is invalid (${String(prefsRecord.max_daily_loss ?? prefsRecord.max_daily_risk ?? 'invalid')}). Set a positive USD dollar amount (> $0, without '%').`,
       { analysisMode, riskRewardStr, maxDailyLossConfiguredExplicitly: true, maxDailyLossExplicitInvalid: true }
     );
   }
@@ -380,6 +398,14 @@ export async function resolveAuthoritativeAccountConfig(
     (tokens.maxDailyLoss !== undefined ? `$${tokens.maxDailyLoss}` : undefined) ??
     prefsRecord.max_daily_risk ??
     '$100'
+  );
+  const dailyResetTime = String(prefsRecord.daily_reset_time || '00:00').trim() || '00:00';
+  const dailyResetTimezone = String(
+    prefsRecord.daily_reset_timezone || prefsRecord.trading_timezone || prefsRecord.timezone || 'UTC'
+  ).trim() || 'UTC';
+  const emergencyLiquidationOnDailyLoss = Boolean(
+    prefsRecord.emergency_liquidation_on_daily_loss === true ||
+    tokens.autoLiquidateOnDailyLoss === true
   );
 
   return {
@@ -399,6 +425,9 @@ export async function resolveAuthoritativeAccountConfig(
     maxDailyRiskStr,
     maxDailyLossConfiguredExplicitly,
     maxDailyLossExplicitInvalid: false,
+    dailyResetTime,
+    dailyResetTimezone,
+    emergencyLiquidationOnDailyLoss,
     analysisMode,
     configSource: 'trading_preferences',
     firmName: null,

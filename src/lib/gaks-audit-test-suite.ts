@@ -53,8 +53,8 @@ export async function runGaksAuditTests() {
     assert(minutesDiff === 5, `Expected 5 minutes cooldown for BREAKEVEN, got ${minutesDiff}`);
   });
 
-  // 4. 2 consecutive losses -> stronger quality requirement (min 80%)
-  test("Test 4: 2 consecutive losses increases required quality threshold to 80%", () => {
+  // 4. 2 consecutive losses -> maintains standard 75% quality requirement unless explicitly configured
+  test("Test 4: 2 consecutive losses maintain standard 75% quality threshold without unconfigured escalation", () => {
     const trades = [
       { outcome: 'STOP_LOSS', created_at: new Date(Date.now() - 1000).toISOString() },
       { outcome: 'LOSS', created_at: new Date(Date.now() - 2000).toISOString() }
@@ -74,13 +74,13 @@ export async function runGaksAuditTests() {
       consecutiveLosses
     });
 
-    assert(res.minRequired === 80, `Expected minRequired to be 80, got ${res.minRequired}`);
-    assert(res.passed === false, `Score 78 should fail requirement 80`);
-    assert(res.action === 'NO_TRADE', `Action should be NO_TRADE`);
+    assert(res.minRequired === 75, `Expected minRequired to remain 75, got ${res.minRequired}`);
+    assert(res.passed === true, `Score 78 should pass standard 75% quality gate`);
+    assert(res.action === 'CONTINUE_TO_RISK', `Action should be CONTINUE_TO_RISK`);
   });
 
-  // 5. 3 consecutive losses -> stronger quality requirement (min 85%)
-  test("Test 5: 3 consecutive losses increases required quality threshold to 85%", () => {
+  // 5. 3 consecutive losses -> maintains standard 75% quality requirement
+  test("Test 5: 3 consecutive losses maintain standard 75% quality threshold without blocking", () => {
     const trades = [
       { outcome: 'STOP_LOSS', created_at: new Date(Date.now() - 1000).toISOString() },
       { outcome: 'STOP_LOSS', created_at: new Date(Date.now() - 2000).toISOString() },
@@ -101,12 +101,12 @@ export async function runGaksAuditTests() {
       consecutiveLosses
     });
 
-    assert(res.minRequired === 85, `Expected minRequired to be 85, got ${res.minRequired}`);
-    assert(res.passed === false, `Score 82 should fail requirement 85`);
+    assert(res.minRequired === 75, `Expected minRequired to remain 75, got ${res.minRequired}`);
+    assert(res.passed === true, `Score 82 should pass standard 75% quality gate`);
   });
 
-  // 6. 4 consecutive losses -> NO_TRADE
-  test("Test 6: 4 consecutive losses rejects all new trades with NO_TRADE", () => {
+  // 6. 4 consecutive losses -> NOT blocked by unconfigured streak; standard 75% quality gate & explicit rule still work
+  test("Test 6: 4 consecutive losses do NOT block standard Quality Gate unless explicitly configured", () => {
     const trades = [
       { outcome: 'LOSS', created_at: new Date(Date.now() - 1000).toISOString() },
       { outcome: 'STOP_LOSS', created_at: new Date(Date.now() - 2000).toISOString() },
@@ -116,8 +116,8 @@ export async function runGaksAuditTests() {
     const consecutiveLosses = calculateConsecutiveLossesForWatcher(trades);
     assert(consecutiveLosses === 4, `Expected 4 consecutive losses, got ${consecutiveLosses}`);
 
-    const res = evaluateQualityGate({
-      ruleScore: 100, // even perfect 100 score
+    const resUnconfigured = evaluateQualityGate({
+      ruleScore: 80,
       marketStructure: {},
       mandatoryRulesPassed: true,
       direction: 'BUY',
@@ -128,9 +128,21 @@ export async function runGaksAuditTests() {
       consecutiveLosses
     });
 
-    assert(res.passed === false, `4 consecutive losses must result in passed = false`);
-    assert(res.action === 'NO_TRADE', `Action must be NO_TRADE`);
-    assert(res.reason.includes('4 consecutive losses'), `Reason should mention 4 consecutive losses`);
+    assert(resUnconfigured.passed === true, `4 consecutive losses must NOT block when daily loss limit is governing`);
+    assert(resUnconfigured.action === 'CONTINUE_TO_RISK', `Action must be CONTINUE_TO_RISK`);
+
+    const resLowScore = evaluateQualityGate({
+      ruleScore: 70,
+      marketStructure: {},
+      mandatoryRulesPassed: true,
+      direction: 'BUY',
+      slValid: true,
+      tpValid: true,
+      rrValid: true,
+      minQualityThreshold: 75,
+      consecutiveLosses
+    });
+    assert(resLowScore.passed === false && resLowScore.action === 'NO_TRADE', `Scores below 75% still fail Quality Gate`);
   });
 
   // 7. 4 losses with an ACTIVE trade -> ACTIVE trade reconciliation still works
@@ -169,8 +181,8 @@ export async function runGaksAuditTests() {
     assert(streak === 1, `Expected streak of 1 (ignoring invalid/error outcomes), got ${streak}`);
   });
 
-  // 10. Loss streak works with fewer than 10 historical trades
-  test("Test 10: Loss streak protection works even with sample size < 10 (cold start)", () => {
+  // 10. Cold start (< 10 trades) maintains standard 75% quality gate
+  test("Test 10: Cold start (< 10 historical trades) maintains standard 75% Quality Gate", () => {
     const sampleSize3Trades = [
       { outcome: 'STOP_LOSS', created_at: new Date(Date.now() - 1000).toISOString() },
       { outcome: 'STOP_LOSS', created_at: new Date(Date.now() - 2000).toISOString() }
@@ -190,7 +202,8 @@ export async function runGaksAuditTests() {
       minQualityThreshold: 75,
       consecutiveLosses
     });
-    assert(res.minRequired === 80, `Required quality is 80 despite <10 sample size`);
+    assert(res.minRequired === 75, `Required quality remains 75% despite 2 losses & <10 sample size`);
+    assert(res.passed === true, `Score 78 passes standard 75% quality gate`);
   });
 
   // 11. Overlapping cron runs cannot bypass cooldown

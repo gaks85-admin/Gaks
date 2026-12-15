@@ -34,8 +34,12 @@ export class SafetyGovernor {
       return { isHalted: true, reason: `Daily loss limit exceeded: ${dailyLossPercent.toFixed(2)}%`, type: 'DAILY_LOSS_LIMIT', haltedAt: Date.now() };
     }
 
-    // 3. Consecutive Losses
-    if (consecutiveLosses >= this.limits.maxConsecutiveLosses) {
+    // 3. Consecutive Losses (only enforced when explicitly configured as a finite positive limit)
+    if (
+      Number.isFinite(this.limits.maxConsecutiveLosses) &&
+      this.limits.maxConsecutiveLosses > 0 &&
+      consecutiveLosses >= this.limits.maxConsecutiveLosses
+    ) {
       return { isHalted: true, reason: `Max consecutive losses reached: ${consecutiveLosses}`, type: 'MAX_CONSECUTIVE_LOSSES', haltedAt: Date.now() };
     }
 
@@ -53,7 +57,7 @@ export class SafetyGovernor {
 
 export const defaultSafetyLimits: TradingLimits = {
   maxDailyLossPercentage: 3.0,
-  maxConsecutiveLosses: 5,
+  maxConsecutiveLosses: Infinity,
   maxOpenPositions: 10,
   maxDailyExecutions: 20,
   maxSpreadPips: 5,

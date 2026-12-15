@@ -24,6 +24,7 @@ export interface PropFirmSettings {
   news_restriction_enabled: boolean;
   news_buffer_before_minutes: number;
   news_buffer_after_minutes: number;
+  emergency_liquidation_on_daily_loss?: boolean | null;
   high_watermark_balance?: number | null;
   high_watermark_equity?: number | null;
   created_at?: string;
@@ -38,6 +39,7 @@ export interface AccountTypeTokens {
   fixedLotSize?: number;
   maxDailyLoss?: number;
   maxDailyLossExplicitInvalid?: boolean;
+  autoLiquidateOnDailyLoss?: boolean;
   analysisMode?: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY';
   zoneBoundaryMode?: 'FULL_CANDLE' | 'BODY_TO_WICK';
 }
@@ -103,6 +105,7 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
   let fixedLotSize: number | undefined;
   let maxDailyLoss: number | undefined;
   let maxDailyLossExplicitInvalid = false;
+  let autoLiquidateOnDailyLoss: boolean | undefined;
   let analysisMode: 'HYBRID' | 'RULE_ONLY' | 'AI_ONLY' | undefined;
   let zoneBoundaryMode: 'FULL_CANDLE' | 'BODY_TO_WICK' | undefined;
 
@@ -117,13 +120,21 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
       if (Number.isFinite(lotNum) && lotNum > 0) fixedLotSize = lotNum;
     } else if (upper.startsWith('MAXLOSS:')) {
       const rawVal = upper.slice(8).trim();
-      const cleanedVal = rawVal.replace(/[^0-9.-]/g, '');
-      const maxNum = cleanedVal ? parseFloat(cleanedVal) : NaN;
-      if (Number.isFinite(maxNum) && maxNum > 0) {
-        maxDailyLoss = maxNum;
-      } else if (rawVal.length > 0) {
+      if (rawVal.includes('%')) {
         maxDailyLossExplicitInvalid = true;
+      } else {
+        const cleanedVal = rawVal.replace(/[$,\s]/g, '');
+        const maxNum = /^-?[0-9]+(?:\.[0-9]+)?$/.test(cleanedVal) ? Number(cleanedVal) : NaN;
+        if (Number.isFinite(maxNum) && maxNum > 0) {
+          maxDailyLoss = maxNum;
+        } else if (rawVal.length > 0) {
+          maxDailyLossExplicitInvalid = true;
+        }
       }
+    } else if (upper === 'AUTOLIQ:TRUE' || upper === 'AUTOLIQ:1') {
+      autoLiquidateOnDailyLoss = true;
+    } else if (upper === 'AUTOLIQ:FALSE' || upper === 'AUTOLIQ:0') {
+      autoLiquidateOnDailyLoss = false;
     } else if (upper.startsWith('ANALYSIS:')) {
       const modeVal = upper.slice(9).trim();
       if (modeVal === 'HYBRID' || modeVal === 'RULE_ONLY' || modeVal === 'AI_ONLY') {
@@ -145,6 +156,7 @@ export function extractAccountTypeTokens(rawType?: string | null): AccountTypeTo
     fixedLotSize,
     maxDailyLoss,
     maxDailyLossExplicitInvalid,
+    autoLiquidateOnDailyLoss,
     analysisMode,
     zoneBoundaryMode
   };

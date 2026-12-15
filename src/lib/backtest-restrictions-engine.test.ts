@@ -189,25 +189,24 @@ async function runTestSuite() {
   });
 
   // Now consecutive losses = 2. Cooldown expires at 21:00 + 4h = 2026-06-18 01:00.
-  // Evaluate at 2026-06-18 02:00:00Z (after cooldown) with score 76 (should fail: needs >= 80)
-  const fail2Loss = govQG.evaluateCandidate({
+  // Standard 75% Quality Gate remains active without unconfigured consecutive-loss escalation
+  const pass76At2Loss = govQG.evaluateCandidate({
     timestamp: '2026-06-18T02:00:00Z',
     symbol: 'EURUSD',
     timeframe: 'M15',
     direction: 'BUY',
     confidence: 76
   });
-  assert(fail2Loss.passed === false && fail2Loss.blockedGate === 'QUALITY_GATE', 'Candidate with score 76 fails under 2-loss streak (requires 80%)');
+  assert(pass76At2Loss.passed === true, 'Candidate with score 76 passes under 2-loss streak when maxConsecutiveLosses is unconfigured (75% baseline)');
 
-  // Candidate with score 82 passes under 2-loss streak
-  const pass2Loss = govQG.evaluateCandidate({
+  const fail70At2Loss = govQG.evaluateCandidate({
     timestamp: '2026-06-18T02:00:00Z',
     symbol: 'EURUSD',
     timeframe: 'M15',
     direction: 'BUY',
-    confidence: 82
+    confidence: 70
   });
-  assert(pass2Loss.passed === true, 'Candidate with score 82 passes under 2-loss streak (threshold 80%)');
+  assert(fail70At2Loss.passed === false && fail70At2Loss.blockedGate === 'QUALITY_GATE', 'Candidate with score 70 fails standard 75% Quality Gate under 2-loss streak');
 
   // Simulate 3rd and 4th consecutive loss
   govQG.onTradeClosed({
@@ -260,15 +259,15 @@ async function runTestSuite() {
     exitReason: 'STOP_LOSS'
   });
 
-  // Now consecutive losses = 4. Even a score of 98 must be rejected outright (101% requirement)
-  const fail4Loss = govQG.evaluateCandidate({
+  // 4 consecutive losses do NOT block standard Quality Gate unless explicitly configured; score 98 passes, score 70 fails
+  const passAt4Loss = govQG.evaluateCandidate({
     timestamp: '2026-06-18T15:00:00Z',
     symbol: 'EURUSD',
     timeframe: 'M15',
     direction: 'BUY',
     confidence: 98
   });
-  assert(fail4Loss.passed === false && fail4Loss.blockedGate === 'QUALITY_GATE', 'Candidate rejected when consecutive losses >= 4');
+  assert(passAt4Loss.passed === true, 'Candidate with score 98 passes at 4 consecutive losses when maxConsecutiveLosses is unconfigured');
 
   // -------------------------------------------------------------------------
   // TEST GROUP 4: Post-Trade Cooldown (4-Hour Loss vs 5-Minute Win/Breakeven)
@@ -959,7 +958,7 @@ async function runTestSuite() {
   govSmallLoss.onTradeClosed(tradeSmallLoss);
   assert(govSmallLoss.getConsecutiveLosses() === 3, 'Small negative loss (-$5.00) increments streak to 3 (does not reset)');
 
-  // Test 8E: Candidate quality threshold parity after breakeven vs after 3 losses
+  // Test 8E: Candidate quality threshold parity (standard 75% applies after breakeven and after 3 losses)
   const evalAfterBE = govStreakBE.evaluateCandidate({
     timestamp: '2026-06-17T15:00:00Z',
     symbol: 'EURUSD',
@@ -976,7 +975,16 @@ async function runTestSuite() {
     direction: 'BUY',
     confidence: 82
   });
-  assert(evalAfter3Loss.passed === false && evalAfter3Loss.blockedGate === 'QUALITY_GATE', 'Candidate after 3 losses receives 85% requirement and fails');
+  assert(evalAfter3Loss.passed === true, 'Candidate after 3 losses with remaining daily budget passes standard 75% quality threshold');
+
+  const evalAfter3LossBelow75 = govStreak3Loss.evaluateCandidate({
+    timestamp: '2026-06-17T15:00:00Z',
+    symbol: 'EURUSD',
+    timeframe: 'M15',
+    direction: 'BUY',
+    confidence: 74
+  });
+  assert(evalAfter3LossBelow75.passed === false && evalAfter3LossBelow75.blockedGate === 'QUALITY_GATE', 'Candidate below 75% quality fails QUALITY_GATE');
 
   // -------------------------------------------------------------------------
   // TEST GROUP 9: Sequential Gate Order & Non-Double Counting

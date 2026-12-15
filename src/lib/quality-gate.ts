@@ -1,6 +1,7 @@
 // src/lib/quality-gate.ts
 
 import type { EvaluatedRuleDetail } from './decision-engine.js';
+import { calculateConsecutiveLossesWithinWindow } from './watcher-loss-streak.js';
 
 export interface QualityGateInput {
   ruleScore: number; // 0-100 from decision engine
@@ -14,7 +15,8 @@ export interface QualityGateInput {
   rrValid: boolean;
   historicalProbability?: number; // 0-100 if available
   minQualityThreshold?: number; // Default 75
-  consecutiveLosses?: number; // Optional consecutive losses from watcher history
+  consecutiveLosses?: number; // Informational / optional when explicit maxConsecutiveLosses rule is configured
+  maxConsecutiveLosses?: number; // Disabled unless explicitly configured > 0 by user risk policy
   ruleDetails?: EvaluatedRuleDetail[];
 }
 
@@ -96,19 +98,16 @@ export function calculateAdaptiveQualityRequirement(input: AdaptiveQualityInput)
 export function evaluateQualityGate(input: QualityGateInput): QualityGateResult {
   const baseThreshold = input.minQualityThreshold ?? 75;
   const consecutiveLosses = input.consecutiveLosses ?? 0;
+  const explicitMaxConsecutiveLosses =
+    typeof input.maxConsecutiveLosses === 'number' &&
+    Number.isFinite(input.maxConsecutiveLosses) &&
+    input.maxConsecutiveLosses > 0
+      ? Math.floor(input.maxConsecutiveLosses)
+      : null;
 
-  // Calculate deterministic loss-streak safety overlay
-  let lossStreakRequiredQuality = baseThreshold;
-  if (consecutiveLosses === 2) {
-    lossStreakRequiredQuality = Math.max(lossStreakRequiredQuality, 80);
-  } else if (consecutiveLosses === 3) {
-    lossStreakRequiredQuality = Math.max(lossStreakRequiredQuality, 85);
-  } else if (consecutiveLosses >= 4) {
-    lossStreakRequiredQuality = 101; // Reject all new trades (higher than max 100% score)
-  }
-
-  // Deterministically adjust minimum required score: max(existingRequiredQuality, lossStreakRequiredQuality)
-  const minRequired = Math.max(baseThreshold, lossStreakRequiredQuality);
+  // Daily Loss Limit (not unconfigured consecutive-loss count) governs daily loss protection.
+  // Standard Quality Gate threshold (75% by default) applies unless user explicitly configured maxConsecutiveLosses.
+  const minRequired = baseThreshold;
   const ruleScore = Math.max(0, Math.min(100, Math.round(input.ruleScore || 0)));
 
   const ms = input.marketStructure || {};
@@ -187,16 +186,12 @@ export function evaluateQualityGate(input: QualityGateInput): QualityGateResult 
   } else if (input.geminiRequired && !input.geminiApproved) {
     reason = 'Gemini approval missing or rejected';
     passed = false;
-  } else if (consecutiveLosses >= 4) {
+  } else if (explicitMaxConsecutiveLosses !== null && consecutiveLosses >= explicitMaxConsecutiveLosses) {
     passed = false;
-    reason = 'Trade rejected due to 4 consecutive losses on watcher';
+    reason = `Trade rejected due to configured max consecutive losses limit (${explicitMaxConsecutiveLosses})`;
   } else if (computedQuality < minRequired) {
     passed = false;
-    if (consecutiveLosses >= 2) {
-      reason = `Insufficient quality (${computedQuality}%) under ${consecutiveLosses}-loss streak requirement (${minRequired}%)`;
-    } else {
-      reason = `Insufficient quality (${computedQuality}%) below minimum required threshold (${minRequired}%)`;
-    }
+    reason = `Insufficient quality (${computedQuality}%) below minimum required threshold (${minRequired}%)`;
   }
 
   const action: 'CONTINUE_TO_RISK' | 'NO_TRADE' = passed ? 'CONTINUE_TO_RISK' : 'NO_TRADE';
@@ -267,39 +262,31 @@ Reason: ${r.reason}`;
   return result;
 }
 
+export interface ConsecutiveLossCalcOptions {
+  userId?: string;
+  resetBoundaryUtc?: Date | string;
+  resetTime?: string;
+  resetTimezone?: string;
+  now?: Date;
+  filterByTradingDay?: boolean;
+}
+
 /**
- * Calculates consecutive losses for a specific watcher from completed trades.
+ * Calculates consecutive losses for a specific watcher from completed trades
+ * within the current account trading day (defaulting to UTC 00:00 reset).
  */
-export function calculateConsecutiveLossesForWatcher(trades: any[], watcherId?: string): number {
-  if (!Array.isArray(trades)) return 0;
-
-  // Filter trades for this specific watcher (if specified) and keep only terminal outcomes: WIN, LOSS, STOP_LOSS, BREAKEVEN
-  const validTrades = trades.filter(t => {
-    if (watcherId) {
-      const tWatcherId = t.watcher_id || t.watcherId;
-      if (tWatcherId !== watcherId) return false;
-    }
-    
-    const outcome = (t.outcome || '').toUpperCase();
-    return outcome === 'WIN' || outcome === 'LOSS' || outcome === 'STOP_LOSS' || outcome === 'BREAKEVEN';
-  });
-
-  // Sort descending by timestamp (newest first)
-  const sortedTrades = [...validTrades].sort((a, b) => {
-    const timeA = new Date(a.created_at || a.closed_at || a.opened_at || 0).getTime();
-    const timeB = new Date(b.created_at || b.closed_at || b.opened_at || 0).getTime();
-    return timeB - timeA;
-  });
-
-  let consecutiveLosses = 0;
-  for (const t of sortedTrades) {
-    const outcome = (t.outcome || '').toUpperCase();
-    if (outcome === 'LOSS' || outcome === 'STOP_LOSS') {
-      consecutiveLosses++;
-    } else {
-      break; // Streak breaks as soon as we hit a non-loss valid outcome (WIN or BREAKEVEN)
-    }
-  }
-
-  return consecutiveLosses;
+export function calculateConsecutiveLossesForWatcher(
+  trades: any[],
+  watcherId?: string,
+  options?: ConsecutiveLossCalcOptions
+): number {
+  return calculateConsecutiveLossesWithinWindow(trades, {
+    watcherId,
+    userId: options?.userId,
+    resetBoundaryUtc: options?.resetBoundaryUtc,
+    resetTime: options?.resetTime,
+    resetTimezone: options?.resetTimezone,
+    now: options?.now,
+    filterByTradingDay: options?.filterByTradingDay ?? true
+  }).consecutiveLosses;
 }
