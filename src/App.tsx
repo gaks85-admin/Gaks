@@ -315,6 +315,12 @@ export default function App() {
   const [propFirmNewsRestriction, setPropFirmNewsRestriction] = useState(false);
   const [propFirmNewsBufferBefore, setPropFirmNewsBufferBefore] = useState('5');
   const [propFirmNewsBufferAfter, setPropFirmNewsBufferAfter] = useState('5');
+  const [propFirmAdaptiveRiskEnabled, setPropFirmAdaptiveRiskEnabled] = useState<boolean>(true);
+  const [propFirmNormalBudgetPct, setPropFirmNormalBudgetPct] = useState('1');
+  const [propFirmStrongBudgetPct, setPropFirmStrongBudgetPct] = useState('2');
+  const [propFirmCautiousBudgetPct, setPropFirmCautiousBudgetPct] = useState('0.5');
+  const [propFirmConsecutiveLossThreshold, setPropFirmConsecutiveLossThreshold] = useState('2');
+  const [propRiskRefreshTrigger, setPropRiskRefreshTrigger] = useState(0);
 
   // Baseline snapshots for change detection (isPrefsDirty)
   const [initialPropFirmPrefs, setInitialPropFirmPrefs] = useState<{
@@ -337,6 +343,11 @@ export default function App() {
     propFirmNewsRestriction: boolean;
     propFirmNewsBufferBefore: string;
     propFirmNewsBufferAfter: string;
+    propFirmAdaptiveRiskEnabled: boolean;
+    propFirmNormalBudgetPct: string;
+    propFirmStrongBudgetPct: string;
+    propFirmCautiousBudgetPct: string;
+    propFirmConsecutiveLossThreshold: string;
   }>({
     propFirmName: '',
     propFirmAccountPhase: 'Phase 1',
@@ -356,7 +367,12 @@ export default function App() {
     propFirmMaxTradesPerDay: '',
     propFirmNewsRestriction: false,
     propFirmNewsBufferBefore: '5',
-    propFirmNewsBufferAfter: '5'
+    propFirmNewsBufferAfter: '5',
+    propFirmAdaptiveRiskEnabled: true,
+    propFirmNormalBudgetPct: '1',
+    propFirmStrongBudgetPct: '2',
+    propFirmCautiousBudgetPct: '0.5',
+    propFirmConsecutiveLossThreshold: '2'
   });
 
   const applyPropFirmSettings = (pfData: PropFirmSettings | null) => {
@@ -380,6 +396,11 @@ export default function App() {
     const newsRestriction = pfData.news_restriction_enabled !== undefined ? Boolean(pfData.news_restriction_enabled) : false;
     const newsBufferBefore = pfData.news_buffer_before_minutes !== undefined ? String(pfData.news_buffer_before_minutes) : '5';
     const newsBufferAfter = pfData.news_buffer_after_minutes !== undefined ? String(pfData.news_buffer_after_minutes) : '5';
+    const adaptiveEnabled = pfData.adaptive_risk_enabled !== undefined && pfData.adaptive_risk_enabled !== null ? Boolean(pfData.adaptive_risk_enabled) : true;
+    const normalBudgetPct = pfData.normal_daily_budget_pct !== undefined && pfData.normal_daily_budget_pct !== null ? String(pfData.normal_daily_budget_pct) : '1';
+    const strongBudgetPct = pfData.strong_daily_budget_pct !== undefined && pfData.strong_daily_budget_pct !== null ? String(pfData.strong_daily_budget_pct) : '2';
+    const cautiousBudgetPct = pfData.cautious_daily_budget_pct !== undefined && pfData.cautious_daily_budget_pct !== null ? String(pfData.cautious_daily_budget_pct) : '0.5';
+    const consecutiveLossThreshold = pfData.consecutive_loss_pause_threshold !== undefined && pfData.consecutive_loss_pause_threshold !== null ? String(pfData.consecutive_loss_pause_threshold) : '2';
 
     setPropFirmName(firmName);
     setPropFirmAccountPhase(accountPhase);
@@ -400,6 +421,11 @@ export default function App() {
     setPropFirmNewsRestriction(newsRestriction);
     setPropFirmNewsBufferBefore(newsBufferBefore);
     setPropFirmNewsBufferAfter(newsBufferAfter);
+    setPropFirmAdaptiveRiskEnabled(adaptiveEnabled);
+    setPropFirmNormalBudgetPct(normalBudgetPct);
+    setPropFirmStrongBudgetPct(strongBudgetPct);
+    setPropFirmCautiousBudgetPct(cautiousBudgetPct);
+    setPropFirmConsecutiveLossThreshold(consecutiveLossThreshold);
 
     setInitialPropFirmPrefs({
       propFirmName: firmName,
@@ -420,7 +446,12 @@ export default function App() {
       propFirmMaxTradesPerDay: maxTradesPerDay,
       propFirmNewsRestriction: newsRestriction,
       propFirmNewsBufferBefore: newsBufferBefore,
-      propFirmNewsBufferAfter: newsBufferAfter
+      propFirmNewsBufferAfter: newsBufferAfter,
+      propFirmAdaptiveRiskEnabled: adaptiveEnabled,
+      propFirmNormalBudgetPct: normalBudgetPct,
+      propFirmStrongBudgetPct: strongBudgetPct,
+      propFirmCautiousBudgetPct: cautiousBudgetPct,
+      propFirmConsecutiveLossThreshold: consecutiveLossThreshold
     });
   };
 
@@ -538,6 +569,11 @@ export default function App() {
       if (propFirmNewsRestriction !== initialPropFirmPrefs.propFirmNewsRestriction) return true;
       if (propFirmNewsBufferBefore.trim() !== initialPropFirmPrefs.propFirmNewsBufferBefore.trim()) return true;
       if (propFirmNewsBufferAfter.trim() !== initialPropFirmPrefs.propFirmNewsBufferAfter.trim()) return true;
+      if (propFirmAdaptiveRiskEnabled !== initialPropFirmPrefs.propFirmAdaptiveRiskEnabled) return true;
+      if (propFirmNormalBudgetPct.trim() !== initialPropFirmPrefs.propFirmNormalBudgetPct.trim()) return true;
+      if (propFirmStrongBudgetPct.trim() !== initialPropFirmPrefs.propFirmStrongBudgetPct.trim()) return true;
+      if (propFirmCautiousBudgetPct.trim() !== initialPropFirmPrefs.propFirmCautiousBudgetPct.trim()) return true;
+      if (propFirmConsecutiveLossThreshold.trim() !== initialPropFirmPrefs.propFirmConsecutiveLossThreshold.trim()) return true;
     }
 
     return false;
@@ -549,7 +585,9 @@ export default function App() {
     propFirmDailyLossLimit, propFirmDailyLossLimitType, propFirmDailyLossCalcBasis, propFirmDailyResetTime,
     propFirmDailyResetTimezone, propFirmMaxDrawdown, propFirmDrawdownType, propFirmDrawdownCalcBasis,
     propFirmRiskPerTrade, propFirmRiskPerTradeType, propFirmMaxTradesPerDay, propFirmNewsRestriction,
-    propFirmNewsBufferBefore, propFirmNewsBufferAfter, initialPropFirmPrefs
+    propFirmNewsBufferBefore, propFirmNewsBufferAfter, propFirmAdaptiveRiskEnabled,
+    propFirmNormalBudgetPct, propFirmStrongBudgetPct, propFirmCautiousBudgetPct,
+    propFirmConsecutiveLossThreshold, initialPropFirmPrefs
   ]);
 
   const ADMIN_EMAIL = "gaks6535@gmail.com";
@@ -2032,6 +2070,11 @@ export default function App() {
           news_restriction_enabled: propFirmNewsRestriction,
           news_buffer_before_minutes: parseInt(propFirmNewsBufferBefore, 10) || 5,
           news_buffer_after_minutes: parseInt(propFirmNewsBufferAfter, 10) || 5,
+          adaptive_risk_enabled: propFirmAdaptiveRiskEnabled,
+          normal_daily_budget_pct: parseFloat(propFirmNormalBudgetPct) || 1,
+          strong_daily_budget_pct: parseFloat(propFirmStrongBudgetPct) || 2,
+          cautious_daily_budget_pct: parseFloat(propFirmCautiousBudgetPct) || 0.5,
+          consecutive_loss_pause_threshold: parseInt(propFirmConsecutiveLossThreshold, 10) || 2
         };
         const propSyncRes = await savePropFirmSettings(supabase, session.user.id, propSyncPayload);
         if (propSyncRes.error) {
@@ -2043,6 +2086,7 @@ export default function App() {
         if (propSyncRes.data) {
           applyPropFirmSettings(propSyncRes.data);
         }
+        setPropRiskRefreshTrigger(prev => prev + 1);
       }
 
       console.log(`[WATCHER LIFECYCLE] Frontend payload sent to backend for ${targetSymbol} / ${targetTimeframe}`);
@@ -2306,6 +2350,39 @@ export default function App() {
           return;
         }
       }
+      const parsedNormalBudget = parseFloat(propFirmNormalBudgetPct);
+      const parsedStrongBudget = parseFloat(propFirmStrongBudgetPct);
+      const parsedCautiousBudget = parseFloat(propFirmCautiousBudgetPct);
+      const parsedLossStreakThreshold = Number(propFirmConsecutiveLossThreshold);
+      if (!Number.isFinite(parsedNormalBudget) || parsedNormalBudget <= 0 || parsedNormalBudget > 100) {
+        const msg = "Normal Adaptive Daily Risk Budget (%) must be greater than 0 and at most 100.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
+        return;
+      }
+      if (!Number.isFinite(parsedStrongBudget) || parsedStrongBudget <= 0 || parsedStrongBudget > 100) {
+        const msg = "Strong Conditions Adaptive Daily Risk Budget (%) must be greater than 0 and at most 100.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
+        return;
+      }
+      if (!Number.isFinite(parsedCautiousBudget) || parsedCautiousBudget <= 0 || parsedCautiousBudget > 100) {
+        const msg = "Cautious Adaptive Daily Risk Budget (%) must be greater than 0 and at most 100.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
+        return;
+      }
+      if (
+        !Number.isFinite(parsedLossStreakThreshold) ||
+        !Number.isInteger(parsedLossStreakThreshold) ||
+        parsedLossStreakThreshold < 1 ||
+        parsedLossStreakThreshold > 10
+      ) {
+        const msg = "Consecutive-Loss Circuit Breaker threshold must be a whole number between 1 and 10.";
+        setPrefsSaveStatus({ type: 'error', message: msg });
+        triggerNotification(msg, "error");
+        return;
+      }
     }
 
     // Validate Personal News Protection values
@@ -2471,6 +2548,11 @@ export default function App() {
           news_restriction_enabled: propFirmNewsRestriction,
           news_buffer_before_minutes: parseInt(propFirmNewsBufferBefore, 10) || 5,
           news_buffer_after_minutes: parseInt(propFirmNewsBufferAfter, 10) || 5,
+          adaptive_risk_enabled: propFirmAdaptiveRiskEnabled,
+          normal_daily_budget_pct: parseFloat(propFirmNormalBudgetPct) || 1,
+          strong_daily_budget_pct: parseFloat(propFirmStrongBudgetPct) || 2,
+          cautious_daily_budget_pct: parseFloat(propFirmCautiousBudgetPct) || 0.5,
+          consecutive_loss_pause_threshold: parseInt(propFirmConsecutiveLossThreshold, 10) || 2
         };
 
         const propRes = await savePropFirmSettings(supabase, userId, propPayload);
@@ -2503,9 +2585,15 @@ export default function App() {
             propFirmMaxTradesPerDay,
             propFirmNewsRestriction,
             propFirmNewsBufferBefore,
-            propFirmNewsBufferAfter
+            propFirmNewsBufferAfter,
+            propFirmAdaptiveRiskEnabled,
+            propFirmNormalBudgetPct,
+            propFirmStrongBudgetPct,
+            propFirmCautiousBudgetPct,
+            propFirmConsecutiveLossThreshold
           });
         }
+        setPropRiskRefreshTrigger(prev => prev + 1);
       }
 
       // Best-effort sync of existing watchers telemetry in-place (never creates duplicates or clears zones/strategy)
@@ -3277,6 +3365,17 @@ export default function App() {
               setPropFirmNewsBufferBefore={setPropFirmNewsBufferBefore}
               propFirmNewsBufferAfter={propFirmNewsBufferAfter}
               setPropFirmNewsBufferAfter={setPropFirmNewsBufferAfter}
+              propFirmAdaptiveRiskEnabled={propFirmAdaptiveRiskEnabled}
+              setPropFirmAdaptiveRiskEnabled={setPropFirmAdaptiveRiskEnabled}
+              propFirmNormalBudgetPct={propFirmNormalBudgetPct}
+              setPropFirmNormalBudgetPct={setPropFirmNormalBudgetPct}
+              propFirmStrongBudgetPct={propFirmStrongBudgetPct}
+              setPropFirmStrongBudgetPct={setPropFirmStrongBudgetPct}
+              propFirmCautiousBudgetPct={propFirmCautiousBudgetPct}
+              setPropFirmCautiousBudgetPct={setPropFirmCautiousBudgetPct}
+              propFirmConsecutiveLossThreshold={propFirmConsecutiveLossThreshold}
+              setPropFirmConsecutiveLossThreshold={setPropFirmConsecutiveLossThreshold}
+              propRiskRefreshTrigger={propRiskRefreshTrigger}
               personalNewsRestriction={personalNewsRestriction}
               setPersonalNewsRestriction={setPersonalNewsRestriction}
               personalNewsBufferBefore={personalNewsBufferBefore}

@@ -80,6 +80,61 @@ export default async function handler(req: any, res: any) {
       return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
     }
   }
+  if (urlPath.includes('/prop-firm-risk')) {
+    try {
+      const authHeader = String(req.headers?.authorization || '');
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!token) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      const supabase = getSupabase();
+      const { data: userRes, error: authErr } = await supabase.auth.getUser(token);
+      if (authErr || !userRes?.user) {
+        return res.status(401).json({ success: false, error: 'Invalid session token.' });
+      }
+
+      const { resolveAuthoritativeAccountConfig } = await import('../src/lib/account-config-resolver.js');
+      const { getPropFirmRiskDashboardSnapshot } = await import('../src/lib/prop-firm-adaptive-risk.js');
+      const userId = userRes.user.id;
+      const acctCfg = await resolveAuthoritativeAccountConfig({ userId, supabase });
+      if (acctCfg.accountType !== 'prop') {
+        return res.status(200).json({
+          success: true,
+          accountType: acctCfg.accountType,
+          snapshot: null
+        });
+      }
+      if (!acctCfg.valid) {
+        return res.status(400).json({
+          success: false,
+          accountType: 'prop',
+          errorCode: acctCfg.errorCode,
+          error: acctCfg.errorMessage
+        });
+      }
+
+      const dash = await getPropFirmRiskDashboardSnapshot({
+        supabase,
+        userId,
+        propFirmSettings: acctCfg.propFirmSettings
+      });
+      if (!dash.success || !dash.snapshot) {
+        return res.status(503).json({
+          success: false,
+          accountType: 'prop',
+          error: dash.error || 'Prop Firm risk snapshot temporarily unavailable.'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        accountType: 'prop',
+        snapshot: dash.snapshot
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+    }
+  }
   if (urlPath.includes('/test-rule-consistency')) {
     try {
       const { runRulePipelineConsistencyTestSuite } = await import('../src/lib/rule-pipeline-consistency-test-suite.js');

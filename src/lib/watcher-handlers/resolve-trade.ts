@@ -7,6 +7,7 @@ import { diagnoseLossOutcome, LossPostMortem } from '../trade-post-mortem-engine
 import { sanitizeErrorMessage } from '../secret-sanitizer.js';
 import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js';
 import { computeTradeRealizedNetPnl, handleDailyLossPostEventCheck } from '../daily-loss-guard.js';
+import { recordPropFirmTradeClosure } from '../prop-firm-adaptive-risk.js';
 import { verifyAdminAuth } from '../auth-admin.js';
 
 async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
@@ -312,8 +313,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       })
       .eq('id', watcher.id);
 
-    // 6. Immediately evaluate Daily Loss Lockout after trade closure
+    // 6. Immediately evaluate Daily Loss Lockout & Adaptive Prop Firm Risk / Circuit Breaker after trade closure
     let dailyLossOutcome: any = null;
+    let propFirmClosureOutcome: any = null;
     try {
       const accountConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
       if (accountConfig.valid) {
@@ -323,9 +325,24 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           accountConfig,
           sendTelegramFn: sendTelegramMessage
         });
+        if (accountConfig.accountType === 'prop') {
+          propFirmClosureOutcome = await recordPropFirmTradeClosure({
+            supabase,
+            userId,
+            watcherId: watcher.id,
+            pair: watcher.selected_pair,
+            strategyKey: watcher.strategy_id || latestEval?.strategy_mode || null,
+            tradeId,
+            outcome,
+            netPnl: computedPnl.netPnl,
+            rawAccountType: 'prop',
+            closedAt: new Date().toISOString(),
+            propFirmSettings: accountConfig.propFirmSettings
+          });
+        }
       }
     } catch (dlErr) {
-      console.warn("[Resolve Trade] Non-fatal post-trade daily loss check error:", sanitizeErrorMessage(dlErr));
+      console.warn("[Resolve Trade] Non-fatal post-trade risk check error:", sanitizeErrorMessage(dlErr));
     }
 
     return res.status(200).json({
@@ -340,7 +357,10 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         resolvedAt: new Date().toISOString(),
         dailyLossLocked: Boolean(dailyLossOutcome?.locked),
         dailyLossStatus: dailyLossOutcome?.status || 'NORMAL',
-        dailyLossReason: dailyLossOutcome?.reason
+        dailyLossReason: dailyLossOutcome?.reason,
+        permanentDrawdownLocked: Boolean(propFirmClosureOutcome?.permanentDrawdownLocked),
+        circuitPaused: Boolean(propFirmClosureOutcome?.circuitPaused),
+        propFirmRiskSnapshot: propFirmClosureOutcome?.snapshot || null
       }
     });
   } catch (err: any) {

@@ -44,7 +44,8 @@ import {
   isZoneOutOfTimeframeScope
 } from "../zone-engine.js";
 import { resolveHigherTimeframeTrend } from "../htf-trend-engine.js";
-import { evaluateWatcherPropFirmGate, WatcherPropFirmGateResult } from "../prop-firm-watcher-gate.js";
+import { evaluateWatcherPropFirmGate, WatcherPropFirmGateResult, syncPropFirmStateForActiveWatcher } from "../prop-firm-watcher-gate.js";
+import { authorizePropFirmTradeRisk, recordPropFirmTradeClosure } from "../prop-firm-adaptive-risk.js";
 import { evaluateEconomicNewsGate } from "../economic-news-gate.js";
 import { evaluateHighSpreadGate, HighSpreadGateOutcome } from "../spread-protection.js";
 import { resolveAuthoritativeAccountConfig } from "../account-config-resolver.js";
@@ -635,6 +636,21 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
               accountConfig: slAcctConfig,
               sendTelegramFn: sendTelegramMessage
             });
+            if (slAcctConfig.accountType === 'prop') {
+              await recordPropFirmTradeClosure({
+                supabase,
+                userId,
+                watcherId: watcher.id,
+                pair: symbol,
+                strategyKey: watcher.strategy_id || latestEval?.strategy_mode || null,
+                tradeId: activeTradeId,
+                outcome: 'LOSS',
+                netPnl: slComputedPnl.netPnl,
+                rawAccountType: 'prop',
+                closedAt: new Date().toISOString(),
+                propFirmSettings: slAcctConfig.propFirmSettings
+              });
+            }
           }
         } catch (dlPostErr) {
           console.warn("[Manual Scan] Post-SL daily loss check error:", sanitizeErrorMessage(dlPostErr));
@@ -779,6 +795,35 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           updated_at: new Date().toISOString()
         }).eq("id", watcher.id).eq("status", "active");
 
+        try {
+          const tpAcctConfig = await resolveAuthoritativeAccountConfig({ userId, supabase });
+          if (tpAcctConfig.valid) {
+            await handleDailyLossPostEventCheck({
+              supabase,
+              userId,
+              accountConfig: tpAcctConfig,
+              sendTelegramFn: sendTelegramMessage
+            });
+            if (tpAcctConfig.accountType === 'prop') {
+              await recordPropFirmTradeClosure({
+                supabase,
+                userId,
+                watcherId: watcher.id,
+                pair: symbol,
+                strategyKey: watcher.strategy_id || latestEval?.strategy_mode || null,
+                tradeId: activeTradeId,
+                outcome: 'WIN',
+                netPnl: tpComputedPnl.netPnl,
+                rawAccountType: 'prop',
+                closedAt: new Date().toISOString(),
+                propFirmSettings: tpAcctConfig.propFirmSettings
+              });
+            }
+          }
+        } catch (tpPostErr) {
+          console.warn("[Manual Scan] Post-TP risk check error:", sanitizeErrorMessage(tpPostErr));
+        }
+
         await logManualBranch('ACTIVE_TP_HIT', 'TP_HIT', {
           finalSignal: 'NO_TRADE',
           status: 'success'
@@ -814,6 +859,15 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
             currentMarketPriceBySymbol: { [symbol]: currentPrice },
             sendTelegramFn: sendTelegramMessage
           });
+          if (holdAcctConfig.accountType === 'prop') {
+            await syncPropFirmStateForActiveWatcher({
+              supabase,
+              userId,
+              rawAccountType: 'prop',
+              symbol,
+              currentMarketPrice: currentPrice
+            });
+          }
         }
       } catch (holdDlErr) {
         console.warn("[Manual Scan] Holding daily loss check error:", sanitizeErrorMessage(holdDlErr));
@@ -973,6 +1027,45 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           reasoning: [preScanDailyLoss.reason]
         }
       });
+    }
+
+    if (accountConfig.accountType === 'prop') {
+      const preScanPropRisk = await authorizePropFirmTradeRisk({
+        supabase,
+        userId,
+        rawAccountType: prefsRecord?.account_type || 'prop',
+        watcherId: watcher.id,
+        symbol: watcher.selected_pair,
+        strategyKey: watcher.strategy_id || null,
+        proposedTradeRisk: 0,
+        reserveSlot: false,
+        propFirmSettings: accountConfig.propFirmSettings,
+        marketQuality: { hasFreshValidSetup: false }
+      });
+
+      if (!preScanPropRisk.allowed) {
+        console.warn(`[PROP FIRM RISK BLOCK] Manual Scan halted for watcher ${watcher.id} (${watcher.selected_pair}): ${preScanPropRisk.reason}`);
+        await logManualBranch('PROP_FIRM_RISK_LOCKOUT', preScanPropRisk.reasonCode, {
+          rejectionReason: `${preScanPropRisk.reasonCode}: ${preScanPropRisk.reason}`,
+          finalSignal: 'NO_TRADE',
+          status: 'warning'
+        });
+        return res.json({
+          success: true,
+          data: {
+            watcher_id: watcher.id,
+            user_id: userId,
+            account_type: resolvedAccountType,
+            pair: watcher.selected_pair,
+            signal: 'NO_TRADE',
+            confidence: 0,
+            status: preScanPropRisk.riskMode === 'PAUSED' ? 'PAUSED' : preScanPropRisk.reasonCode,
+            reasonCode: preScanPropRisk.reasonCode,
+            propFirmRiskSnapshot: preScanPropRisk.snapshot || null,
+            reasoning: [preScanPropRisk.reason]
+          }
+        });
+      }
     }
 
     // 5. Compiled Strategy Loaded
@@ -2212,28 +2305,68 @@ Reason: ${adaptiveReq.reason}
     let riskResult = { accepted: false, skipReason: "No trade setup" };
     let posSizeResult: any = null;
 
+    let preSizingPropMarketQuality: any = undefined;
     if (analysis.signal !== 'NO_TRADE' && analysis.confidence >= 70) {
       const executedPrice = Number(candleData[candleData.length - 1]?.close) || Number(analysis.entryPrice) || 0;
-      posSizeResult = calculatePositionSize({
-        accountSize: accountSize,
-        riskPercentage: riskPercentage,
-        entryPrice: Number(analysis.entryPrice) || 0,
-        executedEntry: executedPrice,
-        stopLoss: Number(analysis.stopLoss) || 0,
-        takeProfit: analysis.takeProfit ? Number(analysis.takeProfit) : undefined,
-        geminiTp: analysis.takeProfit ? Number(analysis.takeProfit) : undefined,
-        symbol: symbol,
-        direction: analysis.signal,
-        riskRewardStr: riskRewardStr,
-        positionMode: positionMode,
-        preferredLotSize: preferredLotSize,
-        accountType: accountConfig.accountType,
-        firmName: accountConfig.firmName,
-        accountPhase: accountConfig.accountPhase,
-        configSource: accountConfig.configSource
-      });
+      let effectiveRiskPercentage = riskPercentage;
+      if (accountConfig.accountType === 'prop') {
+        preSizingPropMarketQuality = {
+          qualityScore: analysis.confidence,
+          ruleScore: decisionResult?.decision_score,
+          htfAligned: Boolean(marketStructure?.htfBiasAligned),
+          spreadOk: true,
+          newsClear: true,
+          hasStrongConfluence: Boolean(analysis.confidence >= 88 && marketStructure?.htfBiasAligned),
+          hasFreshValidSetup: true
+        };
+        const preSizePropRisk = await authorizePropFirmTradeRisk({
+          supabase,
+          userId,
+          rawAccountType: prefsRecord?.account_type || 'prop',
+          watcherId: watcher.id,
+          symbol,
+          strategyKey: watcher.strategy_id || compiledStrategy?.strategy_mode || null,
+          proposedTradeRisk: 0,
+          reserveSlot: false,
+          currentMarketPrice: executedPrice,
+          marketPricesBySymbol: { [symbol]: executedPrice },
+          propFirmSettings: accountConfig.propFirmSettings,
+          marketQuality: preSizingPropMarketQuality
+        });
+        if (!preSizePropRisk.allowed) {
+          console.warn(`[PROP FIRM PRE-SIZING REJECT] Manual Scan - Watcher ${watcher.id} (${symbol}): ${preSizePropRisk.reason}`);
+          analysis.signal = 'NO_TRADE';
+          (analysis as any).accepted = false;
+          (analysis as any).skipReason = preSizePropRisk.reason;
+          riskResult = { accepted: false, skipReason: preSizePropRisk.reason };
+        } else if (Number.isFinite(preSizePropRisk.permittedRiskPct) && preSizePropRisk.permittedRiskPct > 0) {
+          effectiveRiskPercentage = Math.min(riskPercentage, preSizePropRisk.permittedRiskPct);
+        }
+      }
 
-      console.log(`
+      if (analysis.signal !== 'NO_TRADE') {
+        posSizeResult = calculatePositionSize({
+          accountSize: accountSize,
+          riskPercentage: effectiveRiskPercentage,
+          entryPrice: Number(analysis.entryPrice) || 0,
+          executedEntry: executedPrice,
+          stopLoss: Number(analysis.stopLoss) || 0,
+          takeProfit: analysis.takeProfit ? Number(analysis.takeProfit) : undefined,
+          geminiTp: analysis.takeProfit ? Number(analysis.takeProfit) : undefined,
+          symbol: symbol,
+          direction: analysis.signal,
+          riskRewardStr: riskRewardStr,
+          positionMode: positionMode,
+          preferredLotSize: preferredLotSize,
+          accountType: accountConfig.accountType,
+          firmName: accountConfig.firmName,
+          accountPhase: accountConfig.accountPhase,
+          configSource: accountConfig.configSource
+        });
+      }
+
+      if (posSizeResult) {
+        console.log(`
 [Trade Risk]
 Direction: ${analysis.signal}
 Entry: ${posSizeResult.entryPrice}
@@ -2252,52 +2385,53 @@ Expected Loss: ${posSizeResult?.accepted ? (posSizeResult?.expectedLoss !== unde
 Accepted: ${posSizeResult?.accepted ? 'YES' : 'NO'}
 ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilityInformation?.atr !== undefined && marketStructure?.volatilityInformation?.atr !== null ? Number(marketStructure.volatilityInformation.atr).toFixed(5) : '0.00000'}\nATR Multiplier: 1.5` : ''}
 `.trim());
-      riskResult = {
-        accepted: posSizeResult.accepted,
-        skipReason: posSizeResult.skipReason
-      };
+        riskResult = {
+          accepted: posSizeResult.accepted,
+          skipReason: posSizeResult.skipReason
+        };
 
-      analysis.entryPrice = posSizeResult.entryPrice;
-      analysis.stopLoss = posSizeResult.stopLoss;
-      analysis.takeProfit = posSizeResult.takeProfit;
-      analysis.riskReward = parseRiskRewardRatio(riskRewardStr);
-      (analysis as any).riskRewardStr = riskRewardStr;
-      (analysis as any).accepted = posSizeResult.accepted;
-      (analysis as any).skipReason = posSizeResult.skipReason;
-      (analysis as any).lotSize = posSizeResult.calculatedLotSize;
-      (analysis as any).riskAmount = posSizeResult.riskAmount;
-      (analysis as any).expectedLoss = posSizeResult.expectedLoss;
-      (analysis as any).expectedProfit = posSizeResult.expectedProfit;
-      (analysis as any).lotType = posSizeResult.lotType;
+        analysis.entryPrice = posSizeResult.entryPrice;
+        analysis.stopLoss = posSizeResult.stopLoss;
+        analysis.takeProfit = posSizeResult.takeProfit;
+        analysis.riskReward = parseRiskRewardRatio(riskRewardStr);
+        (analysis as any).riskRewardStr = riskRewardStr;
+        (analysis as any).accepted = posSizeResult.accepted;
+        (analysis as any).skipReason = posSizeResult.skipReason;
+        (analysis as any).lotSize = posSizeResult.calculatedLotSize;
+        (analysis as any).riskAmount = posSizeResult.riskAmount;
+        (analysis as any).expectedLoss = posSizeResult.expectedLoss;
+        (analysis as any).expectedProfit = posSizeResult.expectedProfit;
+        (analysis as any).lotType = posSizeResult.lotType;
 
-      if (!posSizeResult.accepted) {
-        console.log(`[Risk Validation Failed - Trade Skipped] ${posSizeResult.skipReason}`);
-        analysis.signal = 'NO_TRADE';
-      } else {
-        const proposedRiskDollar =
-          typeof posSizeResult?.expectedLoss === 'number' &&
-          Number.isFinite(posSizeResult.expectedLoss) &&
-          posSizeResult.expectedLoss > 0
-            ? posSizeResult.expectedLoss
-            : (typeof posSizeResult?.riskAmount === 'number' ? posSizeResult.riskAmount : 0);
-
-        const postSizeDailyLoss = await evaluateAndEnforceDailyLossGate({
-          supabase,
-          userId,
-          accountConfig,
-          proposedTradeRisk: proposedRiskDollar,
-          reserveSlot: false,
-          currentMarketPriceBySymbol: { [symbol]: executedPrice },
-          sendTelegramFn: sendTelegramMessage
-        });
-
-        if (!postSizeDailyLoss.allowed) {
-          console.warn(`[DAILY LOSS BUDGET REJECT] Manual Scan - Watcher ${watcher.id} (${symbol}): ${postSizeDailyLoss.reason}`);
+        if (!posSizeResult.accepted) {
+          console.log(`[Risk Validation Failed - Trade Skipped] ${posSizeResult.skipReason}`);
           analysis.signal = 'NO_TRADE';
-          (analysis as any).accepted = false;
-          (analysis as any).skipReason = postSizeDailyLoss.reason;
-          (analysis as any).dailyLossLocked = postSizeDailyLoss.locked;
-          riskResult = { accepted: false, skipReason: postSizeDailyLoss.reason };
+        } else {
+          const proposedRiskDollar =
+            typeof posSizeResult?.expectedLoss === 'number' &&
+            Number.isFinite(posSizeResult.expectedLoss) &&
+            posSizeResult.expectedLoss > 0
+              ? posSizeResult.expectedLoss
+              : (typeof posSizeResult?.riskAmount === 'number' ? posSizeResult.riskAmount : 0);
+
+          const postSizeDailyLoss = await evaluateAndEnforceDailyLossGate({
+            supabase,
+            userId,
+            accountConfig,
+            proposedTradeRisk: proposedRiskDollar,
+            reserveSlot: false,
+            currentMarketPriceBySymbol: { [symbol]: executedPrice },
+            sendTelegramFn: sendTelegramMessage
+          });
+
+          if (!postSizeDailyLoss.allowed) {
+            console.warn(`[DAILY LOSS BUDGET REJECT] Manual Scan - Watcher ${watcher.id} (${symbol}): ${postSizeDailyLoss.reason}`);
+            analysis.signal = 'NO_TRADE';
+            (analysis as any).accepted = false;
+            (analysis as any).skipReason = postSizeDailyLoss.reason;
+            (analysis as any).dailyLossLocked = postSizeDailyLoss.locked;
+            riskResult = { accepted: false, skipReason: postSizeDailyLoss.reason };
+          }
         }
       }
     }
@@ -2456,11 +2590,16 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       propFirmGateOutcome = await evaluateWatcherPropFirmGate({
         supabase,
         userId,
+        watcherId: watcher.id,
         symbol,
+        strategyKey: watcher.strategy_id || compiledStrategy?.strategy_mode || null,
         rawAccountType: prefsRecord?.account_type,
         proposedTradeRisk,
         currentMarketPrice: currentScanPrice,
-        propFirmSettings: accountConfig.propFirmSettings
+        propFirmSettings: accountConfig.propFirmSettings,
+        enforceAdaptiveRisk: true,
+        reserveSlot: false,
+        marketQuality: preSizingPropMarketQuality
       });
 
       if (!propFirmGateOutcome.allowed) {

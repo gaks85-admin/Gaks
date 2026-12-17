@@ -8,12 +8,22 @@ import {
   computeAggregateOpenTradesFloatingPnl
 } from './prop-firm-service.js';
 import { evaluatePropFirmRules, PropFirmNewsGateInput } from './prop-firm-engine.js';
+import {
+  authorizePropFirmTradeRisk,
+  computePropFirmOpenExposureWithoutDoubleCounting,
+  AdaptiveMarketQualityContext,
+  PropFirmAccountRiskSnapshot,
+  PropFirmRiskMode
+} from './prop-firm-adaptive-risk.js';
 
 export type PropFirmBlockCategory =
   | 'INVALID_ACCOUNT_CONFIG'
   | 'PROP_FIRM_DATA_UNAVAILABLE'
   | 'DAILY_DRAWDOWN_LIMIT'
   | 'MAX_DRAWDOWN_LIMIT'
+  | 'OVERALL_DRAWDOWN_BREACHED'
+  | 'ADAPTIVE_DAILY_BUDGET_LIMIT'
+  | 'CONSECUTIVE_LOSS_CIRCUIT_PAUSED'
   | 'RISK_PER_TRADE_LIMIT'
   | 'MAX_TRADES_PER_DAY_LIMIT'
   | 'NEWS_RESTRICTION_BLOCK'
@@ -22,12 +32,17 @@ export type PropFirmBlockCategory =
 export interface WatcherPropFirmGateParams {
   supabase: any;
   userId: string;
+  watcherId?: string | null;
   symbol: string;
+  strategyKey?: string | null;
   rawAccountType: string;
   proposedTradeRisk: number;
   currentMarketPrice?: number;
   propFirmSettings?: any;
   propFirmFetchError?: string | null;
+  enforceAdaptiveRisk?: boolean;
+  reserveSlot?: boolean;
+  marketQuality?: AdaptiveMarketQualityContext;
   runtimeOverride?: {
     now?: Date;
     settingsLoader?: () => Promise<{ settings: any; error: any }>;
@@ -57,6 +72,11 @@ export interface WatcherPropFirmGateResult {
   highWatermarkBalance?: number;
   highWatermarkEquity?: number;
   liveFloatingPnl?: number;
+  riskMode?: PropFirmRiskMode;
+  permittedTradeRiskDollar?: number;
+  permittedRiskPct?: number;
+  reservationToken?: string | null;
+  adaptiveSnapshot?: PropFirmAccountRiskSnapshot | null;
 }
 
 export type WatcherPropFirmGateOutcome = WatcherPropFirmGateResult;
@@ -343,7 +363,7 @@ export async function evaluateWatcherPropFirmGate(
     newsGateResult
   });
 
-  const blockReason = decision.allowed ? undefined : (decision.reasons[0] || 'Blocked by Prop Firm Rule Engine.');
+  let blockReason = decision.allowed ? undefined : (decision.reasons[0] || 'Blocked by Prop Firm Rule Engine.');
   let blockCategory: PropFirmBlockCategory | undefined;
   if (!decision.allowed) {
     const failedCheck = (decision.checks || []).find((c: any) => c.status && c.status !== 'PASS' && c.status !== 'NOT_CONFIGURED');
@@ -371,9 +391,71 @@ export async function evaluateWatcherPropFirmGate(
     }
   }
 
+  let riskMode: PropFirmRiskMode = 'NORMAL';
+  let permittedTradeRiskDollar = params.proposedTradeRisk;
+  let permittedRiskPct = accountSize > 0 ? (params.proposedTradeRisk / accountSize) * 100 : 0;
+  let reservationToken: string | null = null;
+  let adaptiveSnapshot: PropFirmAccountRiskSnapshot | null = null;
+  let finalAllowed = decision.allowed;
+  let temporaryDataUnavailable = false;
+  const combinedDetails = [...decision.reasons];
+
+  const shouldEnforceAdaptive =
+    params.enforceAdaptiveRisk === true || settings.adaptive_risk_enabled === true;
+
+  if (finalAllowed && shouldEnforceAdaptive) {
+    const authRes = await authorizePropFirmTradeRisk({
+      supabase: params.supabase,
+      userId: params.userId,
+      rawAccountType: params.rawAccountType,
+      watcherId: params.watcherId,
+      symbol: params.symbol,
+      strategyKey: params.strategyKey,
+      proposedTradeRisk: params.proposedTradeRisk,
+      reserveSlot: Boolean(params.reserveSlot),
+      currentMarketPrice: params.currentMarketPrice,
+      marketPricesBySymbol: params.runtimeOverride?.marketPricesBySymbol,
+      propFirmSettings: settings,
+      marketQuality: params.marketQuality,
+      runtimeOverride: {
+        now,
+        settingsLoader: async () => ({ settings, error: null }),
+        tradeHistoryLoader: async () => ({ trades, error: null }),
+        openWatchersLoader: async () => ({ watchers: openWatchers, error: null }),
+        priceQuoteLoader: params.runtimeOverride?.priceQuoteLoader
+      }
+    });
+
+    riskMode = authRes.riskMode;
+    permittedTradeRiskDollar = authRes.permittedTradeRiskDollar;
+    permittedRiskPct = authRes.permittedRiskPct;
+    reservationToken = authRes.reservationToken || null;
+    adaptiveSnapshot = authRes.snapshot;
+
+    if (!authRes.allowed) {
+      finalAllowed = false;
+      blockReason = authRes.reasonCode || authRes.reason;
+      blockCategory = (authRes.blockCategory as PropFirmBlockCategory) || 'ADAPTIVE_DAILY_BUDGET_LIMIT';
+      temporaryDataUnavailable = Boolean(authRes.temporaryDataUnavailable);
+      combinedDetails.push(authRes.reason);
+      decision.reasons.push(authRes.reason);
+      decision.allowed = false;
+      decision.checks.push({
+        rule:
+          authRes.blockCategory === 'OVERALL_DRAWDOWN_BREACHED' || authRes.blockCategory === 'MAX_DRAWDOWN_LIMIT'
+            ? 'MAX_DRAWDOWN'
+            : 'DAILY_LOSS',
+        status: authRes.temporaryDataUnavailable ? 'UNAVAILABLE' : 'BLOCK',
+        actualValue: authRes.snapshot?.usedAdaptiveRiskBudget ?? params.proposedTradeRisk,
+        limit: authRes.permittedTradeRiskDollar,
+        reason: authRes.reason
+      });
+    }
+  }
+
   return {
-    passed: decision.allowed,
-    allowed: decision.allowed,
+    passed: finalAllowed,
+    allowed: finalAllowed,
     evaluated: true,
     accountType: 'prop',
     firmName: settings.firm_name,
@@ -382,10 +464,17 @@ export async function evaluateWatcherPropFirmGate(
     highWatermarkBalance: hwmBalance,
     highWatermarkEquity: hwmEquity,
     liveFloatingPnl,
+    riskMode,
+    permittedTradeRiskDollar,
+    permittedRiskPct,
+    reservationToken,
+    adaptiveSnapshot,
+    temporaryDataUnavailable,
+    authorizationDeferred: !finalAllowed,
     decision,
     blockReason,
     blockCategory,
-    details: decision.reasons.join(' | ')
+    details: combinedDetails.join(' | ')
   };
 }
 
@@ -395,29 +484,30 @@ export async function syncPropFirmStateForActiveWatcher(params: {
   rawAccountType?: string | null;
   symbol: string;
   currentMarketPrice: number;
-}): Promise<{ success: boolean; evaluated?: boolean; allowed?: boolean; reason?: string }> {
+}): Promise<{ success: boolean; evaluated?: boolean; allowed?: boolean; reason?: string; permanentDrawdownLocked?: boolean }> {
   const accountType = resolvePersistedAccountType(params.rawAccountType);
   if (accountType !== 'prop' || !params.supabase || !params.userId) {
-    return { success: true, evaluated: false, allowed: true };
+    return { success: true, evaluated: false, allowed: true, permanentDrawdownLocked: false };
   }
 
   try {
-    const outcome = await evaluateWatcherPropFirmGate({
+    const outcome = await authorizePropFirmTradeRisk({
       supabase: params.supabase,
       userId: params.userId,
-      symbol: params.symbol,
       rawAccountType: params.rawAccountType || 'prop',
+      symbol: params.symbol,
       proposedTradeRisk: 0,
+      reserveSlot: false,
       currentMarketPrice: params.currentMarketPrice
     });
 
-    if (outcome.evaluated && (outcome.highWatermarkBalance != null || outcome.highWatermarkEquity != null)) {
+    if (outcome.snapshot) {
       try {
         await params.supabase
           .from('prop_firm_settings')
           .update({
-            ...(outcome.highWatermarkBalance != null ? { high_watermark_balance: outcome.highWatermarkBalance } : {}),
-            ...(outcome.highWatermarkEquity != null ? { high_watermark_equity: outcome.highWatermarkEquity } : {}),
+            high_watermark_balance: outcome.snapshot.highWatermarkBalance,
+            high_watermark_equity: outcome.snapshot.highWatermarkEquity,
             updated_at: new Date().toISOString()
           })
           .eq('user_id', params.userId);
@@ -430,7 +520,8 @@ export async function syncPropFirmStateForActiveWatcher(params: {
       success: true,
       evaluated: true,
       allowed: outcome.allowed,
-      reason: outcome.blockReason
+      reason: outcome.reasonCode,
+      permanentDrawdownLocked: Boolean(outcome.snapshot?.permanentDrawdownLocked)
     };
   } catch (err: any) {
     return { success: false, evaluated: false, allowed: false, reason: err?.message || 'Prop Firm sync failed' };

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Check, Plus, Trash2, RefreshCw } from 'lucide-react';
 import { Strategy } from '../types';
 import {
@@ -13,6 +13,7 @@ import {
   ZONE_BOUNDARY_MODE_OPTIONS,
   ZoneBoundaryMode
 } from '../lib/zone-settings';
+import type { PropFirmAccountRiskSnapshot } from '../lib/prop-firm-adaptive-risk';
 import ProfitGoalOptimizer from './ProfitGoalOptimizer';
 
 export interface StrategyTabProps {
@@ -83,6 +84,17 @@ export interface StrategyTabProps {
   setPropFirmNewsBufferBefore: (val: string) => void;
   propFirmNewsBufferAfter: string;
   setPropFirmNewsBufferAfter: (val: string) => void;
+  propFirmAdaptiveRiskEnabled?: boolean;
+  setPropFirmAdaptiveRiskEnabled?: (val: boolean) => void;
+  propFirmNormalBudgetPct?: string;
+  setPropFirmNormalBudgetPct?: (val: string) => void;
+  propFirmStrongBudgetPct?: string;
+  setPropFirmStrongBudgetPct?: (val: string) => void;
+  propFirmCautiousBudgetPct?: string;
+  setPropFirmCautiousBudgetPct?: (val: string) => void;
+  propFirmConsecutiveLossThreshold?: string;
+  setPropFirmConsecutiveLossThreshold?: (val: string) => void;
+  propRiskRefreshTrigger?: number;
   personalNewsRestriction: boolean;
   setPersonalNewsRestriction: (val: boolean) => void;
   personalNewsBufferBefore: string;
@@ -177,6 +189,17 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   setPropFirmNewsBufferBefore,
   propFirmNewsBufferAfter,
   setPropFirmNewsBufferAfter,
+  propFirmAdaptiveRiskEnabled = true,
+  setPropFirmAdaptiveRiskEnabled,
+  propFirmNormalBudgetPct = '1',
+  setPropFirmNormalBudgetPct,
+  propFirmStrongBudgetPct = '2',
+  setPropFirmStrongBudgetPct,
+  propFirmCautiousBudgetPct = '0.5',
+  setPropFirmCautiousBudgetPct,
+  propFirmConsecutiveLossThreshold = '2',
+  setPropFirmConsecutiveLossThreshold,
+  propRiskRefreshTrigger = 0,
   personalNewsRestriction,
   setPersonalNewsRestriction,
   personalNewsBufferBefore,
@@ -205,6 +228,56 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
   const [newSpreadSymbol, setNewSpreadSymbol] = useState<string>('EURUSD');
   const [newSpreadLimit, setNewSpreadLimit] = useState<string>('');
   const [spreadLimitError, setSpreadLimitError] = useState<string | null>(null);
+  const [propRiskSnapshot, setPropRiskSnapshot] = useState<PropFirmAccountRiskSnapshot | null>(null);
+  const [propRiskLoading, setPropRiskLoading] = useState<boolean>(false);
+  const [propRiskError, setPropRiskError] = useState<string | null>(null);
+
+  const fetchPropFirmRiskSnapshot = useCallback(async () => {
+    if (accountType !== 'prop' || !userId || !supabase?.auth?.getSession) return;
+    setPropRiskLoading(true);
+    setPropRiskError(null);
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      const accessToken = sessionData?.session?.access_token || '';
+      if (!accessToken) {
+        setPropRiskSnapshot(null);
+        setPropRiskLoading(false);
+        return;
+      }
+      const res = await fetch('/api/watcher/prop-firm-risk', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${accessToken}`
+        }
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        setPropRiskError(json?.error || 'Could not load Prop Firm risk telemetry.');
+        setPropRiskSnapshot(null);
+      } else {
+        setPropRiskSnapshot(json.snapshot || null);
+      }
+    } catch (err: any) {
+      setPropRiskError(err?.message || 'Unable to reach Prop Firm risk service.');
+    } finally {
+      setPropRiskLoading(false);
+    }
+  }, [accountType, userId, supabase]);
+
+  useEffect(() => {
+    if (accountType === 'prop' && userId) {
+      void fetchPropFirmRiskSnapshot();
+    } else {
+      setPropRiskSnapshot(null);
+      setPropRiskError(null);
+    }
+  }, [accountType, userId, propRiskRefreshTrigger, fetchPropFirmRiskSnapshot]);
+
+  const formatUsdMetric = (val: number | null | undefined) => {
+    const num = Number(val ?? 0);
+    if (!Number.isFinite(num)) return '$0.00';
+    return `$${num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  };
 
   const selectedStrat = strategies.find(s => s.id === selectedStrategyId) || GAKS_DEFAULT_STRATEGY;
   const currentStrategyText = selectedStrat.text || '';
@@ -616,9 +689,191 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                 <div className="space-y-1">
                   <p className="text-[11px] font-bold text-amber-800 dark:text-amber-400 uppercase tracking-wide">Prop Firm Rule Synchronization</p>
                   <p className="text-[10px] text-amber-700/80 dark:text-amber-500/80 leading-relaxed">
-                    Configure your firm's rules exactly as they appear in your agreement. Gaks AI will enforce these limits to protect your account.
+                    Configure your firm&apos;s rules exactly as they appear in your agreement. Gaks AI enforces Maximum Daily Loss as an absolute safety ceiling while trading strictly within a lower Adaptive AI Daily Risk Budget.
                   </p>
                 </div>
+              </div>
+
+              {/* Live Prop Firm Risk & Account-Wide Drawdown Monitor */}
+              <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/50 p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 dark:border-zinc-800/80 pb-3">
+                  <div className="space-y-1">
+                    <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                      Prop Firm Risk &amp; Drawdown Monitor
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <span>{propRiskSnapshot?.firmName || propFirmName || 'Prop Account'}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{propRiskSnapshot?.drawdownType || propFirmDrawdownType} Drawdown</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{propRiskSnapshot?.drawdownCalculationBasis || propFirmDrawdownCalcBasis} Basis</span>
+                      {propRiskSnapshot?.tradingDayKey && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">Day {propRiskSnapshot.tradingDayKey}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {propRiskSnapshot && (
+                      <span
+                        className={`text-xs font-semibold tracking-wide ${
+                          propRiskSnapshot.currentRiskMode === 'PAUSED'
+                            ? 'text-red-600 dark:text-red-400'
+                            : propRiskSnapshot.currentRiskMode === 'CAUTIOUS' || propRiskSnapshot.currentRiskMode === 'REDUCED'
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}
+                      >
+                        Current risk mode: {propRiskSnapshot.currentRiskMode}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void fetchPropFirmRiskSnapshot()}
+                      disabled={propRiskLoading}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${propRiskLoading ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                </div>
+
+                {propRiskLoading && !propRiskSnapshot ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 py-2">
+                    <div className="h-20 rounded-xl bg-zinc-100 dark:bg-zinc-900 animate-pulse" />
+                    <div className="h-20 rounded-xl bg-zinc-100 dark:bg-zinc-900 animate-pulse" />
+                    <div className="h-20 rounded-xl bg-zinc-100 dark:bg-zinc-900 animate-pulse" />
+                  </div>
+                ) : propRiskError ? (
+                  <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
+                    <span>{propRiskError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void fetchPropFirmRiskSnapshot()}
+                      className="text-xs font-semibold underline whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : !propRiskSnapshot ? (
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Save your Prop Firm configuration below to initialize live account-wide drawdown, safety ceiling, and adaptive daily AI risk budget tracking.
+                  </p>
+                ) : (
+                  <div className="space-y-4">
+                    {propRiskSnapshot.permanentDrawdownLocked && (
+                      <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 space-y-1">
+                        <p className="font-semibold">Permanent Drawdown Breach Lock Active</p>
+                        <p>{propRiskSnapshot.permanentLockReason || 'Overall Prop Firm maximum drawdown limit was breached. Automated entries remain permanently locked.'}</p>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-zinc-100 dark:divide-zinc-800/80 border border-zinc-100 dark:border-zinc-800/80 rounded-xl">
+                      {/* Column 1: Hard Daily Safety Ceiling */}
+                      <div className="p-3.5 space-y-2.5">
+                        <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                          Daily Safety Ceiling (Hard Cap)
+                        </p>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Maximum daily loss</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.maximumDailyLoss)}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Actual daily loss</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.actualDailyLoss)}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Remaining daily allowance</span>
+                          <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                            {formatUsdMetric(propRiskSnapshot.remainingDailyAllowance)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Column 2: Adaptive AI Daily Risk Budget */}
+                      <div className="p-3.5 space-y-2.5">
+                        <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                          Adaptive AI Daily Trading Budget
+                        </p>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Adaptive AI daily risk budget</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.adaptiveDailyRiskBudget)}{' '}
+                            <span className="text-[10px] text-zinc-500">({propRiskSnapshot.adaptiveBudgetPct.toFixed(2)}%)</span>
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Used adaptive risk budget</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.usedAdaptiveRiskBudget)}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Remaining adaptive budget</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.remainingAdaptiveBudget)}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Column 3: Account-Wide Overall Drawdown */}
+                      <div className="p-3.5 space-y-2.5">
+                        <p className="text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
+                          Account-Wide Overall Drawdown
+                        </p>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Maximum overall drawdown</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.maximumOverallDrawdown)}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Current overall drawdown</span>
+                          <span className="font-mono tabular-nums font-semibold text-zinc-900 dark:text-zinc-100">
+                            {formatUsdMetric(propRiskSnapshot.currentOverallDrawdown)}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline justify-between text-xs">
+                          <span className="text-zinc-500 dark:text-zinc-400">Remaining overall drawdown</span>
+                          <span className="font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+                            {formatUsdMetric(propRiskSnapshot.remainingOverallDrawdown)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 text-xs text-zinc-600 dark:text-zinc-300">
+                      <p>
+                        <span className="font-semibold text-zinc-800 dark:text-zinc-100">Risk mode explanation:</span>{' '}
+                        {propRiskSnapshot.riskModeReason}
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Maximum daily loss ({formatUsdMetric(propRiskSnapshot.maximumDailyLoss)}) is an absolute safety ceiling and is never targeted as a daily trading risk quota.
+                        {propRiskSnapshot.drawdownType === 'TRAILING' && (
+                          <span className="ml-1 tabular-nums">
+                            Trailing high watermark: {formatUsdMetric(propRiskSnapshot.drawdownCalculationBasis === 'EQUITY' ? propRiskSnapshot.highWatermarkEquity : propRiskSnapshot.highWatermarkBalance)}.
+                          </span>
+                        )}
+                      </p>
+                      {propRiskSnapshot.circuitPausedWatchers && propRiskSnapshot.circuitPausedWatchers.length > 0 && (
+                        <p className="text-[11px] text-amber-700 dark:text-amber-400">
+                          Paused by consecutive-loss circuit breaker:{' '}
+                          {propRiskSnapshot.circuitPausedWatchers
+                            .map((w) => `${w.pair || w.watcherId} (${w.consecutiveLosses}/${w.pauseThreshold} losses)`)
+                            .join(', ')}{' '}
+                          — requires both a fresh valid setup and passing risk reassessment.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Account Section */}
@@ -810,6 +1065,81 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                       <option value="PERCENTAGE">PERCENTAGE (%)</option>
                       <option value="AMOUNT">AMOUNT ($)</option>
                     </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Adaptive AI Risk Budget & Consecutive-Loss Circuit Breaker */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400">Adaptive AI Risk Budget &amp; Circuit Breaker</h3>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Keeps AI daily risk well below your Maximum Daily Loss ceiling and pauses streaks automatically.
+                    </p>
+                  </div>
+                  <label className="flex items-center gap-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={propFirmAdaptiveRiskEnabled}
+                      onChange={(e) => setPropFirmAdaptiveRiskEnabled?.(e.target.checked)}
+                      className="w-4 h-4 rounded border-zinc-300 text-zinc-900 focus:ring-0 cursor-pointer"
+                    />
+                    <span>Enable Adaptive Scaling</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Normal Daily Budget (%)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      max="100"
+                      value={propFirmNormalBudgetPct}
+                      onChange={(e) => setPropFirmNormalBudgetPct?.(e.target.value)}
+                      placeholder="1"
+                      className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2.5 text-xs tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Strong Setup Budget (%)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      max="100"
+                      value={propFirmStrongBudgetPct}
+                      onChange={(e) => setPropFirmStrongBudgetPct?.(e.target.value)}
+                      placeholder="2"
+                      className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2.5 text-xs tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Cautious Budget (%)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      max="100"
+                      value={propFirmCautiousBudgetPct}
+                      onChange={(e) => setPropFirmCautiousBudgetPct?.(e.target.value)}
+                      placeholder="0.5"
+                      className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2.5 text-xs tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Loss Pause Threshold</label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      max="10"
+                      value={propFirmConsecutiveLossThreshold}
+                      onChange={(e) => setPropFirmConsecutiveLossThreshold?.(e.target.value)}
+                      placeholder="2"
+                      className="w-full bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-900 rounded-xl px-3 py-2.5 text-xs tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                    />
                   </div>
                 </div>
               </div>

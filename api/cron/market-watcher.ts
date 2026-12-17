@@ -69,6 +69,7 @@ import {
   isZoneOutOfTimeframeScope
 } from '../../src/lib/zone-engine.js';
 import { evaluateWatcherPropFirmGate, resolvePersistedAccountType, syncPropFirmStateForActiveWatcher } from '../../src/lib/prop-firm-watcher-gate.js';
+import { authorizePropFirmTradeRisk, releasePropFirmRiskSlot, recordPropFirmTradeClosure } from '../../src/lib/prop-firm-adaptive-risk.js';
 import { resolveAuthoritativeAccountConfig } from '../../src/lib/account-config-resolver.js';
 import { resolveHigherTimeframeTrend } from '../../src/lib/htf-trend-engine.js';
 import { getMarketSchedule } from '../../src/lib/market-hours.js';
@@ -1110,6 +1111,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
 
       let dailyLossReservationToken: string | undefined;
+      let propFirmReservationToken: string | undefined;
       let dailyLossAccountScope: 'personal' | 'prop' = 'personal';
       try {
         cronTimer.startStage("Context & Profile Verification", watcher?.id);
@@ -1467,6 +1469,21 @@ Reason: ${activeValidation.reason}`);
                   telegramChatId,
                   sendTelegramFn: sendTelegramMessage
                 });
+                if (reconAcctCfg.accountType === 'prop') {
+                  await recordPropFirmTradeClosure({
+                    supabase,
+                    userId,
+                    watcherId: watcher.id,
+                    pair: selectedPair,
+                    strategyKey: watcher.strategy_id || watcher.strategy_mode || null,
+                    tradeId: watcher.active_trade_id,
+                    outcome: pnl ? (pnl.netPnL > 0 ? 'BROKER_REALIZED_WIN' : 'BROKER_REALIZED_LOSS') : 'BREAKEVEN',
+                    netPnl: pnl?.netPnL ?? null,
+                    rawAccountType: 'prop',
+                    closedAt: new Date().toISOString(),
+                    propFirmSettings: reconAcctCfg.propFirmSettings
+                  });
+                }
               }
             } catch (reconDlErr: any) {
               console.warn(`[Daily Loss Check] Post-reconciliation check error for watcher ${watcher.id}:`, sanitizeErrorMessage(reconDlErr));
@@ -1831,6 +1848,21 @@ Reason: ${activeValidation.reason}`);
               if (postSlDl.breachAlertSent) {
                 telegramMessagesSentCount++;
               }
+              if (postSlAcctCfg.accountType === 'prop') {
+                await recordPropFirmTradeClosure({
+                  supabase,
+                  userId,
+                  watcherId: watcher.id,
+                  pair: selectedPair,
+                  strategyKey: watcher.strategy_id || latestEval?.strategy_mode || null,
+                  tradeId: activeTradeIdSL,
+                  outcome: 'LOSS',
+                  netPnl: slComputedPnl.netPnl,
+                  rawAccountType: 'prop',
+                  closedAt: new Date().toISOString(),
+                  propFirmSettings: postSlAcctCfg.propFirmSettings
+                });
+              }
             }
           } catch (postSlDlErr: any) {
             console.warn(`[Daily Loss Check] Post-SL daily loss evaluation error for watcher ${watcher.id}:`, sanitizeErrorMessage(postSlDlErr));
@@ -2034,6 +2066,21 @@ Reason: ${activeValidation.reason}`);
                 telegramChatId,
                 sendTelegramFn: sendTelegramMessage
               });
+              if (postTpAcctCfg.accountType === 'prop') {
+                await recordPropFirmTradeClosure({
+                  supabase,
+                  userId,
+                  watcherId: watcher.id,
+                  pair: selectedPair,
+                  strategyKey: watcher.strategy_id || latestEval?.strategy_mode || null,
+                  tradeId: activeTradeId,
+                  outcome: 'WIN',
+                  netPnl: tpComputedPnl.netPnl,
+                  rawAccountType: 'prop',
+                  closedAt: new Date().toISOString(),
+                  propFirmSettings: postTpAcctCfg.propFirmSettings
+                });
+              }
             }
           } catch (postTpDlErr: any) {
             console.warn(`[Daily Loss Check] Post-TP daily loss evaluation error for watcher ${watcher.id}:`, sanitizeErrorMessage(postTpDlErr));
@@ -2357,6 +2404,70 @@ Reason: ${activeValidation.reason}`);
             result: preScanDailyLoss.reason
           });
           return;
+        }
+
+        // CHECKPOINT 1B (WAITING PRE-SCAN): Enforce Account-Wide Overall Drawdown Lock & Consecutive-Loss Circuit Breaker
+        if (normalizedAccountScope === 'prop') {
+          const preScanPropRisk = await authorizePropFirmTradeRisk({
+            supabase,
+            userId,
+            rawAccountType: prefsRecord?.account_type || 'prop',
+            watcherId: watcher.id,
+            symbol: selectedPair,
+            strategyKey: watcher.strategy_id || executionMode,
+            proposedTradeRisk: 0,
+            reserveSlot: false,
+            propFirmSettings: accountConfig.propFirmSettings,
+            marketQuality: { hasFreshValidSetup: false }
+          });
+
+          if (!preScanPropRisk.allowed) {
+            logWatcherWarn('PROP FIRM ADAPTIVE RISK BLOCK', logCtx, `${preScanPropRisk.reasonCode}: ${preScanPropRisk.reason}`);
+            try {
+              await recordEvaluation(supabase, {
+                user_id: userId,
+                watcher_id: watcher.id,
+                pair: selectedPair,
+                timeframe: selectedTimeframe,
+                strategy_mode: executionMode,
+                decision_score: 0,
+                matched_weight: 0,
+                possible_weight: 0,
+                recommendation: 'FAIL',
+                mandatory_rules_passed: false,
+                matched_rules: [],
+                failed_rules: [preScanPropRisk.reasonCode],
+                gemini_used: false,
+                gemini_result: null,
+                trade_sent: false,
+                trade_reason: `${preScanPropRisk.reasonCode}: ${preScanPropRisk.reason}`,
+                scan_duration_ms: Date.now() - scanStart,
+                gemini_duration_ms: 0,
+                decision_snapshot: {
+                  accountContext: resolvedAccountContext,
+                  propFirmRiskSnapshot: preScanPropRisk.snapshot
+                }
+              });
+            } catch {
+              // non-fatal eval log
+            }
+            watchersProcessedCount++;
+            isWatcherSkipped = false;
+            await logCronBranch('PROP_FIRM_RISK_LOCKOUT', preScanPropRisk.reasonCode, {
+              rejectionReason: `${preScanPropRisk.reasonCode}: ${preScanPropRisk.reason}`,
+              finalSignal: 'NO_TRADE',
+              decisionScore: 0,
+              status: 'warning',
+              logs: executionLogs
+            });
+            results.push({
+              userId,
+              symbol,
+              tradeStatus: preScanPropRisk.riskMode === 'PAUSED' ? 'PAUSED' : 'WAITING',
+              result: preScanPropRisk.reason
+            });
+            return;
+          }
         }
 
         if (normalizedAccountScope === 'prop' && accountConfig.propFirmSettings) {
@@ -4552,9 +4663,59 @@ Output ONLY valid JSON.
         }
 
         const executedPrice = Number(candleData[candleData.length - 1]?.close) || Number(analysis.entryPrice) || 0;
+        let effectiveRiskPercentage = riskPercentage;
+        let preSizingPropMarketQuality: any = undefined;
+        if (normalizedAccountScope === 'prop') {
+          preSizingPropMarketQuality = {
+            qualityScore: analysis.confidence,
+            ruleScore: decisionResult?.decision_score,
+            htfAligned: Boolean(marketStructure?.htfBiasAligned),
+            spreadOk: true,
+            newsClear: true,
+            hasStrongConfluence: Boolean(analysis.confidence >= 88 && marketStructure?.htfBiasAligned),
+            hasFreshValidSetup: true
+          };
+          const preSizingPropRisk = await authorizePropFirmTradeRisk({
+            supabase,
+            userId,
+            rawAccountType: prefsRecord?.account_type || 'prop',
+            watcherId: watcher.id,
+            symbol: selectedPair,
+            strategyKey: watcher.strategy_id || executionMode,
+            proposedTradeRisk: 0,
+            reserveSlot: false,
+            currentMarketPrice: executedPrice,
+            marketPricesBySymbol: { [selectedPair]: executedPrice },
+            propFirmSettings: accountConfig.propFirmSettings,
+            marketQuality: preSizingPropMarketQuality
+          });
+          if (!preSizingPropRisk.allowed) {
+            logWatcherWarn('PROP FIRM PRE-SIZING BLOCK', logCtx, `${preSizingPropRisk.reasonCode}: ${preSizingPropRisk.reason}`);
+            analysis.signal = 'NO_TRADE';
+            analysis.reasoning = [preSizingPropRisk.reason];
+            if (currentZone) {
+              activeZonesMemoryMap.set(watcher.id, currentZone);
+            }
+            watchersProcessedCount++;
+            isWatcherSkipped = false;
+            await logCronBranch('PROP_FIRM_RISK_LOCKOUT', 'NO_TRADE', {
+              rejectionReason: `${preSizingPropRisk.reasonCode}: ${preSizingPropRisk.reason}`,
+              finalSignal: 'NO_TRADE',
+              decisionScore: decisionResult.decision_score,
+              status: 'warning',
+              logs: executionLogs
+            });
+            results.push({ userId, symbol, tradeStatus: 'WAITING', result: preSizingPropRisk.reason });
+            return;
+          }
+          if (Number.isFinite(preSizingPropRisk.permittedRiskPct) && preSizingPropRisk.permittedRiskPct > 0) {
+            effectiveRiskPercentage = Math.min(riskPercentage, preSizingPropRisk.permittedRiskPct);
+          }
+        }
+
         const posSizeResult = calculatePositionSize({
           accountSize: accountSize,
-          riskPercentage: riskPercentage,
+          riskPercentage: effectiveRiskPercentage,
           entryPrice: Number(analysis.entryPrice) || 0,
           executedEntry: executedPrice,
           stopLoss: Number(analysis.stopLoss) || 0,
@@ -4972,12 +5133,21 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
         const propFirmGateOutcome = await evaluateWatcherPropFirmGate({
           supabase,
           userId,
+          watcherId: watcher.id,
           symbol: selectedPair,
+          strategyKey: watcher.strategy_id || executionMode,
           rawAccountType: prefsRecord?.account_type,
           proposedTradeRisk,
           currentMarketPrice: executedPrice,
-          propFirmSettings: accountConfig.propFirmSettings
+          propFirmSettings: accountConfig.propFirmSettings,
+          enforceAdaptiveRisk: true,
+          reserveSlot: true,
+          marketQuality: preSizingPropMarketQuality
         });
+
+        if (propFirmGateOutcome.reservationToken) {
+          propFirmReservationToken = propFirmGateOutcome.reservationToken;
+        }
 
         if (propFirmGateOutcome.evaluated) {
           decisionSnapshot = {
@@ -5239,6 +5409,30 @@ Source: ${brokerQuote.source}`);
           isWatcherSkipped = false;
           results.push({ userId, symbol, tradeStatus: preOrderDailyLoss.status, result: preOrderDailyLoss.reason });
           return;
+        }
+
+        if (normalizedAccountScope === 'prop') {
+          const preOrderPropCheck = await authorizePropFirmTradeRisk({
+            supabase,
+            userId,
+            rawAccountType: prefsRecord?.account_type || 'prop',
+            watcherId: watcher.id,
+            symbol: selectedPair,
+            strategyKey: watcher.strategy_id || executionMode,
+            proposedTradeRisk: 0,
+            reserveSlot: false,
+            currentMarketPrice: currentExecutionPrice || executedPrice,
+            marketPricesBySymbol: { [selectedPair]: currentExecutionPrice || executedPrice },
+            propFirmSettings: accountConfig.propFirmSettings,
+            marketQuality: preSizingPropMarketQuality
+          });
+          if (!preOrderPropCheck.allowed) {
+            logWatcherWarn('PRE-ORDER PROP FIRM RISK ABORT', logCtx, `${preOrderPropCheck.reasonCode}: ${preOrderPropCheck.reason}`);
+            watchersProcessedCount++;
+            isWatcherSkipped = false;
+            results.push({ userId, symbol, tradeStatus: 'PAUSED', result: preOrderPropCheck.reason });
+            return;
+          }
         }
 
         const stableClientOrderId = `cl-${watcher.id}-${latestClosedCandleTime.replace(/[:.-]/g, '')}`;
@@ -5824,6 +6018,17 @@ Source: ${brokerQuote.source}`);
               userId,
               accountScope: dailyLossAccountScope,
               reservationToken: dailyLossReservationToken
+            });
+          } catch {
+            // non-fatal release
+          }
+        }
+        if (propFirmReservationToken) {
+          try {
+            await releasePropFirmRiskSlot({
+              supabase,
+              userId,
+              reservationToken: propFirmReservationToken
             });
           } catch {
             // non-fatal release

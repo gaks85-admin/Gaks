@@ -27,8 +27,95 @@ export interface PropFirmSettings {
   emergency_liquidation_on_daily_loss?: boolean | null;
   high_watermark_balance?: number | null;
   high_watermark_equity?: number | null;
+  adaptive_risk_enabled?: boolean | null;
+  normal_daily_budget_pct?: number | null;
+  strong_daily_budget_pct?: number | null;
+  cautious_daily_budget_pct?: number | null;
+  consecutive_loss_pause_threshold?: number | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface ResolvedAdaptivePropFirmConfig {
+  valid: boolean;
+  error?: string;
+  adaptiveRiskEnabled: boolean;
+  normalDailyBudgetPct: number;
+  strongDailyBudgetPct: number;
+  cautiousDailyBudgetPct: number;
+  consecutiveLossPauseThreshold: number;
+}
+
+export function resolveAdaptiveRiskConfig(settings?: Partial<PropFirmSettings> | null): ResolvedAdaptivePropFirmConfig {
+  const adaptiveRiskEnabled = settings?.adaptive_risk_enabled !== false;
+  const rawNormal = settings?.normal_daily_budget_pct;
+  const rawStrong = settings?.strong_daily_budget_pct;
+  const rawCautious = settings?.cautious_daily_budget_pct;
+  const rawThreshold = settings?.consecutive_loss_pause_threshold;
+
+  const normalDailyBudgetPct = rawNormal == null ? 1.0 : Number(rawNormal);
+  const strongDailyBudgetPct = rawStrong == null ? 2.0 : Number(rawStrong);
+  const cautiousDailyBudgetPct = rawCautious == null ? 0.5 : Number(rawCautious);
+  const consecutiveLossPauseThreshold = rawThreshold == null ? 2 : Number(rawThreshold);
+
+  if (!Number.isFinite(normalDailyBudgetPct) || normalDailyBudgetPct <= 0 || normalDailyBudgetPct > 100) {
+    return {
+      valid: false,
+      error: `Invalid normal_daily_budget_pct: ${String(rawNormal)}`,
+      adaptiveRiskEnabled,
+      normalDailyBudgetPct: 1.0,
+      strongDailyBudgetPct: 2.0,
+      cautiousDailyBudgetPct: 0.5,
+      consecutiveLossPauseThreshold: 2
+    };
+  }
+  if (!Number.isFinite(strongDailyBudgetPct) || strongDailyBudgetPct <= 0 || strongDailyBudgetPct > 100) {
+    return {
+      valid: false,
+      error: `Invalid strong_daily_budget_pct: ${String(rawStrong)}`,
+      adaptiveRiskEnabled,
+      normalDailyBudgetPct,
+      strongDailyBudgetPct: 2.0,
+      cautiousDailyBudgetPct,
+      consecutiveLossPauseThreshold
+    };
+  }
+  if (!Number.isFinite(cautiousDailyBudgetPct) || cautiousDailyBudgetPct <= 0 || cautiousDailyBudgetPct > 100) {
+    return {
+      valid: false,
+      error: `Invalid cautious_daily_budget_pct: ${String(rawCautious)}`,
+      adaptiveRiskEnabled,
+      normalDailyBudgetPct,
+      strongDailyBudgetPct,
+      cautiousDailyBudgetPct: 0.5,
+      consecutiveLossPauseThreshold
+    };
+  }
+  if (
+    !Number.isFinite(consecutiveLossPauseThreshold) ||
+    !Number.isInteger(consecutiveLossPauseThreshold) ||
+    consecutiveLossPauseThreshold < 1 ||
+    consecutiveLossPauseThreshold > 10
+  ) {
+    return {
+      valid: false,
+      error: `Invalid consecutive_loss_pause_threshold: ${String(rawThreshold)}`,
+      adaptiveRiskEnabled,
+      normalDailyBudgetPct,
+      strongDailyBudgetPct,
+      cautiousDailyBudgetPct,
+      consecutiveLossPauseThreshold: 2
+    };
+  }
+
+  return {
+    valid: true,
+    adaptiveRiskEnabled,
+    normalDailyBudgetPct,
+    strongDailyBudgetPct,
+    cautiousDailyBudgetPct,
+    consecutiveLossPauseThreshold
+  };
 }
 
 export interface AccountTypeTokens {
@@ -233,16 +320,37 @@ export async function savePropFirmSettings(
       }
     }
 
-    const query: any = supabaseClient
-      .from('prop_firm_settings')
-      .upsert(payload, { onConflict: 'user_id' });
+    const executeUpsert = async (p: Record<string, any>) => {
+      const q: any = supabaseClient
+        .from('prop_firm_settings')
+        .upsert(p, { onConflict: 'user_id' });
+      if (q && typeof q.select === 'function') {
+        const { data, error } = await q.select().maybeSingle();
+        return { data, error };
+      }
+      const res = await q;
+      return { data: res?.data ?? p, error: res?.error ?? null };
+    };
 
-    if (query && typeof query.select === 'function') {
-      const { data, error } = await query.select().maybeSingle();
-      return { data, error };
+    const firstRes = await executeUpsert(payload);
+    const errMsg = String(firstRes.error?.message || firstRes.error || '');
+    if (
+      firstRes.error &&
+      (errMsg.includes('adaptive_risk_enabled') ||
+        errMsg.includes('normal_daily_budget_pct') ||
+        errMsg.includes('strong_daily_budget_pct') ||
+        errMsg.includes('cautious_daily_budget_pct') ||
+        errMsg.includes('consecutive_loss_pause_threshold'))
+    ) {
+      const stripped = { ...payload };
+      delete stripped.adaptive_risk_enabled;
+      delete stripped.normal_daily_budget_pct;
+      delete stripped.strong_daily_budget_pct;
+      delete stripped.cautious_daily_budget_pct;
+      delete stripped.consecutive_loss_pause_threshold;
+      return await executeUpsert(stripped);
     }
-    const res = await query;
-    return { data: res?.data ?? payload, error: res?.error ?? null };
+    return firstRes;
   } catch (err: any) {
     return { data: null, error: err };
   }
