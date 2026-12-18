@@ -7,6 +7,7 @@ import { analyzeMarket, Candle } from "../strategy-engine.js";
 import type { ParsedStrategy } from "../strategy-parser.js";
 import { extractRiskPreferences, calculatePositionSize, parseRiskRewardRatio, resolveInstrumentSpec } from "../risk-engine.js";
 import { calculateStructuralStopLoss, validateAndResolveStopLoss, validateZoneProximityAndStopLoss, getTimeframeMaxSlPips, getMaxDeparturePips } from "../structural-stop-loss.js";
+import { checkOpposingStructureForTarget } from "../trade-geometry-validator.js";
 import { evaluateRules } from "../rule-engine.js";
 import { compileStrategy } from "../strategy-compiler.js";
 import { evaluateDecision } from "../decision-engine.js";
@@ -1164,8 +1165,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     // 7. Extract Market Structure & Compile Strategy
     const zoneBoundaryMode = parseZoneBoundaryModeFromPrefs(prefsRecord);
+    const closedCandles = candleData.length > 2 ? candleData.slice(0, -1) : candleData;
     const marketStructure = extractMarketStructure(
-      candleData,
+      closedCandles,
       compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors,
       { zoneBoundaryMode }
     );
@@ -1186,7 +1188,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     marketStructure.htfTimeframe = htfTrendResult.timeframe;
     marketStructure.htfReason = htfTrendResult.reason;
     marketStructure.htfAllowedDirection = htfTrendResult.allowedDirection;
-    marketStructure.htfBiasAligned = htfTrendResult.trend === 'SIDEWAYS' || marketStructure.trend === htfTrendResult.trend;
+    marketStructure.htfBiasAligned = htfTrendResult.trend !== 'SIDEWAYS' && marketStructure.trend === htfTrendResult.trend;
     marketStructure.htfCandles = htfTrendResult.htfCandles;
     marketStructure.htfMarketStructure = htfTrendResult.htfMarketStructure;
 
@@ -1227,7 +1229,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     }
 
     const rejectedList = getRejectedZones(watcher.id);
-    const zoneDiscovery = identifySupplyAndDemandZones(candleData, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
+    const zoneDiscovery = identifySupplyAndDemandZones(closedCandles, marketStructure, compiledStrategy, activeCurrentPrice, rejectedList, { zoneBoundaryMode });
     const candidateZones = zoneDiscovery.candidates;
     const topCandidate = candidateZones[0] || null;
 
@@ -1370,21 +1372,30 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           discoveredZone.tapCount = 1;
           discoveredZone.tappedAt = new Date().toISOString();
 
-          activeZonesMemoryMap.set(watcher.id, discoveredZone);
+          const immediateEval = evaluateZoneState(
+            discoveredZone,
+            latestClosedCandle,
+            activeCurrentPrice,
+            marketStructure.volatilityInformation?.atr,
+            closedCandles,
+            marketStructure
+          );
+          lastZoneEval = immediateEval;
+          currentZone = attachZoneDiscoveryContext(immediateEval.updatedZone, zoneDiscovery);
+          activeZonesMemoryMap.set(watcher.id, currentZone);
           await supabase.from("watchers").update({
-            zone_data: discoveredZone,
-            zone_status: 'ZONE_TAPPED',
-            zone_high: discoveredZone.high,
-            zone_low: discoveredZone.low,
-            zone_type: discoveredZone.type,
-            zone_invalidation_level: discoveredZone.invalidationLevel,
+            zone_data: currentZone,
+            zone_status: currentZone.status || 'ZONE_TAPPED',
+            zone_high: currentZone.high,
+            zone_low: currentZone.low,
+            zone_type: currentZone.type,
+            zone_invalidation_level: currentZone.invalidationLevel,
             zone_marked_at: new Date().toISOString(),
-            zone_tapped_at: discoveredZone.tappedAt,
+            zone_tapped_at: currentZone.tappedAt || new Date().toISOString(),
             updated_at: new Date().toISOString()
           }).eq("id", watcher.id).eq("status", "active");
 
-          console.log(`[ZONE MARKED & TAPPED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Newly discovered zone [${discoveredZone.low} - ${discoveredZone.high}] is already tapped by price (${activeCurrentPrice}). Proceeding to confirmation analysis in same cycle.`);
-          currentZone = discoveredZone;
+          console.log(`[ZONE MARKED & TAPPED] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): Newly discovered zone [${currentZone.low} - ${currentZone.high}] is already tapped by price (${activeCurrentPrice}). Status: ${currentZone.status}.`);
         } else {
           discoveredZone.status = 'WAITING_FOR_TAP';
           discoveredZone.tapCount = 0;
@@ -1492,7 +1503,6 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     (marketStructure as any).zone_direction = currentZone?.direction;
     if (currentZone) {
       marketStructure.htfBiasAligned =
-        htfTrendResult.trend === 'SIDEWAYS' ||
         (currentZone.direction === 'BUY' && htfTrendResult.trend === 'BULLISH') ||
         (currentZone.direction === 'SELL' && htfTrendResult.trend === 'BEARISH');
     }
@@ -1647,7 +1657,7 @@ Reason: ${decisionResult.explanation || (requiresGemini ? 'Valid rule-based setu
               riskReward: null,
               reasoning: [`Daily Gemini API limit reached (${dailyBudget.currentCount}/${dailyBudget.maxLimit} calls/day). Setup paused to prevent rate limiting.`]
             };
-          } else if (currentZone) {
+          } else if (currentZone && (currentZone.status === 'CONFIRMED' || lastZoneEval?.isRejected || (lastZoneEval as any)?.isConfirmed)) {
             const signalDir = currentZone.direction;
             const entry = activeCurrentPrice || candleData[candleData.length - 1]?.close;
             const proximityValidation = validateZoneProximityAndStopLoss(
@@ -1688,6 +1698,16 @@ Reason: ${decisionResult.explanation || (requiresGemini ? 'Valid rule-based setu
                 reasoning: [`[Local Rule Fallback — Daily Gemini Limit ${dailyBudget.currentCount}/${dailyBudget.maxLimit} Reached] Price tapped marked ${currentZone.type} [${typeof currentZone.low === 'number' ? currentZone.low.toFixed(5) : '0.00000'} - ${typeof currentZone.high === 'number' ? currentZone.high.toFixed(5) : '0.00000'}] and confirmed retest in ${signalDir} direction.`]
               };
             }
+          } else if (currentZone) {
+            analysis = {
+              signal: 'NO_TRADE',
+              confidence: 0,
+              entryPrice: null,
+              stopLoss: null,
+              takeProfit: null,
+              riskReward: null,
+              reasoning: [`Zone [${currentZone.low} - ${currentZone.high}] tapped; awaiting rejection confirmation before entering trade.`]
+            };
           }
         } else {
         const geminiKey = keyRes.apiKey;
@@ -1809,10 +1829,19 @@ Answer with JSON matching schema.
                 parsedResult.satisfies = false;
                 parsedResult.direction = 'NO_TRADE';
                 parsedResult.reasoning = proximityValidation.lateReason;
+              } else if (proximityValidation.isSlTooWide) {
+                const wideMsg = `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) exceeds maximum allowable limit for ${selectedTimeframe}.`;
+                console.log(`[GEMINI STOP LOSS TOO WIDE] Watcher ID: ${watcher?.id}: ${wideMsg}`);
+                parsedResult.satisfies = false;
+                parsedResult.direction = 'NO_TRADE';
+                parsedResult.reasoning = wideMsg;
               }
             }
 
             if (parsedResult.satisfies && parsedResult.direction !== 'NO_TRADE') {
+              if (currentZone) {
+                (marketStructure as any).markedZone = currentZone;
+              }
               const candidateSl = proximityValidation?.stopLoss || parsedResult.stopLoss;
               const candidateBasis = proximityValidation?.stopLossBasis || parsedResult.stopLossBasis;
               const slResult = validateAndResolveStopLoss(
@@ -1823,28 +1852,40 @@ Answer with JSON matching schema.
                 marketStructure
               );
 
-              let finalTP = Number(parsedResult.takeProfit);
-              const riskDist = Math.abs(entry - slResult.stopLoss);
-              const rrRatio = parseRiskRewardRatio(riskRewardStr);
-              const isTpValid = !isNaN(finalTP) && finalTP > 0 &&
-                (signalDir === 'BUY' ? finalTP > entry : finalTP < entry) &&
-                Math.abs(finalTP - entry) <= (riskDist * rrRatio * 1.35);
+              if (slResult.isSlTooWide) {
+                const slDistPips = Math.abs(entry - slResult.stopLoss) / pipSize;
+                analysis = {
+                  signal: 'NO_TRADE',
+                  confidence: 0,
+                  entryPrice: null,
+                  stopLoss: null,
+                  takeProfit: null,
+                  riskReward: null,
+                  reasoning: [`Structural stop loss distance (${slDistPips.toFixed(1)} pips) exceeds limit for ${selectedTimeframe}.`]
+                };
+              } else {
+                let finalTP = Number(parsedResult.takeProfit);
+                const riskDist = Math.abs(entry - slResult.stopLoss);
+                const rrRatio = parseRiskRewardRatio(riskRewardStr);
+                const isTpValid = !isNaN(finalTP) && finalTP > 0 &&
+                  (signalDir === 'BUY' ? finalTP > entry : finalTP < entry) &&
+                  Math.abs(finalTP - entry) <= (riskDist * rrRatio * 1.35);
 
-              if (!isTpValid) {
-                finalTP = signalDir === 'BUY' ? entry + (riskDist * rrRatio) : entry - (riskDist * rrRatio);
-              }
+                if (!isTpValid) {
+                  finalTP = signalDir === 'BUY' ? entry + (riskDist * rrRatio) : entry - (riskDist * rrRatio);
+                }
 
-            const geminiConfRecord = normalizeConfidence(parsedResult.confidenceScore, 'gemini', 'Gemini AI Model');
-            const finalConfRecord = normalizeConfidence(geminiConfRecord.normalized, 'final_trade', 'Executable Signal');
+                const geminiConfRecord = normalizeConfidence(parsedResult.confidenceScore, 'gemini', 'Gemini AI Model');
+                const finalConfRecord = normalizeConfidence(geminiConfRecord.normalized, 'final_trade', 'Executable Signal');
 
-            console.log(`[Gemini Decision]
+                console.log(`[Gemini Decision]
 Required: YES
 Status: APPROVED
 Direction: ${signalDir}
 Confidence: ${geminiConfRecord.normalized}%
 Fallback: NO_TRADE`.trim());
 
-            console.log(`[TP Analysis]
+                console.log(`[TP Analysis]
 Direction: ${signalDir}
 Entry: ${entry}
 SL: ${slResult.stopLoss}
@@ -1853,21 +1894,32 @@ TP2: ${parsedResult.tp2 ?? 'N/A'}
 TP3: ${parsedResult.tp3 ?? 'N/A'}
 TP Basis: ${parsedResult.stopLossBasis || 'Market Structure Target'}`);
 
-            analysis = {
-              signal: signalDir,
-              confidence: finalConfRecord.normalized,
-              entryPrice: entry,
-              stopLoss: slResult.stopLoss,
-              stopLossBasis: slResult.stopLossBasis,
-              structuralLevel: slResult.structuralLevel,
-              takeProfit: finalTP,
-              tp1: parsedResult.tp1 || finalTP,
-              tp2: parsedResult.tp2 || null,
-              tp3: parsedResult.tp3 || null,
-              riskReward: riskRewardStr,
-              reasoning: [parsedResult.reasoning || "Satisfies strategy rules and Gemini validation."]
-            };
-          }
+                analysis = {
+                  signal: signalDir,
+                  confidence: finalConfRecord.normalized,
+                  entryPrice: entry,
+                  stopLoss: slResult.stopLoss,
+                  stopLossBasis: slResult.stopLossBasis,
+                  structuralLevel: slResult.structuralLevel,
+                  takeProfit: finalTP,
+                  tp1: parsedResult.tp1 || finalTP,
+                  tp2: parsedResult.tp2 || null,
+                  tp3: parsedResult.tp3 || null,
+                  riskReward: riskRewardStr,
+                  reasoning: [parsedResult.reasoning || "Satisfies strategy rules and Gemini validation."]
+                };
+              }
+            } else {
+              analysis = {
+                signal: 'NO_TRADE',
+                confidence: 0,
+                entryPrice: null,
+                stopLoss: null,
+                takeProfit: null,
+                riskReward: null,
+                reasoning: [parsedResult?.reasoning || "Setup rejected due to late entry or excessive stop loss width."]
+              };
+            }
         } else {
             console.log(`[Gemini Decision]
 Required: YES
@@ -1967,8 +2019,11 @@ Fallback: NO_TRADE`.trim());
           minimumRiskReward: compiledStrategy.compiled_rules?.risk_reward?.min_ratio
         };
         const activeZoneDir = currentZone?.direction;
-        let localAnalysis = analyzeMarket(candleData, mappedParsedStrategy, activeZoneDir);
-        if (currentZone && (currentZone.status === 'ZONE_TAPPED' || currentZone.status === 'CONFIRMED' || lastZoneEval?.isTapped)) {
+        let localAnalysis = analyzeMarket(closedCandles, mappedParsedStrategy, activeZoneDir);
+        const isZoneRejectionConfirmed = Boolean(
+          currentZone && (currentZone.status === 'CONFIRMED' || lastZoneEval?.isRejected || (lastZoneEval as any)?.isConfirmed)
+        );
+        if (currentZone && isZoneRejectionConfirmed) {
           const signalDir = currentZone.direction;
           const entry = activeCurrentPrice || candleData[candleData.length - 1]?.close;
           const proximityValidation = validateZoneProximityAndStopLoss(
@@ -2011,26 +2066,46 @@ Fallback: NO_TRADE`.trim());
               reasoning: [`[Break & Retest Confirmation] Price tapped marked ${currentZone.type} [${typeof currentZone.low === 'number' ? currentZone.low.toFixed(5) : '0.00000'} - ${typeof currentZone.high === 'number' ? currentZone.high.toFixed(5) : '0.00000'}] and confirmed retest in ${signalDir} direction while holding tight structural Stop Loss (${typeof sl === 'number' ? sl.toFixed(5) : '0.00000'}).`]
             } as any;
           }
+        } else if (currentZone) {
+          localAnalysis = {
+            signal: 'NO_TRADE',
+            confidence: 0,
+            entryPrice: null,
+            stopLoss: null,
+            takeProfit: null,
+            riskReward: null,
+            reasoning: [`Zone [${currentZone.low} - ${currentZone.high}] tapped; awaiting rejection confirmation before entering trade.`]
+          } as any;
         } else if (localAnalysis && (localAnalysis.signal === 'BUY' || localAnalysis.signal === 'SELL')) {
-          if (currentZone) {
-            (marketStructure as any).markedZone = currentZone;
-          }
           const entry = activeCurrentPrice || localAnalysis.entryPrice || candleData[candleData.length - 1]?.close || 0;
           const slResult = calculateStructuralStopLoss(
             localAnalysis.signal as 'BUY' | 'SELL',
             entry,
             marketStructure
           );
-          const riskDist = Math.abs(entry - slResult.stopLoss);
-          const rrRatio = parseRiskRewardRatio(riskRewardStr);
-          const priceDecimals = entry >= 1000 ? 2 : entry >= 10 ? 3 : 5;
-          localAnalysis.entryPrice = entry;
-          localAnalysis.stopLoss = slResult.stopLoss;
-          (localAnalysis as any).stopLossBasis = slResult.stopLossBasis;
-          (localAnalysis as any).structuralLevel = slResult.structuralLevel;
-          localAnalysis.takeProfit = Number((localAnalysis.signal === 'BUY'
-            ? entry + (riskDist * rrRatio)
-            : entry - (riskDist * rrRatio)).toFixed(priceDecimals));
+          if (slResult.isSlTooWide) {
+            const slDistPips = Math.abs(entry - slResult.stopLoss) / pipSize;
+            localAnalysis = {
+              signal: 'NO_TRADE',
+              confidence: 0,
+              entryPrice: null,
+              stopLoss: null,
+              takeProfit: null,
+              riskReward: null,
+              reasoning: [`Structural stop loss distance (${slDistPips.toFixed(1)} pips) exceeds limit for ${selectedTimeframe}. Setup rejected.`]
+            } as any;
+          } else {
+            const riskDist = Math.abs(entry - slResult.stopLoss);
+            const rrRatio = parseRiskRewardRatio(riskRewardStr);
+            const priceDecimals = entry >= 1000 ? 2 : entry >= 10 ? 3 : 5;
+            localAnalysis.entryPrice = entry;
+            localAnalysis.stopLoss = slResult.stopLoss;
+            (localAnalysis as any).stopLossBasis = slResult.stopLossBasis;
+            (localAnalysis as any).structuralLevel = slResult.structuralLevel;
+            localAnalysis.takeProfit = Number((localAnalysis.signal === 'BUY'
+              ? entry + (riskDist * rrRatio)
+              : entry - (riskDist * rrRatio)).toFixed(priceDecimals));
+          }
         }
         analysis = localAnalysis;
       }
@@ -2051,9 +2126,31 @@ Fallback: NO_TRADE`.trim());
       }
     }
 
-    // Quality Gate Check (QUALITY OVER QUANTITY — standard 75% baseline; daily risk governed by Max Daily Loss)
+    // Opposing-Zone Target Obstruction Check + Quality Gate Check (75% baseline)
+    if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
+      const minRequiredRr = Math.min(1.5, parseRiskRewardRatio(riskRewardStr));
+      const obstructionCheck = checkOpposingStructureForTarget({
+        direction: analysis.signal,
+        entryPrice: Number(analysis.entryPrice) || activeCurrentPrice,
+        stopLoss: Number(analysis.stopLoss),
+        takeProfit: Number(analysis.takeProfit),
+        minRr: minRequiredRr,
+        marketStructure,
+        opposingZones: zoneDiscovery?.candidates || [],
+        atr: marketStructure?.volatilityInformation?.atr
+      });
+      if (!obstructionCheck.valid) {
+        console.log(`[Opposing Structure] Signal rejected for ${symbol}: ${obstructionCheck.reason}`);
+        analysis.signal = 'NO_TRADE';
+        analysis.reasoning = [`Target Obstruction REJECT: ${obstructionCheck.reason}`];
+      }
+    }
+
     let qualityResult: any = null;
     if (analysis.signal === 'BUY' || analysis.signal === 'SELL') {
+      const sigRisk = analysis.stopLoss && analysis.entryPrice ? Math.abs(Number(analysis.entryPrice) - Number(analysis.stopLoss)) : 0;
+      const sigReward = analysis.takeProfit && analysis.entryPrice ? Math.abs(Number(analysis.takeProfit) - Number(analysis.entryPrice)) : 0;
+      const sigRr = sigRisk > 0 ? sigReward / sigRisk : 0;
       qualityResult = evaluateQualityGate({
         ruleScore: ruleDecisionScore,
         marketStructure: marketStructure,
@@ -2061,9 +2158,9 @@ Fallback: NO_TRADE`.trim());
         geminiApproved: geminiCalled ? geminiSucceeded : undefined,
         geminiRequired: requiresGemini && !usedFallback,
         direction: analysis.signal,
-        slValid: Boolean(analysis.stopLoss),
-        tpValid: Boolean(analysis.takeProfit),
-        rrValid: true,
+        slValid: Boolean(analysis.stopLoss) && sigRisk > 0,
+        tpValid: Boolean(analysis.takeProfit) && sigReward > 0,
+        rrValid: sigRr >= 1.49,
         minQualityThreshold: 75,
         historicalProbability: histResult?.historical_probability || 50,
         ruleDetails: decisionResult.rule_details
@@ -2632,8 +2729,8 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
       },
       {
         gate: 'STRATEGY',
-        status: recommendation !== 'FAIL' ? 'PASS' : 'REJECT',
-        reasonCode: recommendation !== 'FAIL' ? 'STRATEGY_PASSED' : 'STRATEGY_FAILED',
+        status: (passesDeterministicGate && (recommendation as string) !== 'FAIL') ? 'PASS' : 'REJECT',
+        reasonCode: (passesDeterministicGate && (recommendation as string) !== 'FAIL') ? 'STRATEGY_PASSED' : 'STRATEGY_FAILED',
         reason: decisionResult.explanation || `Strategy recommendation: ${recommendation}`,
         timestamp: new Date().toISOString()
       },
@@ -2784,9 +2881,7 @@ ${analysis.stopLossBasis === 'ATR_FALLBACK' ? `ATR: ${marketStructure?.volatilit
         : {})
     };
 
-    // NOTE: TEMPORARY DISENGAGEMENT PER USER DIRECTIVE
-    // "disengage every confirmation after a signal have been found temporary and leave only the break and retest confirmation note do not audit anything apart from it and also Note it's temporary"
-    if (attribution.finalDecision !== 'EXECUTE' && analysis.signal !== 'BUY' && analysis.signal !== 'SELL') {
+    if (attribution.finalDecision !== 'EXECUTE') {
       analysis.signal = 'NO_TRADE';
     }
 

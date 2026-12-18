@@ -655,9 +655,10 @@ export function identifyCandidateZones(
             if (activePrice >= obLow - buffer * 0.5) {
               const isCurrentlyInZone = activePrice <= obHigh && activePrice >= obLow;
               const zoneStatus: ZoneStatus = isCurrentlyInZone ? 'ZONE_TAPPED' : (tapCount > 0 ? 'WAITING_FOR_RETEST' : 'WAITING_FOR_TAP');
+              const isTrueOppositeCandle = c.close <= c.open;
               const displacementInAtr = maxDisplacement / Math.max(0.0001, atr);
               const displacementScore = Math.min(35, Math.round(displacementInAtr * 8));
-              const originBonus = isOriginLow ? 30 : (isContinuation ? 22 : (isConsolidationBase ? 20 : 0));
+              const originBonus = (isOriginLow ? 30 : (isContinuation ? 22 : (isConsolidationBase ? 20 : 0))) + (isTrueOppositeCandle ? 8 : 0);
               const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
               const freshnessBonus = tapCount === 0 ? 15 : 10;
               const distanceInAtr = Math.abs(activePrice - obHigh) / Math.max(0.0001, atr);
@@ -836,9 +837,10 @@ export function identifyCandidateZones(
             if (activePrice <= obHigh + buffer * 0.5) {
               const isCurrentlyInZone = activePrice >= obLow && activePrice <= obHigh;
               const zoneStatus: ZoneStatus = isCurrentlyInZone ? 'ZONE_TAPPED' : (tapCount > 0 ? 'WAITING_FOR_RETEST' : 'WAITING_FOR_TAP');
+              const isTrueOppositeCandle = c.close >= c.open;
               const displacementInAtr = maxDisplacement / Math.max(0.0001, atr);
               const displacementScore = Math.min(35, Math.round(displacementInAtr * 8));
-              const originBonus = isOriginHigh ? 30 : (isContinuation ? 22 : (isConsolidationBase ? 20 : 0));
+              const originBonus = (isOriginHigh ? 30 : (isContinuation ? 22 : (isConsolidationBase ? 20 : 0))) + (isTrueOppositeCandle ? 8 : 0);
               const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
               const freshnessBonus = tapCount === 0 ? 15 : 10;
               const distanceInAtr = Math.abs(obLow - activePrice) / Math.max(0.0001, atr);
@@ -1453,12 +1455,13 @@ export function evaluateZoneRejection(
       };
     }
 
-    // 3. Rejection bounce away from zone in trade direction (must have tested zone)
-    if (candleReachedZone && currentPrice > latestCandle.open && currentPrice >= zone.low) {
+    // 3. Rejection bounce away from zone in trade direction (must have meaningful displacement off open & clear zone floor)
+    const minBuyDepartureMove = Math.max(candleRange * 0.35, (zone.high - zone.low) * 0.3);
+    if (candleReachedZone && (currentPrice - latestCandle.open) >= minBuyDepartureMove && currentPrice >= zone.high - (zone.high - zone.low) * 0.5) {
       return {
         isRejected: true,
         rejectionType: 'DEPARTURE',
-        rejectionReason: `Bullish rejection bounce: Price (${currentPrice.toFixed(5)}) tested zone [${zone.low} - ${zone.high}] and advancing upward holding invalidation (${zone.invalidationLevel.toFixed(5)}).`
+        rejectionReason: `Bullish rejection bounce: Price (${currentPrice.toFixed(5)}) tested zone [${zone.low} - ${zone.high}] and displaced upward holding invalidation (${zone.invalidationLevel.toFixed(5)}).`
       };
     }
   } else if (zone.direction === 'SELL') {
@@ -1494,12 +1497,13 @@ export function evaluateZoneRejection(
       };
     }
 
-    // 3. Rejection bounce away from zone in trade direction (must have tested zone)
-    if (candleReachedZone && currentPrice < latestCandle.open && currentPrice <= zone.high) {
+    // 3. Rejection bounce away from zone in trade direction (must have meaningful displacement off open & clear zone ceiling)
+    const minSellDepartureMove = Math.max(candleRange * 0.35, (zone.high - zone.low) * 0.3);
+    if (candleReachedZone && (latestCandle.open - currentPrice) >= minSellDepartureMove && currentPrice <= zone.low + (zone.high - zone.low) * 0.5) {
       return {
         isRejected: true,
         rejectionType: 'DEPARTURE',
-        rejectionReason: `Bearish rejection bounce: Price (${currentPrice.toFixed(5)}) tested zone [${zone.low} - ${zone.high}] and advancing downward holding invalidation (${zone.invalidationLevel.toFixed(5)}).`
+        rejectionReason: `Bearish rejection bounce: Price (${currentPrice.toFixed(5)}) tested zone [${zone.low} - ${zone.high}] and displaced downward holding invalidation (${zone.invalidationLevel.toFixed(5)}).`
       };
     }
   }
@@ -1685,9 +1689,9 @@ export function evaluateZoneState(
     const isLatestCandleTheTap = tapCandleIndex === (candleList.length - 1);
 
     if (isLatestCandleTheTap && tapCandleIndex !== -1) {
-      // Evaluate immediate rejection bounce if latest candle closed with a sharp wick rejection
+      // Only confirm immediately on the tap candle if a structural WICK or candle BOUNCE rejection occurred (not weak unclosed DEPARTURE flickers)
       const rejection = evaluateZoneRejection(zone, latestCandle, currentPrice, prevCandle);
-      if (rejection.isRejected) {
+      if (rejection.isRejected && (rejection.rejectionType === 'WICK' || rejection.rejectionType === 'BOUNCE')) {
         updatedZone.status = 'CONFIRMED';
         return {
           status: 'CONFIRMED',

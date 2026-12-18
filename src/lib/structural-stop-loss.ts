@@ -4,6 +4,7 @@ export interface StructuralStopLossResult {
   stopLoss: number;
   stopLossBasis: 'SUPPORT_ZONE' | 'RESISTANCE_ZONE' | 'SWING_LOW' | 'SWING_HIGH' | 'DEMAND_ZONE' | 'SUPPLY_ZONE' | 'ORDER_BLOCK' | 'STRUCTURAL_CANDLE' | 'ATR_FALLBACK';
   structuralLevel: number | null;
+  isSlTooWide?: boolean;
 }
 
 const CRYPTO_BASES = new Set([
@@ -240,27 +241,28 @@ export function validateZoneProximityAndStopLoss(
   let resolvedSl = direction === 'SELL' ? (zone.high + buffer) : (zone.low - buffer);
 
   if (zone.invalidationLevel) {
-    if (direction === 'SELL' && zone.invalidationLevel > currentPrice) {
-      const invDistPips = (zone.invalidationLevel - currentPrice) / pipSize;
-      if (invDistPips <= maxSlPips) {
-        resolvedSl = Math.min(zone.invalidationLevel, zone.high + buffer * 1.5);
-      }
-    } else if (direction === 'BUY' && zone.invalidationLevel < currentPrice) {
-      const invDistPips = (currentPrice - zone.invalidationLevel) / pipSize;
-      if (invDistPips <= maxSlPips) {
-        resolvedSl = Math.max(zone.invalidationLevel, zone.low - buffer * 1.5);
-      }
+    if (direction === 'SELL' && zone.invalidationLevel > currentPrice && zone.invalidationLevel >= zone.high) {
+      resolvedSl = Math.min(zone.invalidationLevel, zone.high + buffer * 1.5);
+    } else if (direction === 'BUY' && zone.invalidationLevel < currentPrice && zone.invalidationLevel <= zone.low) {
+      resolvedSl = Math.max(zone.invalidationLevel, zone.low - buffer * 1.5);
     }
   }
 
-  if (direction === 'SELL') {
-    resolvedSl = Math.min(resolvedSl, currentPrice + (maxSlPips * pipSize));
-  } else {
-    resolvedSl = Math.max(resolvedSl, currentPrice - (maxSlPips * pipSize));
+  // Never silently truncate SL inside [zone.low, zone.high] / invalidation — measure uncapped distance first.
+  const uncappedDistancePips = Math.abs(currentPrice - resolvedSl) / pipSize;
+  const isSlTooWide = uncappedDistancePips > (maxSlPips * 1.15);
+
+  if (!isSlTooWide && uncappedDistancePips > maxSlPips) {
+    const clampedSl = direction === 'SELL'
+      ? currentPrice + (maxSlPips * pipSize)
+      : currentPrice - (maxSlPips * pipSize);
+    const safelyOutsideZone = direction === 'SELL' ? clampedSl >= zone.high : clampedSl <= zone.low;
+    if (safelyOutsideZone) {
+      resolvedSl = clampedSl;
+    }
   }
 
   const slDistancePips = Math.abs(currentPrice - resolvedSl) / pipSize;
-  const isSlTooWide = slDistancePips > (maxSlPips * 1.25);
 
   return {
     isLateEntry: false,
@@ -307,14 +309,10 @@ export function calculateStructuralStopLoss(
       const zoneFloor = typeof markedZone.low === 'number' ? markedZone.low : (markedZone.invalidationLevel || entryPrice - buffer);
       const tightSl = zoneFloor - buffer;
 
-      if (markedZone.invalidationLevel && markedZone.invalidationLevel < entryPrice && (entryPrice - markedZone.invalidationLevel) <= maxSlDistance) {
+      if (markedZone.invalidationLevel && markedZone.invalidationLevel < entryPrice && markedZone.invalidationLevel <= zoneFloor) {
         finalSl = Math.max(markedZone.invalidationLevel, tightSl - buffer);
       } else {
         finalSl = tightSl;
-      }
-
-      if (finalSl >= entryPrice || (entryPrice - finalSl) > maxSlDistance) {
-        finalSl = entryPrice - maxSlDistance;
       }
 
       finalBasis = markedZone.type?.includes('ORDER_BLOCK') ? 'ORDER_BLOCK' : 'DEMAND_ZONE';
@@ -325,7 +323,7 @@ export function calculateStructuralStopLoss(
       const validSupports = marketStructure.supportZones.filter(z => z.priceMin < entryPrice);
       if (validSupports.length > 0) {
         const nearestSupport = validSupports.reduce((prev, curr) => curr.priceMin > prev.priceMin ? curr : prev);
-        const sl = Math.max(nearestSupport.priceMin - buffer, entryPrice - maxSlDistance);
+        const sl = nearestSupport.priceMin - buffer;
         if (sl < entryPrice && sl > 0) {
           finalSl = sl;
           finalBasis = 'SUPPORT_ZONE';
@@ -338,7 +336,7 @@ export function calculateStructuralStopLoss(
       const validLows = marketStructure.swingLows.filter(s => s.price < entryPrice);
       if (validLows.length > 0) {
         const recentLow = validLows[validLows.length - 1].price;
-        const sl = Math.max(recentLow - buffer, entryPrice - maxSlDistance);
+        const sl = recentLow - buffer;
         if (sl < entryPrice && sl > 0) {
           finalSl = sl;
           finalBasis = 'SWING_LOW';
@@ -351,7 +349,7 @@ export function calculateStructuralStopLoss(
       const validFvgs = marketStructure.fairValueGaps.filter(f => f.type === 'BULLISH_FVG' && f.bottom < entryPrice);
       if (validFvgs.length > 0) {
         const fvg = validFvgs[validFvgs.length - 1];
-        const sl = Math.max(fvg.bottom - buffer, entryPrice - maxSlDistance);
+        const sl = fvg.bottom - buffer;
         if (sl < entryPrice && sl > 0) {
           finalSl = sl;
           finalBasis = 'DEMAND_ZONE';
@@ -364,7 +362,7 @@ export function calculateStructuralStopLoss(
       const recentLows = marketStructure.latestCandles.map(c => c.low).filter(l => l < entryPrice);
       if (recentLows.length > 0) {
         const lowestCandleLow = Math.min(...recentLows);
-        const sl = Math.max(lowestCandleLow - buffer, entryPrice - maxSlDistance);
+        const sl = lowestCandleLow - buffer;
         if (sl < entryPrice && sl > 0) {
           finalSl = sl;
           finalBasis = 'STRUCTURAL_CANDLE';
@@ -380,14 +378,13 @@ export function calculateStructuralStopLoss(
       stopLoss = entryPrice - minSlDistance;
     }
 
-    if ((entryPrice - stopLoss) > maxSlDistance * 1.15) {
-      stopLoss = entryPrice - maxSlDistance;
-    }
+    const isSlTooWide = (entryPrice - stopLoss) > maxSlDistance * 1.15;
 
     return {
       stopLoss: Number(stopLoss.toFixed(precision)),
       stopLossBasis: basis,
-      structuralLevel: finalStructural ? Number(finalStructural.toFixed(precision)) : null
+      structuralLevel: finalStructural ? Number(finalStructural.toFixed(precision)) : null,
+      isSlTooWide
     };
   } else {
     const markedZone = (marketStructure as any)?.markedZone;
@@ -399,14 +396,10 @@ export function calculateStructuralStopLoss(
       const zoneCeiling = typeof markedZone.high === 'number' ? markedZone.high : (markedZone.invalidationLevel || entryPrice + buffer);
       const tightSl = zoneCeiling + buffer;
 
-      if (markedZone.invalidationLevel && markedZone.invalidationLevel > entryPrice && (markedZone.invalidationLevel - entryPrice) <= maxSlDistance) {
+      if (markedZone.invalidationLevel && markedZone.invalidationLevel > entryPrice && markedZone.invalidationLevel >= zoneCeiling) {
         finalSl = Math.min(markedZone.invalidationLevel, tightSl + buffer);
       } else {
         finalSl = tightSl;
-      }
-
-      if (finalSl !== null && (finalSl <= entryPrice || (finalSl - entryPrice) > maxSlDistance)) {
-        finalSl = entryPrice + maxSlDistance;
       }
 
       finalBasis = markedZone.type?.includes('ORDER_BLOCK') ? 'ORDER_BLOCK' : 'SUPPLY_ZONE';
@@ -417,7 +410,7 @@ export function calculateStructuralStopLoss(
       const validResistances = marketStructure.resistanceZones.filter(z => z.priceMax > entryPrice);
       if (validResistances.length > 0) {
         const nearestResistance = validResistances.reduce((prev, curr) => curr.priceMax < prev.priceMax ? curr : prev);
-        const sl = Math.min(nearestResistance.priceMax + buffer, entryPrice + maxSlDistance);
+        const sl = nearestResistance.priceMax + buffer;
         if (sl > entryPrice) {
           finalSl = sl;
           finalBasis = 'RESISTANCE_ZONE';
@@ -430,7 +423,7 @@ export function calculateStructuralStopLoss(
       const validHighs = marketStructure.swingHighs.filter(s => s.price > entryPrice);
       if (validHighs.length > 0) {
         const recentHigh = validHighs[validHighs.length - 1].price;
-        const sl = Math.min(recentHigh + buffer, entryPrice + maxSlDistance);
+        const sl = recentHigh + buffer;
         if (sl > entryPrice) {
           finalSl = sl;
           finalBasis = 'SWING_HIGH';
@@ -443,7 +436,7 @@ export function calculateStructuralStopLoss(
       const validFvgs = marketStructure.fairValueGaps.filter(f => f.type === 'BEARISH_FVG' && f.top > entryPrice);
       if (validFvgs.length > 0) {
         const fvg = validFvgs[validFvgs.length - 1];
-        const sl = Math.min(fvg.top + buffer, entryPrice + maxSlDistance);
+        const sl = fvg.top + buffer;
         if (sl > entryPrice) {
           finalSl = sl;
           finalBasis = 'SUPPLY_ZONE';
@@ -456,7 +449,7 @@ export function calculateStructuralStopLoss(
       const recentHighs = marketStructure.latestCandles.map(c => c.high).filter(h => h > entryPrice);
       if (recentHighs.length > 0) {
         const highestCandleHigh = Math.max(...recentHighs);
-        const sl = Math.min(highestCandleHigh + buffer, entryPrice + maxSlDistance);
+        const sl = highestCandleHigh + buffer;
         if (sl > entryPrice) {
           finalSl = sl;
           finalBasis = 'STRUCTURAL_CANDLE';
@@ -472,14 +465,13 @@ export function calculateStructuralStopLoss(
       stopLoss = entryPrice + minSlDistance;
     }
 
-    if ((stopLoss - entryPrice) > maxSlDistance * 1.15) {
-      stopLoss = entryPrice + maxSlDistance;
-    }
+    const isSlTooWide = (stopLoss - entryPrice) > maxSlDistance * 1.15;
 
     return {
       stopLoss: Number(stopLoss.toFixed(precision)),
       stopLossBasis: basis,
-      structuralLevel: finalStructural ? Number(finalStructural.toFixed(precision)) : null
+      structuralLevel: finalStructural ? Number(finalStructural.toFixed(precision)) : null,
+      isSlTooWide
     };
   }
 }
@@ -498,6 +490,7 @@ export function validateAndResolveStopLoss(
   stopLossBasis: string;
   structuralLevel: number | null;
   validated: boolean;
+  isSlTooWide?: boolean;
 } {
   const deterministicResult = calculateStructuralStopLoss(direction, entryPrice, marketStructure);
 
@@ -508,15 +501,21 @@ export function validateAndResolveStopLoss(
   const atr = marketStructure?.volatilityInformation?.atr;
   const maxSlPips = getTimeframeMaxSlPips(tf, sym, atr, entryPrice);
   const maxReasonableDistance = maxSlPips * pipSize * 1.25;
+  const minSlDistance = atr && atr > 0 ? Math.min(Math.max(atr * 0.5, pipSize * 2.0), maxSlPips * pipSize * 0.6) : pipSize * 2.0;
   const precision = getPricePrecision(kind, entryPrice);
+  const markedZone = (marketStructure as any)?.markedZone;
 
   if (typeof modelSL === 'number' && !isNaN(modelSL) && isFinite(modelSL) && modelSL > 0 && modelSL !== entryPrice) {
     const isBuyValid = direction === 'BUY' && modelSL < entryPrice;
     const isSellValid = direction === 'SELL' && modelSL > entryPrice;
-
     const distance = Math.abs(entryPrice - modelSL);
 
-    if ((isBuyValid || isSellValid) && distance <= maxReasonableDistance) {
+    const respectsMarkedZone =
+      !markedZone ||
+      (direction === 'BUY' && markedZone.direction === 'BUY' && modelSL <= (markedZone.low ?? modelSL)) ||
+      (direction === 'SELL' && markedZone.direction === 'SELL' && modelSL >= (markedZone.high ?? modelSL));
+
+    if ((isBuyValid || isSellValid) && respectsMarkedZone && distance >= minSlDistance && distance <= maxReasonableDistance) {
       const allowedBases = [
         'SUPPORT_ZONE', 'RESISTANCE_ZONE', 'SWING_LOW', 'SWING_HIGH',
         'DEMAND_ZONE', 'SUPPLY_ZONE', 'ORDER_BLOCK', 'STRUCTURAL_CANDLE', 'ATR_FALLBACK'
@@ -529,7 +528,8 @@ export function validateAndResolveStopLoss(
         stopLoss: Number(modelSL.toFixed(precision)),
         stopLossBasis: basis,
         structuralLevel: deterministicResult.structuralLevel,
-        validated: true
+        validated: true,
+        isSlTooWide: false
       };
     }
   }
@@ -538,6 +538,7 @@ export function validateAndResolveStopLoss(
     stopLoss: deterministicResult.stopLoss,
     stopLossBasis: deterministicResult.stopLossBasis,
     structuralLevel: deterministicResult.structuralLevel,
-    validated: false
+    validated: false,
+    isSlTooWide: deterministicResult.isSlTooWide
   };
 }

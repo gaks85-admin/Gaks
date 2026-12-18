@@ -28,13 +28,45 @@ export const FRESHNESS_CONFIG = {
 
 export function validateExecutionFreshness(req: FreshnessRequest, bid?: number, ask?: number): FreshnessResult {
   const now = Date.now();
-  const dataAgeMs = now - req.marketDataTimestamp;
-  const signalAgeMs = now - req.signalGeneratedAt;
-  
+  const dataAgeMs = Number.isFinite(req.marketDataTimestamp) ? Math.max(0, now - req.marketDataTimestamp) : Number.MAX_SAFE_INTEGER;
+  const signalAgeMs = Number.isFinite(req.signalGeneratedAt) ? Math.max(0, now - req.signalGeneratedAt) : Number.MAX_SAFE_INTEGER;
   const entryDistance = Math.abs(req.currentPrice - req.entryPrice);
 
-  // NOTE: TEMPORARY DISENGAGEMENT PER USER DIRECTIVE
-  // "disengage every confirmation after a signal have been found temporary and leave only the break and retest confirmation note do not audit anything apart from it and also Note it's temporary"
-  // Suppressing STALE_MARKET_DATA and all post-signal freshness checks.
-  return { isValid: true, dataAgeMs: isNaN(dataAgeMs) ? 0 : dataAgeMs, signalAgeMs: isNaN(signalAgeMs) ? 0 : signalAgeMs, entryDistance };
+  if (req.bypassFreshnessCheck === true) {
+    return { isValid: true, dataAgeMs: isNaN(dataAgeMs) ? 0 : dataAgeMs, signalAgeMs: isNaN(signalAgeMs) ? 0 : signalAgeMs, entryDistance };
+  }
+
+  if (!Number.isFinite(req.currentPrice) || req.currentPrice <= 0 || !Number.isFinite(req.entryPrice) || req.entryPrice <= 0) {
+    return { isValid: false, rejectionReason: 'ENTRY_ALREADY_INVALID', dataAgeMs: 0, signalAgeMs: 0, entryDistance: 0 };
+  }
+
+  if (dataAgeMs > FRESHNESS_CONFIG.maxDataAgeMs) {
+    return { isValid: false, rejectionReason: 'STALE_MARKET_DATA', dataAgeMs, signalAgeMs, entryDistance };
+  }
+
+  if (signalAgeMs > FRESHNESS_CONFIG.maxSignalAgeMs) {
+    return { isValid: false, rejectionReason: 'STALE_SIGNAL', dataAgeMs, signalAgeMs, entryDistance };
+  }
+
+  // Stop-loss already breached or price moved past invalidation
+  if ((req.isBuy && req.currentPrice <= req.stopLoss) || (!req.isBuy && req.currentPrice >= req.stopLoss)) {
+    return { isValid: false, rejectionReason: 'ENTRY_ALREADY_INVALID', dataAgeMs, signalAgeMs, entryDistance };
+  }
+
+  // Price drifted too far from planned entry
+  const driftPercent = (entryDistance / req.entryPrice) * 100;
+  if (driftPercent > FRESHNESS_CONFIG.maxEntryDriftPercent) {
+    return { isValid: false, rejectionReason: 'ENTRY_PRICE_DRIFT', dataAgeMs, signalAgeMs, entryDistance };
+  }
+
+  // Live bid/ask spread validation when quotes are supplied
+  if (typeof bid === 'number' && typeof ask === 'number' && bid > 0 && ask > bid) {
+    const mid = (bid + ask) / 2;
+    const spreadPercent = ((ask - bid) / mid) * 100;
+    if (spreadPercent > FRESHNESS_CONFIG.maxSpreadPercent) {
+      return { isValid: false, rejectionReason: 'SPREAD_TOO_WIDE', dataAgeMs, signalAgeMs, entryDistance };
+    }
+  }
+
+  return { isValid: true, dataAgeMs, signalAgeMs, entryDistance };
 }

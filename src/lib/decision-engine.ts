@@ -482,15 +482,34 @@ export function evaluateDecision(
     }
   }
 
+  let isTrendSidewaysFailed = false;
+  if ((marketStructure?.trend === 'SIDEWAYS' || marketStructure?.htfTrend === 'SIDEWAYS' || marketStructure?.htfBiasAligned === false) && evaluatorMandatoryIds.length > 0) {
+    isTrendSidewaysFailed = true;
+  }
+
   // Mandatory Rules check: strictly match canonical IDs. 
   // Any mandatory rule that is FAIL or UNKNOWN (missing data) must block the trade.
   const failedMandatory = evaluatedRules.filter(
-    r => evaluatorMandatoryIds.includes(r.canonicalName) && (r.status === 'FAIL' || r.status === 'UNKNOWN')
+    r => (evaluatorMandatoryIds.includes(r.canonicalName) && (r.status === 'FAIL' || r.status === 'UNKNOWN')) ||
+         (isTrendSidewaysFailed && evaluatorMandatoryIds.includes(r.canonicalName))
   );
+  if (isTrendSidewaysFailed && !failedMandatory.some(r => r.canonicalName === 'htf_trend')) {
+    failedMandatory.push({
+      name: 'HTF Trend Alignment',
+      canonicalName: 'htf_trend',
+      matched: false,
+      status: 'FAIL',
+      weight: 25,
+      awarded: 0,
+      possible: 25,
+      scoreOutOf10: 0,
+      reason: 'Market trend is SIDEWAYS or HTF bias unaligned.'
+    });
+  }
   const failedOptional = evaluatedRules.filter(
     r => evaluatorOptionalIds.includes(r.canonicalName) && r.status === 'FAIL'
   );
-  const mandatory_rules_passed = !isExplicitlyNoMandatory && failedMandatory.length === 0;
+  const mandatory_rules_passed = !isExplicitlyNoMandatory && failedMandatory.length === 0 && !isTrendSidewaysFailed;
 
   // Calculate scores
   let matched_weight = 0;

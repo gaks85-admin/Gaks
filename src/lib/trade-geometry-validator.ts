@@ -239,3 +239,129 @@ Final Decision: ACCEPT`);
     reason: 'Valid geometry and consistent explanation.'
   };
 }
+
+export interface OpposingStructureCheckInput {
+  direction: 'BUY' | 'SELL' | string;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  minRr?: number;
+  marketStructure?: {
+    supportZones?: Array<{ priceMin: number; priceMax: number; strength?: number }>;
+    resistanceZones?: Array<{ priceMin: number; priceMax: number; strength?: number }>;
+    swingHighs?: Array<{ price: number; isBroken?: boolean }>;
+    swingLows?: Array<{ price: number; isBroken?: boolean }>;
+  } | null;
+  opposingZones?: Array<{ low: number; high: number; direction?: string; status?: string; type?: string }> | null;
+  atr?: number;
+}
+
+export interface OpposingStructureCheckResult {
+  valid: boolean;
+  reason?: string;
+  obstructingPrice?: number;
+  obstructingSource?: string;
+  achievableRr: number;
+}
+
+/**
+ * Checks whether an unmitigated opposing zone or unbroken key swing blocks the
+ * price path before achieving minimum R:R (default 1.5R).
+ */
+export function checkOpposingStructureForTarget(input: OpposingStructureCheckInput): OpposingStructureCheckResult {
+  const dir = (input.direction || '').toUpperCase().trim();
+  const minRr = input.minRr !== undefined ? input.minRr : 1.5;
+  const entry = Number(input.entryPrice);
+  const sl = Number(input.stopLoss);
+  const tp = Number(input.takeProfit);
+
+  if (dir !== 'BUY' && dir !== 'SELL') {
+    return { valid: false, reason: 'Invalid direction for opposing structure check.', achievableRr: 0 };
+  }
+
+  const risk = dir === 'BUY' ? entry - sl : sl - entry;
+  if (!Number.isFinite(risk) || risk <= 0) {
+    return { valid: false, reason: 'Invalid risk distance for opposing structure check.', achievableRr: 0 };
+  }
+
+  const targetReward = dir === 'BUY' ? tp - entry : entry - tp;
+  const targetRr = targetReward / risk;
+  const minRequiredDistance = risk * minRr;
+  const minClearanceFloor = Math.max(risk * 0.25, (input.atr || 0) * 0.3);
+
+  const barriers: Array<{ price: number; source: string }> = [];
+
+  if (dir === 'BUY') {
+    for (const z of input.opposingZones || []) {
+      if (z.status === 'INVALIDATED' || z.status === 'EXPIRED') continue;
+      if (z.direction === 'SELL' || z.type?.includes('BEARISH') || z.type?.includes('RESISTANCE') || z.type?.includes('SWING_HIGH')) {
+        if (z.low > entry + minClearanceFloor) {
+          barriers.push({ price: z.low, source: z.type || 'OPPOSING_SUPPLY_ZONE' });
+        }
+      }
+    }
+    for (const rz of input.marketStructure?.resistanceZones || []) {
+      if (rz.priceMin > entry + minClearanceFloor) {
+        barriers.push({ price: rz.priceMin, source: 'RESISTANCE_ZONE' });
+      }
+    }
+    for (const sh of input.marketStructure?.swingHighs || []) {
+      if (!sh.isBroken && sh.price > entry + minClearanceFloor) {
+        barriers.push({ price: sh.price, source: 'UNBROKEN_SWING_HIGH' });
+      }
+    }
+
+    if (barriers.length > 0) {
+      barriers.sort((a, b) => a.price - b.price);
+      const nearest = barriers[0];
+      const availableDist = nearest.price - entry;
+      const achievableRr = availableDist / risk;
+      if (availableDist < minRequiredDistance && tp > nearest.price) {
+        return {
+          valid: false,
+          obstructingPrice: nearest.price,
+          obstructingSource: nearest.source,
+          achievableRr: Number(achievableRr.toFixed(2)),
+          reason: `Opposing ${nearest.source} at ${nearest.price.toFixed(5)} blocks BUY path before ${minRr}:1 R:R (achievable R:R ${achievableRr.toFixed(2)}, target TP ${tp.toFixed(5)}).`
+        };
+      }
+    }
+  } else {
+    for (const z of input.opposingZones || []) {
+      if (z.status === 'INVALIDATED' || z.status === 'EXPIRED') continue;
+      if (z.direction === 'BUY' || z.type?.includes('BULLISH') || z.type?.includes('SUPPORT') || z.type?.includes('SWING_LOW')) {
+        if (z.high < entry - minClearanceFloor) {
+          barriers.push({ price: z.high, source: z.type || 'OPPOSING_DEMAND_ZONE' });
+        }
+      }
+    }
+    for (const sz of input.marketStructure?.supportZones || []) {
+      if (sz.priceMax < entry - minClearanceFloor) {
+        barriers.push({ price: sz.priceMax, source: 'SUPPORT_ZONE' });
+      }
+    }
+    for (const slLevel of input.marketStructure?.swingLows || []) {
+      if (!slLevel.isBroken && slLevel.price < entry - minClearanceFloor) {
+        barriers.push({ price: slLevel.price, source: 'UNBROKEN_SWING_LOW' });
+      }
+    }
+
+    if (barriers.length > 0) {
+      barriers.sort((a, b) => b.price - a.price);
+      const nearest = barriers[0];
+      const availableDist = entry - nearest.price;
+      const achievableRr = availableDist / risk;
+      if (availableDist < minRequiredDistance && tp < nearest.price) {
+        return {
+          valid: false,
+          obstructingPrice: nearest.price,
+          obstructingSource: nearest.source,
+          achievableRr: Number(achievableRr.toFixed(2)),
+          reason: `Opposing ${nearest.source} at ${nearest.price.toFixed(5)} blocks SELL path before ${minRr}:1 R:R (achievable R:R ${achievableRr.toFixed(2)}, target TP ${tp.toFixed(5)}).`
+        };
+      }
+    }
+  }
+
+  return { valid: true, achievableRr: Number(targetRr.toFixed(2)) };
+}
