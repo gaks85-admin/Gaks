@@ -697,28 +697,31 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
     }
 
-    // Protect the endpoint using CRON_SECRET via headers only (never accept query-string secrets)
+    // Protect the endpoint using CRON_SECRET via headers only (Authorization: Bearer <secret> or X-Cron-Secret: <secret>)
     const authHeader = req.headers.authorization || req.headers['authorization'] || req.headers['x-cron-secret'] || null;
     
     const cleanCronSecret = cronSecretRaw ? cronSecretRaw.trim().replace(/^['"]|['"]$/g, '').trim() : "";
 
-    // 1. Strictly enforce CRON_SECRET requirement (401 Unauthorized if missing on server)
+    // [Stage 2] Cron authentication verification (Fail-closed, constant-time comparison)
     if (!cleanCronSecret) {
-      console.warn("[CRON SECURITY REJECTED] CRON_SECRET environment variable is missing or empty on server.");
+      console.warn("[CRON SECURITY REJECTED] [Stage 2] CRON_SECRET environment variable is missing or empty on server.");
       return res.status(401).json({
         success: false,
+        stage: "CRON_AUTHENTICATION",
+        status: "AUTHENTICATION_FAILED",
         error: "Unauthorized",
         reason: "CRON_SECRET environment variable is not configured or is empty on the server."
       });
     }
 
-    // 2. Require Bearer or valid token authentication (401 if missing, invalid format, or token mismatch)
     if (!authHeader) {
-      console.warn("[CRON SECURITY REJECTED] Missing Authorization header.");
+      console.warn("[CRON SECURITY REJECTED] [Stage 2] Missing Authorization or X-Cron-Secret header.");
       return res.status(401).json({
         success: false,
+        stage: "CRON_AUTHENTICATION",
+        status: "AUTHENTICATION_FAILED",
         error: "Unauthorized",
-        reason: "Authorization header is missing."
+        reason: "Authorization or X-Cron-Secret header is missing."
       });
     }
 
@@ -734,18 +737,21 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     const isTokenValid = token.length > 0 && tokenBuf.length === secretBuf.length && crypto.timingSafeEqual(tokenBuf, secretBuf);
 
     if (!isTokenValid) {
-      console.warn("[CRON SECURITY REJECTED] Invalid or mismatched Bearer token provided.");
+      console.warn("[CRON SECURITY REJECTED] [Stage 2] Invalid or mismatched authentication token provided.");
       return res.status(401).json({
         success: false,
+        stage: "CRON_AUTHENTICATION",
+        status: "AUTHENTICATION_FAILED",
         error: "Unauthorized",
         reason: "Invalid or mismatched token."
       });
     }
 
-    console.log("[CRON STEP 2]");
+    console.log("[CRON STAGE 2 PASSED] Authentication verified via header.");
 
+    // [Stage 3] Environment variables validation
     if (!twelveDataKey) {
-      throw new Error("Missing TWELVE_DATA_API_KEY environment variable.");
+      console.warn("[CRON WARNING] [Stage 3] Global TWELVE_DATA_API_KEY environment variable is not set. Will resolve per-user credentials or use service fallbacks.");
     }
 
     // === STAGE 6 HARDENING: SAFETY GOVERNOR & RECONCILIATION ===
@@ -758,12 +764,11 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       brokerAccount = await brokerProvider.getAccount();
     } catch (err) {
       console.error('[CRON ERROR] Failed to fetch broker account:', err);
-      // Fallback: Continue without broker account if necessary, or halt gracefully
     }
     
     // Global Kill Switch Check
     if (brokerAccount) {
-      const globalHalt = await governor.checkGlobalSafety(brokerAccount, 0, 0); // Placeholder daily stats
+      const globalHalt = await governor.checkGlobalSafety(brokerAccount, 0, 0);
       if (globalHalt.isHalted) {
         console.warn(`[SAFETY HALT] Trading is globally halted: ${globalHalt.reason}`);
         return res.status(200).json({ 
@@ -774,29 +779,52 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       }
     }
 
-
-
-    // 3. Active Watchers Found
-    const { data: watchers, error: fetchError } = await supabase
-      .from("watchers")
-      .select("*")
-      .eq("status", "active")
-      .order('last_scan_at', { ascending: true, nullsFirst: true });
-      
-    if (fetchError) {
-      throw fetchError;
+    // [Stage 5] Active Watchers Discovered Globally (Distinguishing empty results from DB failures)
+    let watchers: any[] = [];
+    try {
+      const { data: watchersData, error: fetchError } = await supabase
+        .from("watchers")
+        .select("*")
+        .eq("status", "active")
+        .order('last_scan_at', { ascending: true, nullsFirst: true });
+        
+      if (fetchError) {
+        const sanitizedErrCode = sanitizeErrorMessage(fetchError.code || fetchError.message || 'DATABASE_QUERY_FAILED');
+        console.error(`[CRON STAGE 5 ERROR] DATABASE_QUERY_FAILED | code=${sanitizedErrCode} | details=${sanitizeErrorMessage(fetchError.message)}`);
+        return res.status(500).json({
+          success: false,
+          stage: "GLOBAL_WATCHER_DISCOVERY",
+          status: "DATABASE_QUERY_FAILED",
+          error: "Failed to discover active watchers from database due to query error.",
+          code: sanitizedErrCode
+        });
+      }
+      watchers = watchersData || [];
+    } catch (dbEx: any) {
+      const sanitizedErrCode = sanitizeErrorMessage(dbEx?.code || dbEx?.message || 'DATABASE_SCHEMA_UNAVAILABLE');
+      console.error(`[CRON STAGE 5 EXCEPTION] DATABASE_SCHEMA_UNAVAILABLE | error=${sanitizedErrCode}`);
+      return res.status(500).json({
+        success: false,
+        stage: "GLOBAL_WATCHER_DISCOVERY",
+        status: "DATABASE_SCHEMA_UNAVAILABLE",
+        error: "Global watcher discovery encountered a database schema or connection exception.",
+        code: sanitizedErrCode
+      });
     }
 
-    console.log(`[CRON] START | watchers=${watchers ? watchers.length : 0}`);
-    cronTimer.setDiscoveredCount(watchers ? watchers.length : 0);
+    console.log(`[CRON STAGE 5] Active Watchers Discovered | count=${watchers.length}`);
+    cronTimer.setDiscoveredCount(watchers.length);
     
-    if (!watchers || watchers.length === 0) {
-      console.log(`[CRON] END | duration=${Date.now() - startTime}ms | processed=0 | signals=0 | errors=0`);
+    if (watchers.length === 0) {
+      console.log(`[CRON STAGE 11] SUCCESS_NO_ACTIVE_WATCHERS | duration=${Date.now() - startTime}ms | processed=0 | signals=0 | errors=0`);
       cronTimer.printSummary();
       return res.status(200).json({
         success: true,
+        stage: "CRON_COMPLETE",
+        status: "SUCCESS_NO_ACTIVE_WATCHERS",
         processed: 0,
         signalsSent: 0,
+        message: "Database query successfully confirmed zero active watchers.",
         executionTimeMs: Date.now() - startTime
       });
     }
