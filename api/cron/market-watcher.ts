@@ -6160,20 +6160,40 @@ Source: ${brokerQuote.source}`);
       }
     }
 
-    // Parallelized processing with concurrency control
-    // Increased limit as Gemini is removed and we are mostly I/O bound
+    // Parallelized processing with concurrency control & per-watcher error isolation
+    const executionId = `cron-exec-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    let watchersSucceededCount = 0;
+    let watchersFailedCount = 0;
+
     const CONCURRENCY_LIMIT = 10;
     await processWithConcurrency(watchers, CONCURRENCY_LIMIT, async (watcher) => {
       if (!hasProcessingTimeRemaining()) {
         if (!earlyExit) {
-          console.warn(`[CRON DEADLINE] Global processing deadline reached (${Date.now() - cronStartedAt}ms elapsed / ${PROCESSING_DEADLINE_MS}ms budget). Halting watcher loop.`);
+          console.warn(`[CRON ${executionId} DEADLINE] Global processing deadline reached (${Date.now() - cronStartedAt}ms elapsed / ${PROCESSING_DEADLINE_MS}ms budget). Halting watcher loop.`);
           earlyExit = true;
           earlyExitReason = "PROCESSING_DEADLINE";
           cronTimer.markEarlyExit();
         }
         return;
       }
-      await processSingleWatcher(watcher, brokerAccount);
+      try {
+        await processSingleWatcher(watcher, brokerAccount);
+        watchersSucceededCount++;
+      } catch (watcherErr: any) {
+        watchersFailedCount++;
+        const errName = watcherErr?.name || 'Error';
+        const errMsg = sanitizeErrorMessage(watcherErr?.message || String(watcherErr));
+        const dbCode = watcherErr?.code || watcherErr?.status || 'UNKNOWN';
+        console.error(`[CRON ${executionId} WATCHER FAILURE] ExecutionID: ${executionId} | Stage: WATCHER_PROCESSING | WatcherID: ${watcher?.id || 'unknown'} | ErrorName: ${errName} | ErrorMessage: ${errMsg} | DBCode: ${dbCode}`);
+        errors.push({
+          executionId,
+          watcherId: watcher?.id || 'unknown',
+          userId: watcher?.user_id || 'unknown',
+          errorName: errName,
+          errorMessage: errMsg,
+          dbCode
+        });
+      }
     });
 
     const totalTime = Date.now() - startTime;
