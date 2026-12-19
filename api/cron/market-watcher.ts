@@ -855,7 +855,23 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     cronTimer.setDiscoveredCount(watchers.length);
     
     if (watchers.length === 0) {
-      console.log(`[CRON STAGE 8] SUCCESS_NO_ACTIVE_WATCHERS | duration=${Date.now() - startTime}ms | processed=0 | signals=0 | errors=0`);
+      let dbDiagnostics: any = { totalWatchers: 0, statusBreakdown: {} };
+      try {
+        const { data: allRows } = await supabase.from('watchers').select('status');
+        if (allRows) {
+          dbDiagnostics.totalWatchers = allRows.length;
+          const breakdown: Record<string, number> = {};
+          for (const r of allRows) {
+            const st = r.status || 'NULL_OR_UNDEFINED';
+            breakdown[st] = (breakdown[st] || 0) + 1;
+          }
+          dbDiagnostics.statusBreakdown = breakdown;
+        }
+      } catch {
+        // non-fatal diagnostic query
+      }
+
+      console.log(`[CRON STAGE 8] SUCCESS_NO_ACTIVE_WATCHERS | duration=${Date.now() - startTime}ms | dbDiagnostics=`, dbDiagnostics);
       cronTimer.printSummary();
       return res.status(200).json({
         success: true,
@@ -864,6 +880,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         processed: 0,
         signalsSent: 0,
         message: "Database query successfully confirmed zero active watchers.",
+        databaseDiagnostics: dbDiagnostics,
         executionTimeMs: Date.now() - startTime
       });
     }
