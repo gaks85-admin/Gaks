@@ -794,33 +794,57 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       }
     }
 
-    // [Stage 5] Active Watchers Discovered Globally (Distinguishing empty results from DB failures)
+    // [Stage 4] Database Connection Verification
+    let dbConnected = false;
+    try {
+      const { error: pingError } = await supabase.from('profiles').select('id').limit(1);
+      dbConnected = !pingError;
+      if (pingError) {
+        console.warn("[CRON STAGE 4 WARNING] Supabase database ping failed:", sanitizeErrorMessage(pingError.message));
+      } else {
+        console.log("[CRON STAGE 4 PASSED] Database connection established successfully.");
+      }
+    } catch (pingEx: any) {
+      console.warn("[CRON STAGE 4 EXCEPTION] Database connection exception:", sanitizeErrorMessage(pingEx?.message || pingEx));
+    }
+
+    // [Stage 5] Active Watchers Discovered Globally (With resilient query fallbacks and zero-empty distinction)
     let watchers: any[] = [];
     try {
-      const { data: watchersData, error: fetchError } = await supabase
+      let { data: watchersData, error: fetchError } = await supabase
         .from("watchers")
         .select("*")
         .eq("status", "active")
         .order('last_scan_at', { ascending: true, nullsFirst: true });
         
       if (fetchError) {
-        const sanitizedErrCode = sanitizeErrorMessage(fetchError.code || fetchError.message || 'DATABASE_QUERY_FAILED');
-        console.error(`[CRON STAGE 5 ERROR] DATABASE_QUERY_FAILED | code=${sanitizedErrCode} | details=${sanitizeErrorMessage(fetchError.message)}`);
-        return res.status(500).json({
-          success: false,
-          stage: "GLOBAL_WATCHER_DISCOVERY",
-          status: "DATABASE_QUERY_FAILED",
-          error: "Failed to discover active watchers from database due to query error.",
-          code: sanitizedErrCode
-        });
+        console.warn("[CRON STAGE 5 WARN] Watcher ordered query failed, trying fallback select without order (status active):", sanitizeErrorMessage(fetchError.message));
+        const fallbackRes = await supabase
+          .from("watchers")
+          .select("*")
+          .eq("status", "active");
+
+        if (fallbackRes.error) {
+          const sanitizedErrCode = sanitizeErrorMessage(fetchError.code || fetchError.message || fallbackRes.error.code || 'DATABASE_SCHEMA_UNAVAILABLE');
+          console.error(`[CRON STAGE 5 ERROR] DATABASE_SCHEMA_UNAVAILABLE | code=${sanitizedErrCode} | details=${sanitizeErrorMessage(fallbackRes.error.message)}`);
+          return res.status(500).json({
+            success: false,
+            stage: "WATCHER_DISCOVERY",
+            status: "DATABASE_SCHEMA_UNAVAILABLE",
+            error: "Required table or columns (status, last_scan_at) missing in database schema.",
+            code: sanitizedErrCode
+          });
+        }
+        watchers = fallbackRes.data || [];
+      } else {
+        watchers = watchersData || [];
       }
-      watchers = watchersData || [];
     } catch (dbEx: any) {
       const sanitizedErrCode = sanitizeErrorMessage(dbEx?.code || dbEx?.message || 'DATABASE_SCHEMA_UNAVAILABLE');
-      console.error(`[CRON STAGE 5 EXCEPTION] DATABASE_SCHEMA_UNAVAILABLE | error=${sanitizedErrCode}`);
+      console.error(`[CRON STAGE 5 EXCEPTION] WATCHER_DISCOVERY | error=${sanitizedErrCode}`);
       return res.status(500).json({
         success: false,
-        stage: "GLOBAL_WATCHER_DISCOVERY",
+        stage: "WATCHER_DISCOVERY",
         status: "DATABASE_SCHEMA_UNAVAILABLE",
         error: "Global watcher discovery encountered a database schema or connection exception.",
         code: sanitizedErrCode
@@ -831,11 +855,11 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     cronTimer.setDiscoveredCount(watchers.length);
     
     if (watchers.length === 0) {
-      console.log(`[CRON STAGE 11] SUCCESS_NO_ACTIVE_WATCHERS | duration=${Date.now() - startTime}ms | processed=0 | signals=0 | errors=0`);
+      console.log(`[CRON STAGE 8] SUCCESS_NO_ACTIVE_WATCHERS | duration=${Date.now() - startTime}ms | processed=0 | signals=0 | errors=0`);
       cronTimer.printSummary();
       return res.status(200).json({
         success: true,
-        stage: "CRON_COMPLETE",
+        stage: "FINAL_RESPONSE",
         status: "SUCCESS_NO_ACTIVE_WATCHERS",
         processed: 0,
         signalsSent: 0,
