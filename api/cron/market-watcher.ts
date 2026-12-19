@@ -581,6 +581,21 @@ function extractStrategyTextById(strategyTextRaw: string, strategyId?: string): 
 }
 
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
+  if (res && typeof res.status !== 'function') {
+    res.status = function(code: number) {
+      this.statusCode = code;
+      return this;
+    };
+  }
+  if (res && typeof res.json !== 'function') {
+    res.json = function(body: any) {
+      if (!this.headersSent) {
+        this.setHeader('Content-Type', 'application/json');
+      }
+      this.end(JSON.stringify(body));
+      return this;
+    };
+  }
   try {
     console.log("[CRON STEP 1] Handler entered");
     const startTime = Date.now();
