@@ -1213,9 +1213,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
         logWatcherEvent('WATCHER START', logCtx, `Status: ${watcher.status}`);
 
-        // Use cached telegram connection
+        // Use cached telegram connection — never fall back to a stale watcher.telegram_chat_id
+        // so disconnected accounts cannot continue receiving notifications.
         const telegramConn = telegramMap.get(userId);
-        const telegramChatId = (telegramConn && telegramConn.connected) ? telegramConn.telegram_chat_id : (watcher.telegram_chat_id || null);
+        const telegramChatId =
+          telegramConn && telegramConn.connected && telegramConn.telegram_chat_id
+            ? telegramConn.telegram_chat_id
+            : null;
 
         // --- PROFIT GOAL SYNC & PROTECTION ---
         if (brokerAccount?.equity) {

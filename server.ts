@@ -8,6 +8,7 @@ import watcherHandler from './api/watcher.ts';
 import liveRatesHandler from './api/live-rates.ts';
 import performanceSnapshotHandler from './api/performance/snapshot.ts';
 import strategySummaryHandler from './api/strategy/summary.ts';
+import telegramDisconnectHandler from './api/telegram/disconnect.ts';
 import telegramWebhookHandler from './api/telegram/webhook.ts';
 import signalBacktestHandler from './api/backtest/signals.ts';
 import { sanitizeErrorMessage } from './src/lib/secret-sanitizer.ts';
@@ -21,8 +22,11 @@ async function startServer() {
   app.use(express.json({ limit: '50mb' }));
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-  // Global CORS middleware
+  // Global CORS middleware (skip authenticated endpoints that enforce an explicit origin allowlist)
   app.use((req, res, next) => {
+    if (req.path.startsWith('/api/telegram/disconnect')) {
+      return next();
+    }
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, PATCH, DELETE');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
@@ -52,6 +56,7 @@ async function startServer() {
   });
   app.all('/api/performance/snapshot*', (req, res) => performanceSnapshotHandler(req as any, res as any));
   app.all('/api/strategy/summary*', (req, res) => strategySummaryHandler(req as any, res as any));
+  app.all('/api/telegram/disconnect*', (req, res) => telegramDisconnectHandler(req as any, res as any));
   app.all('/api/telegram/webhook*', (req, res) => telegramWebhookHandler(req as any, res as any));
   app.all('/api/telegram-webhook*', (req, res) => telegramWebhookHandler(req as any, res as any));
 

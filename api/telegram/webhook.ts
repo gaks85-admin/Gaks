@@ -3,15 +3,25 @@ type VercelResponse = any;
 import { createClient } from '@supabase/supabase-js';
 import { maskTokenPrefix, redactSecretsInText, sanitizeErrorMessage } from '../../src/lib/secret-sanitizer.js';
 
+export interface TelegramWebhookDeps {
+  supabase?: any;
+  sendMessage?: (chatId: string | number, text: string) => Promise<void>;
+  now?: () => string;
+}
+
 /**
  * Self-contained Supabase client initialization.
  */
 const getSupabase = () => {
-  const url = process.env.VITE_SUPABASE_URL || "https://wkujrqmxivljnuvumfau.supabase.co";
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
-  
+  const url =
+    process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    "";
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || "";
+
   if (!url || !key) {
-    throw new Error('Supabase configuration missing (VITE_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
+    throw new Error('Supabase configuration missing (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
   }
 
   return createClient(url, key, {
@@ -54,13 +64,28 @@ async function sendTelegramMessage(chatId: string | number, text: string) {
   }
 }
 
-/**
- * Vercel Serverless Function Handler for /api/telegram/webhook
- */
-export default async function handler(req: VercelRequest, res: VercelResponse) {
-  const supabase = getSupabase();
+function isMissingColumnError(error: any): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  const code = String(error?.code || '');
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes('column') && msg.includes('does not exist')) ||
+    msg.includes('could not find the')
+  );
+}
+
+export async function handleTelegramWebhook(
+  req: VercelRequest,
+  res: VercelResponse,
+  deps: TelegramWebhookDeps = {}
+) {
+  const supabase = deps.supabase || getSupabase();
+  const notify = deps.sendMessage || sendTelegramMessage;
+  const nowIso = (deps.now || (() => new Date().toISOString()))();
+
   // CORS Configuration
-  const origin = req.headers.origin;
+  const origin = req.headers?.origin;
   const allowedOrigins = [
     "https://gaks-ai.vercel.app",
     "http://localhost:5173",
@@ -87,14 +112,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       status: "operational",
       service: "Gaks AI Telegram Webhook Vercel API",
       message: "Telegram Webhook endpoint is active and listening for POST requests.",
-      timestamp: new Date().toISOString()
+      timestamp: nowIso
     });
   }
 
   // POST Handler: Webhook core messaging update logic
   if (req.method === "POST") {
     try {
-      const body = req.body;
+      const body = req.body || {};
       const message = body.message;
       if (!message) {
         // Return 200 for other update types (e.g., callback_query) to prevent Telegram from retrying
@@ -110,20 +135,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(400).json({ success: false, error: "Missing chat identifier" });
       }
 
+      const chatIdStr = String(chatId);
+
       // Process deep linking parameter: /start <connection_token>
       if (text.startsWith("/start")) {
         const parts = text.split(" ");
         const token = parts[1]?.trim();
 
         if (!token) {
-          await sendTelegramMessage(
+          await notify(
             chatId,
             "❌ *Gaks AI Verification Required*\n\nPlease use the *Connect Telegram* button from your Gaks AI Settings dashboard to link this account."
           );
           return res.status(200).json({ success: true, reason: "Start command without token" });
         }
 
-        console.log(`[Telegram Webhook Vercel] Looking up token prefix: ${maskTokenPrefix(token)} for Chat ID: ${chatId}`);
+        console.log(`[Telegram Webhook Vercel] Looking up token prefix: ${maskTokenPrefix(token)} for Chat ID: ${chatIdStr}`);
 
         // Query database for matching connection token
         const { data: connection, error: selectError } = await supabase
@@ -134,7 +161,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         if (selectError || !connection) {
           console.error(`[Telegram Webhook Vercel] Connection token invalid or lookup failed:`, selectError ? sanitizeErrorMessage(selectError) : 'NOT_FOUND');
-          await sendTelegramMessage(
+          await notify(
             chatId,
             "❌ *Verification Failed*\n\nThe connection token is invalid or has expired. Please return to the Gaks AI Dashboard, regenerate your link, and try again."
           );
@@ -143,38 +170,111 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         console.log(`[Telegram Webhook Vercel] Matching record found for user: ${connection.user_id}. Checking connection status.`);
 
-        // Idempotency: check if already connected
-        if (connection.connected && connection.telegram_chat_id === String(chatId)) {
+        // Idempotency: same Telegram account already connected
+        if (connection.connected && String(connection.telegram_chat_id || '') === chatIdStr) {
           const alreadyConnectedMessage = `🎉 *Welcome to Gaks AI!*\n\nYour Telegram account has been connected successfully.\n\nFuture AI trading signals will be delivered here.\n\nYou can now activate the AI Market Watcher from your dashboard.`;
-          await sendTelegramMessage(chatId, alreadyConnectedMessage);
+          await notify(chatId, alreadyConnectedMessage);
           return res.status(200).json({ success: true, reason: "Already connected" });
         }
 
-        // Update the database record as connected
-        const { error: updateError } = await supabase
+        // Guard against silently overwriting an already-connected Telegram account
+        if (connection.connected && connection.telegram_chat_id && String(connection.telegram_chat_id) !== chatIdStr) {
+          await notify(
+            chatId,
+            "⚠️ *Account Already Connected*\n\nThis Gaks AI account is already linked to a different Telegram account. Please disconnect the existing Telegram account in Gaks AI first before connecting a new one."
+          );
+          return res.status(200).json({
+            success: false,
+            reason: "Already connected to another account"
+          });
+        }
+
+        // Atomic conditional update: only link if the record is still disconnected
+        const { data: updatedRows, error: updateError } = await supabase
           .from("telegram_connections")
           .update({
-            telegram_chat_id: String(chatId),
-            telegram_user_id: String(telegramUserId),
+            telegram_chat_id: chatIdStr,
+            telegram_user_id: telegramUserId !== undefined && telegramUserId !== null ? String(telegramUserId) : null,
             telegram_username: telegramUsername,
             connected: true,
-            connected_at: new Date().toISOString(),
-            updated_at: new Date().toISOString()
+            connected_at: nowIso,
+            updated_at: nowIso
           })
-          .eq("connection_token", token);
+          .eq("connection_token", token)
+          .eq("connected", false)
+          .select("user_id, telegram_chat_id, connected");
 
         if (updateError) {
           console.error("[Telegram Webhook Vercel] Database update error:", sanitizeErrorMessage(updateError));
-          await sendTelegramMessage(
+          await notify(
             chatId,
             "❌ *Database Sync Error*\n\nWe encountered an error while saving your profile link. Please try again in a few moments."
           );
           return res.status(500).json({ success: false, error: "Database update failure" });
         }
 
+        // Handle concurrent /start or disconnect race where zero rows matched connected=false
+        if (!updatedRows || updatedRows.length === 0) {
+          const { data: latest } = await supabase
+            .from("telegram_connections")
+            .select("user_id, telegram_chat_id, connected")
+            .eq("connection_token", token)
+            .maybeSingle();
+
+          if (!latest) {
+            await notify(
+              chatId,
+              "❌ *Verification Failed*\n\nThis connection link is no longer valid. Please generate a fresh link from your Gaks AI Dashboard."
+            );
+            return res.status(200).json({ success: false, reason: "Token invalidated" });
+          }
+
+          if (latest.connected && String(latest.telegram_chat_id || '') === chatIdStr) {
+            await notify(
+              chatId,
+              `🎉 *Welcome to Gaks AI!*\n\nYour Telegram account has been connected successfully.\n\nFuture AI trading signals will be delivered here.\n\nYou can now activate the AI Market Watcher from your dashboard.`
+            );
+            return res.status(200).json({ success: true, reason: "Already connected" });
+          }
+
+          await notify(
+            chatId,
+            "⚠️ *Account Already Connected*\n\nThis Gaks AI account is already linked to a different Telegram account. Please disconnect the existing Telegram account in Gaks AI first before connecting a new one."
+          );
+          return res.status(200).json({
+            success: false,
+            reason: "Already connected to another account"
+          });
+        }
+
+        // Best-effort sync of profile status and active watchers to the newly connected chat ID
+        try {
+          const { error: profileErr } = await supabase
+            .from("profiles")
+            .update({ telegram_connected: true })
+            .eq("id", connection.user_id);
+          if (profileErr && !isMissingColumnError(profileErr)) {
+            console.warn("[Telegram Webhook Vercel] Profile sync warning:", sanitizeErrorMessage(profileErr));
+          }
+        } catch {
+          // Non-fatal
+        }
+
+        try {
+          const { error: watcherErr } = await supabase
+            .from("watchers")
+            .update({ telegram_chat_id: chatIdStr })
+            .eq("user_id", connection.user_id);
+          if (watcherErr && !isMissingColumnError(watcherErr)) {
+            console.warn("[Telegram Webhook Vercel] Watcher chat sync warning:", sanitizeErrorMessage(watcherErr));
+          }
+        } catch {
+          // Non-fatal
+        }
+
         // Success reply to the user inside Telegram (exact format requested)
         const successMessage = `🎉 *Welcome to Gaks AI!*\n\nYour Telegram account has been connected successfully.\n\nFuture AI trading signals will be delivered here.\n\nYou can now activate the AI Market Watcher from your dashboard.`;
-        await sendTelegramMessage(chatId, successMessage);
+        await notify(chatId, successMessage);
 
         console.log(`[Telegram Webhook Vercel] Account linked successfully for User ID: ${connection.user_id}`);
       }
@@ -188,4 +288,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   return res.status(405).json({ error: "Method not allowed" });
+}
+
+/**
+ * Vercel Serverless Function Handler for /api/telegram/webhook
+ */
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+  return handleTelegramWebhook(req, res);
 }

@@ -129,10 +129,15 @@ export class BrokerReconciliationService {
       const message = `🚨 *RECONCILIATION ALERT*\n\n` + 
         criticalReports.map(r => `*${r.type}* (${r.symbol}): ${r.details}`).join('\n\n');
       
-      // Get admin telegram chat ID from user settings or env
-      const { data: user } = await this.supabase.from('profiles').select('telegram_chat_id').eq('id', userId).single();
-      if (user?.telegram_chat_id) {
-        await sendTelegramMessage(user.telegram_chat_id, message);
+      // Only notify if the user has an active, connected Telegram account
+      const { data: tgConn } = await this.supabase
+        .from('telegram_connections')
+        .select('telegram_chat_id, connected')
+        .eq('user_id', userId)
+        .eq('connected', true)
+        .maybeSingle();
+      if (tgConn?.connected && tgConn?.telegram_chat_id) {
+        await sendTelegramMessage(tgConn.telegram_chat_id, message);
       }
     }
   }

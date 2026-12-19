@@ -15,7 +15,8 @@ import {
   ShieldAlert,
   Clock,
   Activity,
-  Zap
+  Zap,
+  Unlink
 } from 'lucide-react';
 import { ChartCandle, WatchlistItem } from '../types';
 import { normalizeSymbol } from '../../lib/market-utils';
@@ -40,9 +41,18 @@ export interface ActiveTradeData {
 
 export interface WatcherTabProps {
   isTelegramLoading: boolean;
-  telegramConnection: { connected: boolean; telegram_username?: string } | null;
+  telegramConnection: {
+    connected: boolean;
+    telegram_username?: string | null;
+    telegram_user_id?: string | null;
+    telegram_chat_id?: string | null;
+  } | null;
   isTelegramConnecting: boolean;
+  isTelegramDisconnecting?: boolean;
   handleConnectTelegram: () => void;
+  handleDisconnectTelegram?: () => Promise<void> | void;
+  telegramSuccessMessage?: string | null;
+  telegramErrorMessage?: string | null;
   isWatcherActive: boolean;
   watcherTradeStatus: string;
   watcherSearch: string;
@@ -97,7 +107,11 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
   isTelegramLoading,
   telegramConnection,
   isTelegramConnecting,
+  isTelegramDisconnecting = false,
   handleConnectTelegram,
+  handleDisconnectTelegram,
+  telegramSuccessMessage = null,
+  telegramErrorMessage = null,
   isWatcherActive,
   watcherTradeStatus,
   watcherSearch,
@@ -127,6 +141,37 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
 }) => {
   const [zoneChartCandles, setZoneChartCandles] = React.useState<ChartCandle[]>([]);
   const [isLoadingZoneCandles, setIsLoadingZoneCandles] = React.useState(false);
+  const [isDisconnectModalOpen, setIsDisconnectModalOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!isDisconnectModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isTelegramDisconnecting) {
+        setIsDisconnectModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isDisconnectModalOpen, isTelegramDisconnecting]);
+
+  const telegramAccountIdentifier = React.useMemo(() => {
+    if (telegramConnection?.telegram_username) {
+      return `@${telegramConnection.telegram_username}`;
+    }
+    if (telegramConnection?.telegram_user_id) {
+      return `ID: ${telegramConnection.telegram_user_id}`;
+    }
+    if (telegramConnection?.telegram_chat_id) {
+      return `Chat ID: ${telegramConnection.telegram_chat_id}`;
+    }
+    return null;
+  }, [telegramConnection]);
+
+  const onConfirmDisconnect = async () => {
+    if (!handleDisconnectTelegram || isTelegramDisconnecting) return;
+    await handleDisconnectTelegram();
+    setIsDisconnectModalOpen(false);
+  };
 
   React.useEffect(() => {
     if (!isWatcherActive || !watcherSearch || !accessToken) {
@@ -241,19 +286,38 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
           </div>
         ) : !telegramConnection?.connected ? (
           <div className="space-y-4 w-full">
-            <div className="p-4 rounded-2xl border border-amber-500/10 bg-amber-500/5 text-amber-600 dark:text-amber-400 text-xs space-y-2">
-              <div className="flex items-center gap-2 font-semibold">
-                <Info className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>Telegram Connection Required</span>
+            <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-zinc-950 dark:text-white">
+                  <span className="w-2 h-2 rounded-full bg-zinc-400 dark:bg-zinc-500" aria-hidden="true"></span>
+                  <span>Telegram: Not connected</span>
+                </div>
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                  Disconnected
+                </span>
               </div>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-normal">
-                Please connect your Telegram account before activating the AI Market Watcher.
+                Connect your Telegram account to receive trade signals and activate the AI Market Watcher.
               </p>
             </div>
 
-            <div className="flex items-center justify-between gap-4 pt-1">
+            {telegramErrorMessage && (
+              <div className="p-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 text-[11px] text-zinc-800 dark:text-zinc-200 flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
+                <span>{telegramErrorMessage}</span>
+              </div>
+            )}
+
+            {telegramSuccessMessage && (
+              <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-[11px] text-zinc-700 dark:text-zinc-300 flex items-start gap-2">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
+                <span>{telegramSuccessMessage}</span>
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
               <div className="flex items-center gap-3">
-                <div className="w-3.5 h-3.5 rounded-full bg-zinc-200 dark:bg-zinc-700"></div>
+                <div className="w-3.5 h-3.5 rounded-full bg-zinc-200 dark:bg-zinc-700 shrink-0"></div>
                 <div>
                   <h4 className="text-xs font-bold text-zinc-950 dark:text-white">AI Market Watcher Engine</h4>
                   <p className="text-[10px] text-zinc-500">Status: <span className="font-bold">STANDBY (LINK REQUIRED)</span></p>
@@ -261,9 +325,10 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
               </div>
 
               <button
+                type="button"
                 onClick={handleConnectTelegram}
                 disabled={isTelegramConnecting}
-                className="px-5 py-2.5 rounded-full text-xs font-bold bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-50"
+                className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-full text-xs font-bold bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-50"
               >
                 {isTelegramConnecting ? (
                   <div className="w-3.5 h-3.5 rounded-full border-2 border-white dark:border-black border-t-transparent animate-spin"></div>
@@ -279,17 +344,47 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
         ) : (
           <div className="w-full space-y-4">
             {/* Connection status bar */}
-            <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 text-zinc-900 dark:text-zinc-200 text-xs flex items-center justify-between shadow-xs">
-              <div className="flex items-center gap-2 font-semibold">
+            <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 text-zinc-900 dark:text-zinc-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
                 <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <span>Telegram Connected</span>
+                <span className="font-semibold text-zinc-950 dark:text-white">Telegram: Connected</span>
+                {telegramAccountIdentifier && (
+                  <span className="text-[11px] font-mono text-zinc-700 dark:text-zinc-300 bg-zinc-200/80 dark:bg-zinc-800 px-2.5 py-0.5 rounded-full truncate max-w-full">
+                    {telegramAccountIdentifier}
+                  </span>
+                )}
               </div>
-              {telegramConnection?.telegram_username && (
-                <span className="text-[10px] font-mono text-zinc-700 dark:text-zinc-300 bg-zinc-200 dark:bg-zinc-800 px-2 py-0.5 rounded-full">
-                  @{telegramConnection.telegram_username}
-                </span>
+
+              {handleDisconnectTelegram && (
+                <button
+                  type="button"
+                  onClick={() => setIsDisconnectModalOpen(true)}
+                  disabled={isTelegramDisconnecting}
+                  className="w-full sm:w-auto justify-center px-3.5 py-1.5 rounded-full text-[11px] font-semibold border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-900 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                >
+                  {isTelegramDisconnecting ? (
+                    <div className="w-3 h-3 rounded-full border-2 border-zinc-900 dark:border-zinc-100 border-t-transparent animate-spin"></div>
+                  ) : (
+                    <Unlink className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isTelegramDisconnecting ? 'Disconnecting...' : 'Disconnect Telegram'}</span>
+                </button>
               )}
             </div>
+
+            {telegramErrorMessage && (
+              <div className="p-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 text-[11px] text-zinc-800 dark:text-zinc-200 flex items-start gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
+                <span>{telegramErrorMessage}</span>
+              </div>
+            )}
+
+            {telegramSuccessMessage && (
+              <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-[11px] text-zinc-700 dark:text-zinc-300 flex items-start gap-2">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
+                <span>{telegramSuccessMessage}</span>
+              </div>
+            )}
 
             {!geminiKeyExists && !isWatcherActive && (
               <div className="p-4 rounded-2xl border border-amber-500/20 bg-amber-500/5 text-amber-600 dark:text-amber-400 text-xs space-y-2">
@@ -995,6 +1090,82 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
       {isAdmin && userId && (
         <div className="pt-8 border-t border-zinc-100 dark:border-zinc-900">
           <TradeHistory userId={userId} />
+        </div>
+      )}
+
+      {/* Disconnect Telegram Confirmation Dialog */}
+      {isDisconnectModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="disconnect-telegram-title"
+          onClick={() => {
+            if (!isTelegramDisconnecting) setIsDisconnectModalOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e] p-6 shadow-2xl space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-900 flex items-center justify-center shrink-0">
+                  <Unlink className="w-4 h-4 text-zinc-950 dark:text-white" />
+                </div>
+                <div>
+                  <h3 id="disconnect-telegram-title" className="text-base font-bold text-zinc-950 dark:text-white">
+                    Disconnect Telegram?
+                  </h3>
+                  {telegramAccountIdentifier && (
+                    <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
+                      {telegramAccountIdentifier}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close dialog"
+                disabled={isTelegramDisconnecting}
+                onClick={() => setIsDisconnectModalOpen(false)}
+                className="p-1.5 rounded-full text-zinc-500 hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+              <p>
+                Gaks AI will stop sending trade signals and notifications to your currently connected Telegram account immediately.
+              </p>
+              <p className="text-zinc-500 dark:text-zinc-400">
+                Your Market Watcher settings and notification history will remain preserved. You can connect a different Telegram account immediately after disconnecting.
+              </p>
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={isTelegramDisconnecting}
+                onClick={() => setIsDisconnectModalOpen(false)}
+                className="w-full sm:w-auto px-4 py-2.5 rounded-full text-xs font-semibold border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isTelegramDisconnecting}
+                onClick={onConfirmDisconnect}
+                className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-full text-xs font-bold bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {isTelegramDisconnecting && (
+                  <div className="w-3.5 h-3.5 rounded-full border-2 border-white dark:border-black border-t-transparent animate-spin"></div>
+                )}
+                <span>{isTelegramDisconnecting ? 'Disconnecting...' : 'Confirm Disconnect'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

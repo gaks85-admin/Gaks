@@ -81,7 +81,7 @@ import {
   Layers
 } from 'lucide-react';
 
-import { getTelegramConnection, initiateTelegramConnection, getTelegramDeepLink } from './lib/telegram';
+import { getTelegramConnection, initiateTelegramConnection, disconnectTelegramConnection, getTelegramDeepLink } from './lib/telegram';
 import { ForexPair, WatchlistItem, Strategy } from './types';
 
 
@@ -256,6 +256,7 @@ export default function App() {
   // Telegram Integration States
   const [telegramConnection, setTelegramConnection] = useState<any>(null);
   const [isTelegramConnecting, setIsTelegramConnecting] = useState(false);
+  const [isTelegramDisconnecting, setIsTelegramDisconnecting] = useState(false);
   const [isTelegramLoading, setIsTelegramLoading] = useState(false);
   const [telegramSuccessMessage, setTelegramSuccessMessage] = useState<string | null>(null);
   const [telegramErrorMessage, setTelegramErrorMessage] = useState<string | null>(null);
@@ -1433,13 +1434,11 @@ export default function App() {
     }
     try {
       const { data, error } = await getTelegramConnection(userId);
-      if (!error && data) {
-        setTelegramConnection(data);
-        // Sync profileTelegram state with DB
-        if (data.connected !== profileTelegram) {
-          setProfileTelegram(data.connected);
-        }
-      } else if (error) {
+      if (!error) {
+        setTelegramConnection(data || null);
+        // Sync profileTelegram state with authoritative DB state
+        setProfileTelegram(Boolean(data?.connected));
+      } else {
         console.error('Error fetching connection:', error);
       }
     } catch (err) {
@@ -1794,6 +1793,64 @@ export default function App() {
       triggerNotification('Connection attempt failed.', 'info');
     } finally {
       setIsTelegramConnecting(false);
+    }
+  };
+
+  const handleDisconnectTelegram = async () => {
+    if (!session || !session.user) {
+      setTelegramErrorMessage('You must be logged in to disconnect Telegram.');
+      triggerNotification('Auth session required.', 'info');
+      return;
+    }
+
+    setIsTelegramDisconnecting(true);
+    setTelegramErrorMessage(null);
+    setTelegramSuccessMessage(null);
+
+    try {
+      const { success, error } = await disconnectTelegramConnection(
+        session.user.id,
+        session.access_token
+      );
+      if (!success || error) {
+        const message = error?.message || 'Failed to disconnect Telegram.';
+        setTelegramErrorMessage(message);
+        triggerNotification(message, 'error');
+        return;
+      }
+
+      if (localStorage.getItem('gaks_pending_telegram_user') === session.user.id) {
+        localStorage.removeItem('gaks_pending_telegram_token');
+        localStorage.removeItem('gaks_pending_telegram_user');
+      }
+
+      // Immediately reflect disconnected state in UI
+      setTelegramConnection((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              connected: false,
+              connected_at: null,
+              telegram_chat_id: null,
+              telegram_user_id: null,
+              telegram_username: null,
+            }
+          : null
+      );
+      setProfileTelegram(false);
+      setUserProfile((prev: any) =>
+        prev ? { ...prev, telegram_connected: false } : prev
+      );
+      setTelegramSuccessMessage('Telegram disconnected. You can connect a different account whenever you are ready.');
+      triggerNotification('Telegram disconnected successfully. Notifications have been stopped.', 'success');
+
+      await loadTelegramConnection(session.user.id, false);
+    } catch (err: any) {
+      const message = err?.message || 'Failed to disconnect Telegram.';
+      setTelegramErrorMessage(message);
+      triggerNotification(message, 'error');
+    } finally {
+      setIsTelegramDisconnecting(false);
     }
   };
 
@@ -3409,7 +3466,11 @@ export default function App() {
               isTelegramLoading={isTelegramLoading}
               telegramConnection={telegramConnection}
               isTelegramConnecting={isTelegramConnecting}
+              isTelegramDisconnecting={isTelegramDisconnecting}
               handleConnectTelegram={handleConnectTelegram}
+              handleDisconnectTelegram={handleDisconnectTelegram}
+              telegramSuccessMessage={telegramSuccessMessage}
+              telegramErrorMessage={telegramErrorMessage}
               isWatcherActive={isWatcherActive}
               watcherTradeStatus={watcherTradeStatus}
               watcherSearch={watcherSearch}
