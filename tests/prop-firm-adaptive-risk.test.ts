@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  authorizePropFirmAccountRecovery,
   authorizePropFirmTradeRisk,
   clearPropFirmAdaptiveRiskMemory,
   computePropFirmOpenExposureWithoutDoubleCounting,
@@ -272,7 +273,7 @@ function createMockRes() {
 // ---------------------------------------------------------------------------
 // 1. Separate max daily loss vs adaptive daily risk budget
 // ---------------------------------------------------------------------------
-test('1. Separates $500 max daily loss ceiling from 1% ($100) normal and 2% ($200) strong adaptive AI risk budgets', async () => {
+test('1. Separates $500 max daily loss ceiling from 1% ($100) normal and 1.5% ($150) hard-capped strong adaptive AI risk budgets', async () => {
   clearPropFirmAdaptiveRiskMemory();
   const settings = makePropSettings();
   const supabase = createAdaptiveMockSupabase({ prop_firm_settings: [settings] });
@@ -294,8 +295,8 @@ test('1. Separates $500 max daily loss ceiling from 1% ($100) normal and 2% ($20
   assert.equal(normalBlocked.permittedTradeRiskDollar, 100);
   assert.equal(normalBlocked.riskMode, 'NORMAL');
 
-  // Strong independently verified setup -> allows up to 2% ($200), still well below $500 ceiling
-  const strongAllowed = await authorizePropFirmTradeRisk({
+  // Strong independently verified setup -> capped at hard 1.5% AI ceiling ($150), blocks $180
+  const strongBlockedAboveCeiling = await authorizePropFirmTradeRisk({
     supabase,
     userId: 'user-prop-1',
     symbol: 'EURUSD',
@@ -309,8 +310,28 @@ test('1. Separates $500 max daily loss ceiling from 1% ($100) normal and 2% ($20
     },
     runtimeOverride: { now }
   });
+  assert.equal(strongBlockedAboveCeiling.allowed, false);
+  assert.equal(strongBlockedAboveCeiling.blockCategory, 'AI_DAILY_CEILING_LIMIT');
+  assert.equal(strongBlockedAboveCeiling.snapshot?.aiHardDailyCeilingAmount, 150);
+  assert.equal(strongBlockedAboveCeiling.snapshot?.adaptiveDailyRiskBudget, 150);
+  assert.equal(strongBlockedAboveCeiling.permittedTradeRiskDollar, 150);
+
+  const strongAllowed = await authorizePropFirmTradeRisk({
+    supabase,
+    userId: 'user-prop-1',
+    symbol: 'EURUSD',
+    proposedTradeRisk: 145,
+    marketQuality: {
+      qualityScore: 92,
+      htfAligned: true,
+      spreadOk: true,
+      newsClear: true,
+      hasStrongConfluence: true
+    },
+    runtimeOverride: { now }
+  });
   assert.equal(strongAllowed.allowed, true);
-  assert.equal(strongAllowed.snapshot?.adaptiveDailyRiskBudget, 200);
+  assert.equal(strongAllowed.snapshot?.adaptiveDailyRiskBudget, 150);
   assert.equal(strongAllowed.snapshot?.maximumDailyLoss, 500);
   assert.equal(strongAllowed.snapshot?.isStrongConditionsBoost, true);
 });
@@ -391,7 +412,7 @@ test('3. Never escalates risk above 1% normal budget simply because daily $500 l
 // ---------------------------------------------------------------------------
 // 4. Multi-day losing streak approaching overall drawdown without breaching
 // ---------------------------------------------------------------------------
-test('4. Multi-day losing streak preserves cumulative overall drawdown and caps risk before 10% cap breach', async () => {
+test('4. Multi-day losing streak preserves cumulative overall drawdown and pauses account at 7% safety ceiling', async () => {
   clearPropFirmAdaptiveRiskMemory();
   const settings = makePropSettings(); // $10,000, max DD 10% = $1,000, max daily loss 5% = $500
   const trades = [
@@ -406,31 +427,23 @@ test('4. Multi-day losing streak preserves cumulative overall drawdown and caps 
     trade_learning: trades
   });
 
-  // Day 6 fresh morning: $0 daily loss today, but cumulative DD = $950, remaining overall DD = $50
+  // Day 6 fresh morning: $0 daily loss today, but cumulative DD = $950 (9.5% >= 7% safety pause)
   const day6Now = new Date('2026-12-11T09:00:00.000Z');
-  const blockedExceedingRemainingDd = await authorizePropFirmTradeRisk({
-    supabase,
-    userId: 'user-prop-1',
-    symbol: 'EURUSD',
-    proposedTradeRisk: 75,
-    runtimeOverride: { now: day6Now }
-  });
-  assert.equal(blockedExceedingRemainingDd.allowed, false);
-  assert.equal(blockedExceedingRemainingDd.snapshot?.actualDailyLoss, 0);
-  assert.equal(blockedExceedingRemainingDd.snapshot?.currentOverallDrawdown, 950);
-  assert.equal(blockedExceedingRemainingDd.snapshot?.remainingOverallDrawdown, 50);
-  // Prior day negative + 95% overall DD used -> CAUTIOUS ($50 budget), capped by $50 overall DD headroom
-  assert.equal(blockedExceedingRemainingDd.permittedTradeRiskDollar, 50);
-
-  // Even a $49 trade is allowed and never breaches $1,000 overall DD
-  const allowedSafe = await authorizePropFirmTradeRisk({
+  const pausedAtSafetyCeiling = await authorizePropFirmTradeRisk({
     supabase,
     userId: 'user-prop-1',
     symbol: 'EURUSD',
     proposedTradeRisk: 45,
     runtimeOverride: { now: day6Now }
   });
-  assert.equal(allowedSafe.allowed, true);
+  assert.equal(pausedAtSafetyCeiling.allowed, false);
+  assert.equal(pausedAtSafetyCeiling.riskMode, 'PAUSED');
+  assert.equal(pausedAtSafetyCeiling.blockCategory, 'OVERALL_DRAWDOWN_SAFETY_PAUSE');
+  assert.equal(pausedAtSafetyCeiling.snapshot?.actualDailyLoss, 0);
+  assert.equal(pausedAtSafetyCeiling.snapshot?.currentOverallDrawdown, 950);
+  assert.equal(pausedAtSafetyCeiling.snapshot?.remainingOverallDrawdown, 50);
+  assert.equal(pausedAtSafetyCeiling.snapshot?.drawdownSafetyPaused, true);
+  assert.equal(pausedAtSafetyCeiling.permittedTradeRiskDollar, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -819,42 +832,68 @@ test('11. Fails closed on missing/stale quotes, missing prop_firm_settings, and 
 // ---------------------------------------------------------------------------
 // 12. Position sizing downscaling + min-lot / fixed-lot rejection when exceeding permitted risk
 // ---------------------------------------------------------------------------
-test('12. Downscales AUTO_RISK position size cleanly and rejects min-lot/fixed-lot trades exceeding permitted risk', async () => {
+test('12. Enforces 7% safety pause at 9.7% DD and downscales AUTO_RISK after authorized recovery into SURVIVAL mode', async () => {
   clearPropFirmAdaptiveRiskMemory();
-  // User has $970 cumulative loss -> only $30 overall drawdown remaining on $1,000 cap
+  // User has $970 cumulative loss -> 9.7% DD (paused at 7% safety ceiling, $30 before 10% firm cap)
   const settings = makePropSettings({ account_size: 10000, maximum_drawdown: 10 });
+  const now = new Date('2026-12-10T10:00:00.000Z');
   const supabase = createAdaptiveMockSupabase({
     prop_firm_settings: [settings],
     trade_learning: [
-      { id: 'prev-1', user_id: 'user-prop-1', pair: 'EURUSD', outcome: 'LOSS', net_pnl: -970, closed_at: '2026-12-09T12:00:00.000Z' }
+      { id: 'prev-1', user_id: 'user-prop-1', pair: 'EURUSD', outcome: 'LOSS', net_pnl: -970, closed_at: '2026-11-20T12:00:00.000Z' }
     ]
   });
+
+  // Before recovery authorization, account is paused at 7% safety ceiling
+  const pausedAuth = await authorizePropFirmTradeRisk({
+    supabase,
+    userId: 'user-prop-1',
+    symbol: 'EURUSD',
+    proposedTradeRisk: 0,
+    runtimeOverride: { now }
+  });
+  assert.equal(pausedAuth.allowed, false);
+  assert.equal(pausedAuth.blockCategory, 'OVERALL_DRAWDOWN_SAFETY_PAUSE');
+  assert.equal(pausedAuth.permittedTradeRiskDollar, 0);
+
+  // Explicit recovery authorization unlocks SURVIVAL mode (0.25% = $25)
+  const recovery = await authorizePropFirmAccountRecovery({
+    supabase,
+    userId: 'user-prop-1',
+    authorizedBy: 'operator-1',
+    note: 'Reviewed drawdown and resuming in survival mode',
+    confirmAcknowledged: true,
+    runtimeOverride: { now }
+  });
+  assert.equal(recovery.allowed, true);
+  assert.equal(recovery.snapshot?.currentRiskMode, 'SURVIVAL');
 
   const auth = await authorizePropFirmTradeRisk({
     supabase,
     userId: 'user-prop-1',
     symbol: 'EURUSD',
     proposedTradeRisk: 0,
-    runtimeOverride: { now: new Date('2026-12-10T10:00:00.000Z') }
+    runtimeOverride: { now }
   });
   assert.equal(auth.allowed, true);
-  assert.equal(auth.permittedTradeRiskDollar, 30);
-  assert.equal(auth.permittedRiskPct, 0.3);
+  assert.equal(auth.riskMode, 'SURVIVAL');
+  assert.equal(auth.permittedTradeRiskDollar, 25);
+  assert.equal(auth.permittedRiskPct, 0.25);
 
-  // Downscaled position size for EURUSD with 30 pip SL ($10/pip per standard lot -> 0.10 lot = $30 risk)
+  // Downscaled position size for EURUSD with 30 pip SL ($10/pip per standard lot -> 0.08 lot <= $25 risk)
   const sized = calculatePositionSize('EURUSD', 1.1000, 1.0970, 10000, auth.permittedRiskPct, 'AUTO_RISK');
-  assert.ok(sized.expectedLoss <= 30.01);
+  assert.ok(sized.expectedLoss <= 25.01);
 
-  // If fixed lot 0.50 ($150 planned risk) or tiny remaining budget ($1 < 0.01 min lot $3 risk), authorization rejects cleanly
+  // Fixed lot 0.50 ($150 planned risk) is rejected cleanly
   const fixedReject = await authorizePropFirmTradeRisk({
     supabase,
     userId: 'user-prop-1',
     symbol: 'EURUSD',
     proposedTradeRisk: 150,
-    runtimeOverride: { now: new Date('2026-12-10T10:00:00.000Z') }
+    runtimeOverride: { now }
   });
   assert.equal(fixedReject.allowed, false);
-  assert.equal(fixedReject.blockCategory, 'MAX_DRAWDOWN_LIMIT');
+  assert.equal(fixedReject.blockCategory, 'ADAPTIVE_DAILY_BUDGET_LIMIT');
 });
 
 // ---------------------------------------------------------------------------

@@ -10,7 +10,14 @@ import {
 } from './prop-firm-service.js';
 import { computeTradeRealizedNetPnl } from './daily-loss-guard.js';
 
-export type PropFirmRiskMode = 'NORMAL' | 'CAUTIOUS' | 'REDUCED' | 'PAUSED';
+export type PropFirmRiskMode = 'NORMAL' | 'CAUTIOUS' | 'SURVIVAL' | 'REDUCED' | 'PAUSED';
+
+export interface DailyPnlHistoryEntry {
+  dayKey: string;
+  realizedPnl: number;
+  dayEndUtc: string;
+  tradeCount: number;
+}
 
 export interface AdaptiveMarketQualityContext {
   qualityScore?: number | null;
@@ -58,10 +65,27 @@ export interface PropFirmAccountRiskSnapshot {
   actualDailyLoss: number;
   remainingDailyAllowance: number;
   dailyRealizedPnl: number;
+  dailyStartBalance: number;
+  dailyStartEquity: number;
+  aiHardDailyCeilingPct: number;
+  aiHardDailyCeilingAmount: number;
+  remainingAiDailyCeiling: number;
   adaptiveDailyRiskBudget: number;
   adaptiveBudgetPct: number;
   usedAdaptiveRiskBudget: number;
   remainingAdaptiveBudget: number;
+  rollingFiveDayLossCapPct: number;
+  rollingFiveDayLossCapAmount: number;
+  rollingFiveDayPnl: number;
+  rollingFiveDayLoss: number;
+  remainingRollingFiveDayAllowance: number;
+  rollingFiveDayPaused: boolean;
+  dailyPnlHistory: DailyPnlHistoryEntry[];
+  overallDrawdownPausePct: number;
+  overallDrawdownPauseAmount: number;
+  remainingDrawdownSafetyBuffer: number;
+  drawdownSafetyPaused: boolean;
+  drawdownSafetyPauseReason: string | null;
   maximumOverallDrawdown: number;
   currentOverallDrawdown: number;
   remainingOverallDrawdown: number;
@@ -81,6 +105,15 @@ export interface PropFirmAccountRiskSnapshot {
   permanentLockReason: string | null;
   permanentLockedAt: string | null;
   dailyLossLocked: boolean;
+  accountConsecutiveLosses: number;
+  accountConsecutiveLossThreshold: number;
+  accountStreakPaused: boolean;
+  accountStreakPauseReason: string | null;
+  consecutiveRedDays: number;
+  cooldownUntil: string | null;
+  cooldownActive: boolean;
+  recoveryAuthorizedAt: string | null;
+  recoveryAuthorizedBy: string | null;
   tradingDayKey: string;
   resetBoundaryUtc: string;
   nextResetBoundaryUtc: string;
@@ -131,9 +164,14 @@ export interface PropFirmRiskAuthorizationResult {
     | 'INVALID_ACCOUNT_CONFIG'
     | 'PROP_FIRM_DATA_UNAVAILABLE'
     | 'OVERALL_DRAWDOWN_BREACHED'
+    | 'OVERALL_DRAWDOWN_SAFETY_PAUSE'
     | 'MAX_DRAWDOWN_LIMIT'
     | 'DAILY_DRAWDOWN_LIMIT'
+    | 'AI_DAILY_CEILING_LIMIT'
     | 'ADAPTIVE_DAILY_BUDGET_LIMIT'
+    | 'ROLLING_FIVE_DAY_LIMIT'
+    | 'ACCOUNT_CONSECUTIVE_LOSS_PAUSE'
+    | 'CONSECUTIVE_RED_DAY_COOLDOWN'
     | 'CONSECUTIVE_LOSS_CIRCUIT_PAUSED'
     | 'RISK_PER_TRADE_LIMIT'
     | 'RESERVATION_CONFLICT';
@@ -184,7 +222,49 @@ interface PersistedAccountRiskRow {
   last_daily_reset_at: string | null;
   version: number;
   updated_at: string;
+  // Extended four-layer protection fields (gracefully stripped if SQL migration not yet run)
+  daily_start_balance?: number | null;
+  daily_start_equity?: number | null;
+  rolling_five_day_pnl?: number | null;
+  rolling_five_day_loss?: number | null;
+  daily_pnl_history?: DailyPnlHistoryEntry[] | null;
+  account_consecutive_losses?: number | null;
+  account_streak_paused?: boolean | null;
+  account_streak_pause_reason?: string | null;
+  account_streak_paused_at?: string | null;
+  consecutive_red_days?: number | null;
+  cooldown_until?: string | null;
+  drawdown_safety_paused?: boolean | null;
+  drawdown_safety_pause_reason?: string | null;
+  drawdown_safety_paused_at?: string | null;
+  drawdown_pause_authorized_dd_pct?: number | null;
+  account_recovery_reset_at?: string | null;
+  recovery_authorized_at?: string | null;
+  recovery_authorized_by?: string | null;
+  recovery_authorization_note?: string | null;
 }
+
+const EXTENDED_ACCOUNT_RISK_COLUMNS = [
+  'daily_start_balance',
+  'daily_start_equity',
+  'rolling_five_day_pnl',
+  'rolling_five_day_loss',
+  'daily_pnl_history',
+  'account_consecutive_losses',
+  'account_streak_paused',
+  'account_streak_pause_reason',
+  'account_streak_paused_at',
+  'consecutive_red_days',
+  'cooldown_until',
+  'drawdown_safety_paused',
+  'drawdown_safety_pause_reason',
+  'drawdown_safety_paused_at',
+  'drawdown_pause_authorized_dd_pct',
+  'account_recovery_reset_at',
+  'recovery_authorized_at',
+  'recovery_authorized_by',
+  'recovery_authorization_note'
+] as const;
 
 interface ReservationRecord {
   token: string;
@@ -261,6 +341,28 @@ function isMissingTableError(err: any): boolean {
   );
 }
 
+function isMissingExtendedColumnError(err: any): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err || '').toLowerCase();
+  if (code === '42703' || code === 'PGRST204' || msg.includes('could not find the') || msg.includes('column')) {
+    return EXTENDED_ACCOUNT_RISK_COLUMNS.some(col => msg.includes(col)) || msg.includes('risk_mode');
+  }
+  return false;
+}
+
+function stripExtendedAccountRiskColumns(row: PersistedAccountRiskRow): Record<string, any> {
+  const copy: Record<string, any> = { ...row };
+  for (const col of EXTENDED_ACCOUNT_RISK_COLUMNS) {
+    delete copy[col];
+  }
+  // If database constraint hasn't been widened to 'SURVIVAL' yet, map safely to 'CAUTIOUS'
+  if (copy.risk_mode === 'SURVIVAL') {
+    copy.risk_mode = 'CAUTIOUS';
+  }
+  return copy;
+}
+
 function activeMemoryReservedAmount(userId: string, nowMs: number): number {
   const store = getReservationStore();
   let total = 0;
@@ -288,13 +390,18 @@ function deriveTradeNetPnl(trade: any): number {
   if (trade?.net_pnl !== null && trade?.net_pnl !== undefined && Number.isFinite(Number(trade.net_pnl))) {
     return Number(trade.net_pnl);
   }
-  if (trade?.gross_pnl !== null && trade?.gross_pnl !== undefined && Number.isFinite(Number(trade.gross_pnl))) {
-    const gross = Number(trade.gross_pnl);
+  const rawGross =
+    trade?.gross_pnl !== null && trade?.gross_pnl !== undefined && Number.isFinite(Number(trade.gross_pnl))
+      ? Number(trade.gross_pnl)
+      : trade?.pnl !== null && trade?.pnl !== undefined && Number.isFinite(Number(trade.pnl))
+        ? Number(trade.pnl)
+        : null;
+  if (rawGross !== null) {
     const costs =
       Math.abs(Number(trade.commission) || 0) +
       Math.abs(Number(trade.fees) || 0) +
       (Number(trade.swap) < 0 ? Math.abs(Number(trade.swap)) : -(Number(trade.swap) || 0));
-    return gross - costs;
+    return rawGross - costs;
   }
   const computed = computeTradeRealizedNetPnl({
     pair: trade.pair || trade.symbol || 'EURUSD',
@@ -490,45 +597,119 @@ async function persistAccountRiskRowCAS(
     return { success: true, dataSource: 'memory_fallback' };
   }
 
-  try {
+  const executeWrite = async (payloadToWrite: Record<string, any>) => {
     if (expectedVersion === null) {
-      const { data, error } = await supabase
+      return await supabase
         .from('prop_firm_account_risk_states')
-        .insert({ ...row, version: 1 })
+        .insert({ ...payloadToWrite, version: 1 })
         .select()
         .maybeSingle();
-      if (error) {
-        if (isMissingTableError(error)) {
-          return { success: true, dataSource: 'memory_fallback' };
-        }
-        if (String(error.code) === '23505') {
-          return { success: false, conflict: true, error: 'Concurrent state initialization conflict', dataSource: 'supabase' };
-        }
-        return { success: false, error: error.message || String(error), dataSource: 'supabase' };
-      }
-      if (data) getAccountMemoryStore().set(row.user_id, data as PersistedAccountRiskRow);
-      return { success: true, dataSource: 'supabase' };
     }
-
-    const nextRow = { ...row, version: expectedVersion + 1 };
-    const { data, error } = await supabase
+    const nextRow = { ...payloadToWrite, version: expectedVersion + 1 };
+    return await supabase
       .from('prop_firm_account_risk_states')
       .update(nextRow)
       .eq('user_id', row.user_id)
       .eq('version', expectedVersion)
       .select()
       .maybeSingle();
+  };
 
+  try {
+    let writeRes = await executeWrite(row);
+    if (writeRes.error && isMissingExtendedColumnError(writeRes.error)) {
+      // Migration for extended columns not applied yet: persist core row cleanly
+      // while preserving full extended fields in memory.
+      writeRes = await executeWrite(stripExtendedAccountRiskColumns(row));
+    }
+
+    const { data, error } = writeRes;
     if (error) {
       if (isMissingTableError(error)) {
         return { success: true, dataSource: 'memory_fallback' };
       }
+      if (expectedVersion === null && String(error.code) === '23505') {
+        return { success: false, conflict: true, error: 'Concurrent state initialization conflict', dataSource: 'supabase' };
+      }
       return { success: false, error: error.message || String(error), dataSource: 'supabase' };
     }
-    if (!data) {
+
+    if (expectedVersion !== null && !data) {
       return { success: false, conflict: true, error: 'Account risk state CAS version conflict', dataSource: 'supabase' };
     }
-    getAccountMemoryStore().set(row.user_id, data as PersistedAccountRiskRow);
+
+    if (data) {
+      // Keep any in-memory extended fields if DB returned core-only row
+      const merged: PersistedAccountRiskRow = {
+        ...row,
+        ...(data as PersistedAccountRiskRow),
+        daily_start_balance:
+          (data as any).daily_start_balance !== undefined ? (data as any).daily_start_balance : row.daily_start_balance,
+        daily_start_equity:
+          (data as any).daily_start_equity !== undefined ? (data as any).daily_start_equity : row.daily_start_equity,
+        daily_pnl_history:
+          Array.isArray((data as any).daily_pnl_history) ? (data as any).daily_pnl_history : row.daily_pnl_history,
+        account_consecutive_losses:
+          (data as any).account_consecutive_losses !== undefined
+            ? (data as any).account_consecutive_losses
+            : row.account_consecutive_losses,
+        account_streak_paused:
+          (data as any).account_streak_paused !== undefined ? (data as any).account_streak_paused : row.account_streak_paused,
+        account_streak_pause_reason:
+          (data as any).account_streak_pause_reason !== undefined
+            ? (data as any).account_streak_pause_reason
+            : row.account_streak_pause_reason,
+        account_streak_paused_at:
+          (data as any).account_streak_paused_at !== undefined
+            ? (data as any).account_streak_paused_at
+            : row.account_streak_paused_at,
+        rolling_five_day_pnl:
+          (data as any).rolling_five_day_pnl !== undefined
+            ? (data as any).rolling_five_day_pnl
+            : row.rolling_five_day_pnl,
+        rolling_five_day_loss:
+          (data as any).rolling_five_day_loss !== undefined
+            ? (data as any).rolling_five_day_loss
+            : row.rolling_five_day_loss,
+        consecutive_red_days:
+          (data as any).consecutive_red_days !== undefined ? (data as any).consecutive_red_days : row.consecutive_red_days,
+        cooldown_until:
+          (data as any).cooldown_until !== undefined ? (data as any).cooldown_until : row.cooldown_until,
+        drawdown_safety_paused:
+          (data as any).drawdown_safety_paused !== undefined
+            ? (data as any).drawdown_safety_paused
+            : row.drawdown_safety_paused,
+        drawdown_safety_pause_reason:
+          (data as any).drawdown_safety_pause_reason !== undefined
+            ? (data as any).drawdown_safety_pause_reason
+            : row.drawdown_safety_pause_reason,
+        drawdown_safety_paused_at:
+          (data as any).drawdown_safety_paused_at !== undefined
+            ? (data as any).drawdown_safety_paused_at
+            : row.drawdown_safety_paused_at,
+        drawdown_pause_authorized_dd_pct:
+          (data as any).drawdown_pause_authorized_dd_pct !== undefined
+            ? (data as any).drawdown_pause_authorized_dd_pct
+            : row.drawdown_pause_authorized_dd_pct,
+        account_recovery_reset_at:
+          (data as any).account_recovery_reset_at !== undefined
+            ? (data as any).account_recovery_reset_at
+            : row.account_recovery_reset_at,
+        recovery_authorized_at:
+          (data as any).recovery_authorized_at !== undefined
+            ? (data as any).recovery_authorized_at
+            : row.recovery_authorized_at,
+        recovery_authorized_by:
+          (data as any).recovery_authorized_by !== undefined
+            ? (data as any).recovery_authorized_by
+            : row.recovery_authorized_by,
+        recovery_authorization_note:
+          (data as any).recovery_authorization_note !== undefined
+            ? (data as any).recovery_authorization_note
+            : row.recovery_authorization_note
+      };
+      getAccountMemoryStore().set(row.user_id, merged);
+    }
     return { success: true, dataSource: 'supabase' };
   } catch (err: any) {
     if (isMissingTableError(err)) {
@@ -649,17 +830,218 @@ function hadPriorLossesOnLastActiveDay(trades: any[], resetMs: number): boolean 
   return lastDayNet < -EPSILON;
 }
 
+function addCalendarDaysToKey(dayKey: string, deltaDays: number): string {
+  const [y, m, d] = dayKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return `${yy}-${mm}-${dd}`;
+}
+
+function isWeekendDayKey(dayKey: string): boolean {
+  const [y, m, d] = dayKey.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  const dow = dt.getUTCDay();
+  return dow === 0 || dow === 6;
+}
+
+function buildRollingFiveTradingDayKeys(todayKey: string, activeKeys: Set<string>): string[] {
+  const keys: string[] = [];
+  let cursor = todayKey;
+  let guard = 0;
+  while (keys.length < 5 && guard < 30) {
+    if (cursor === todayKey || !isWeekendDayKey(cursor) || activeKeys.has(cursor)) {
+      keys.push(cursor);
+    }
+    cursor = addCalendarDaysToKey(cursor, -1);
+    guard++;
+  }
+  return keys;
+}
+
+interface RollingMetricsResult {
+  dailyPnlHistory: DailyPnlHistoryEntry[];
+  rollingFiveDayPnl: number;
+  rollingFiveDayLoss: number;
+  additionalRollingOpenExposure: number;
+  consecutiveRedDays: number;
+  cooldownUntil: string | null;
+  cooldownActive: boolean;
+  accountConsecutiveLosses: number;
+}
+
+function computeFourLayerRollingMetrics(params: {
+  trades: any[];
+  resetTime: string;
+  resetTimezone: string;
+  todayKey: string;
+  resetBoundaryUtc: Date;
+  nowMs: number;
+  liveFloatingPnl: number;
+  openPlannedSlRisk: number;
+  persistedHistory?: DailyPnlHistoryEntry[] | null;
+  persistedCooldownUntil?: string | null;
+  accountRecoveryResetAt?: string | null;
+  consecutiveRedDaysThreshold: number;
+  cooldownHours: number;
+}): RollingMetricsResult {
+  // Bucket all live trades into their firm-configured trading day keys
+  const liveByDay = new Map<string, { pnl: number; count: number; maxClosedMs: number }>();
+  for (const t of params.trades) {
+    const raw = t.closed_at || t.created_at;
+    if (!raw) continue;
+    const ms = new Date(raw).getTime();
+    if (!Number.isFinite(ms)) continue;
+    const tBoundary = computePropFirmResetBoundaryUtc(params.resetTime, new Date(ms), params.resetTimezone);
+    const key = formatTradingDayKey(tBoundary, params.resetTimezone);
+    const net = deriveTradeNetPnl(t);
+    const prev = liveByDay.get(key) || { pnl: 0, count: 0, maxClosedMs: ms };
+    prev.pnl += net;
+    prev.count += 1;
+    prev.maxClosedMs = Math.max(prev.maxClosedMs, ms);
+    liveByDay.set(key, prev);
+  }
+
+  // Merge persisted history for any day keys not present in live trade rows (restart/prune safety)
+  const mergedMap = new Map<string, DailyPnlHistoryEntry>();
+  for (const h of params.persistedHistory || []) {
+    if (h && h.dayKey && Number.isFinite(Number(h.realizedPnl))) {
+      mergedMap.set(h.dayKey, {
+        dayKey: h.dayKey,
+        realizedPnl: Number(h.realizedPnl),
+        dayEndUtc: h.dayEndUtc,
+        tradeCount: Number(h.tradeCount) || 0
+      });
+    }
+  }
+  for (const [key, info] of liveByDay.entries()) {
+    const dayStartBoundary = computePropFirmResetBoundaryUtc(params.resetTime, new Date(info.maxClosedMs), params.resetTimezone);
+    const dayEndUtc = computeNextResetBoundaryUtc(params.resetTime, dayStartBoundary, params.resetTimezone).toISOString();
+    mergedMap.set(key, {
+      dayKey: key,
+      realizedPnl: Number(info.pnl.toFixed(6)),
+      dayEndUtc,
+      tradeCount: info.count
+    });
+  }
+
+  const sortedHistoryDesc = Array.from(mergedMap.values()).sort((a, b) => b.dayKey.localeCompare(a.dayKey));
+  // Keep up to 30 most recent trading days in persisted history
+  const prunedHistory = sortedHistoryDesc.slice(0, 30);
+
+  // Rolling 5 trading days including today
+  const activeKeySet = new Set(mergedMap.keys());
+  const fiveDayKeys = buildRollingFiveTradingDayKeys(params.todayKey, activeKeySet);
+  let rollingFiveDayRealizedPnl = 0;
+  for (const key of fiveDayKeys) {
+    const entry = mergedMap.get(key);
+    if (entry) rollingFiveDayRealizedPnl += entry.realizedPnl;
+  }
+
+  // Include negative live floating P&L (non-double-counted with open SL risk)
+  const floatingLossContribution = Math.min(0, params.liveFloatingPnl);
+  const rollingFiveDayEffectivePnl = rollingFiveDayRealizedPnl + floatingLossContribution;
+  const rollingFiveDayLoss = rollingFiveDayEffectivePnl < 0 ? Math.abs(rollingFiveDayEffectivePnl) : 0;
+  const remainingSlBeyondCurrentFloat = Math.max(0, Math.max(0, params.openPlannedSlRisk) - Math.max(0, -params.liveFloatingPnl));
+  const additionalRollingOpenExposure = rollingFiveDayEffectivePnl - remainingSlBeyondCurrentFloat < 0
+    ? Math.max(0, Math.abs(rollingFiveDayEffectivePnl - remainingSlBeyondCurrentFloat) - rollingFiveDayLoss)
+    : 0;
+
+  // Count consecutive completed red days strictly before today
+  const completedDaysDesc = sortedHistoryDesc.filter(h => h.dayKey < params.todayKey);
+  let consecutiveRedDays = 0;
+  let latestRedDayEndMs: number | null = null;
+  for (const day of completedDaysDesc) {
+    if (day.realizedPnl < -EPSILON) {
+      consecutiveRedDays += 1;
+      if (latestRedDayEndMs === null) {
+        const parsedEnd = Date.parse(day.dayEndUtc);
+        latestRedDayEndMs = Number.isFinite(parsedEnd) ? parsedEnd : params.resetBoundaryUtc.getTime();
+      }
+    } else {
+      break;
+    }
+  }
+
+  // Determine cooldown window (persists across restarts and daily rollovers)
+  const computedCooldownMs =
+    consecutiveRedDays >= params.consecutiveRedDaysThreshold && latestRedDayEndMs !== null
+      ? latestRedDayEndMs + params.cooldownHours * 60 * 60 * 1000
+      : null;
+  const persistedCooldownMs = params.persistedCooldownUntil ? Date.parse(params.persistedCooldownUntil) : NaN;
+
+  let activeCooldownEndMs: number | null = null;
+  if (Number.isFinite(persistedCooldownMs) && persistedCooldownMs > params.nowMs) {
+    activeCooldownEndMs = persistedCooldownMs;
+  }
+  if (computedCooldownMs !== null && computedCooldownMs > params.nowMs) {
+    activeCooldownEndMs = activeCooldownEndMs !== null ? Math.max(activeCooldownEndMs, computedCooldownMs) : computedCooldownMs;
+  }
+  const cooldownActive = activeCooldownEndMs !== null && activeCooldownEndMs > params.nowMs;
+  const cooldownUntil = cooldownActive && activeCooldownEndMs !== null
+    ? new Date(activeCooldownEndMs).toISOString()
+    : (computedCooldownMs !== null ? new Date(computedCooldownMs).toISOString() : null);
+
+  // Account-wide consecutive losses across ALL watchers since recovery reset timestamp
+  const recoveryResetMs = params.accountRecoveryResetAt ? Date.parse(params.accountRecoveryResetAt) : NaN;
+  const sortedTradesAsc = [...params.trades].sort((a, b) => {
+    const tA = new Date(a.closed_at || a.created_at || a.opened_at || 0).getTime() || 0;
+    const tB = new Date(b.closed_at || b.created_at || b.opened_at || 0).getTime() || 0;
+    return tA - tB;
+  });
+
+  let accountConsecutiveLosses = 0;
+  for (const t of sortedTradesAsc) {
+    const raw = t.closed_at || t.created_at || t.opened_at;
+    const ms = raw ? new Date(raw).getTime() : NaN;
+    if (Number.isFinite(recoveryResetMs) && Number.isFinite(ms) && ms <= recoveryResetMs) {
+      continue;
+    }
+    const outcome = normalizeOutcome(t.outcome);
+    if (outcome === 'LOSS') {
+      accountConsecutiveLosses += 1;
+    } else if (outcome === 'WIN' || outcome === 'BREAKEVEN') {
+      accountConsecutiveLosses = 0;
+    }
+  }
+
+  return {
+    dailyPnlHistory: prunedHistory,
+    rollingFiveDayPnl: Number(rollingFiveDayEffectivePnl.toFixed(6)),
+    rollingFiveDayLoss: Number(rollingFiveDayLoss.toFixed(6)),
+    additionalRollingOpenExposure: Number(additionalRollingOpenExposure.toFixed(6)),
+    consecutiveRedDays,
+    cooldownUntil,
+    cooldownActive,
+    accountConsecutiveLosses
+  };
+}
+
 function resolveAdaptiveBudgetSelection(params: {
   adaptiveConfig: ResolvedAdaptivePropFirmConfig;
   hardDailyLimitPct: number;
+  aiHardDailyCeilingPct: number;
   dailyLossToday: number;
   dailyLossLimitAmount: number;
   currentOverallDrawdown: number;
+  currentOverallDrawdownPct: number;
   maxOverallDrawdownAmount: number;
+  rollingFiveDayLossPct: number;
+  rollingFiveDayLossCapPct: number;
   consecutiveLosses: number;
+  accountConsecutiveLosses: number;
   circuitPaused: boolean;
+  accountStreakPaused: boolean;
+  cooldownActive: boolean;
+  cooldownUntil: string | null;
+  rollingFiveDayPaused: boolean;
+  drawdownSafetyPaused: boolean;
+  drawdownSafetyPauseReason: string | null;
+  drawdownRecoverySurvivalForced: boolean;
   permanentDrawdownLocked: boolean;
   dailyLossLocked: boolean;
+  aiDailyCeilingLocked: boolean;
   yesterdayClosedNegative: boolean;
   marketQuality?: AdaptiveMarketQualityContext;
 }): {
@@ -670,6 +1052,7 @@ function resolveAdaptiveBudgetSelection(params: {
 } {
   const cfg = params.adaptiveConfig;
   const mq = params.marketQuality;
+  const effectiveCeilingPct = Math.min(params.hardDailyLimitPct, params.aiHardDailyCeilingPct);
 
   if (params.permanentDrawdownLocked || params.currentOverallDrawdown >= params.maxOverallDrawdownAmount - EPSILON) {
     return {
@@ -680,12 +1063,59 @@ function resolveAdaptiveBudgetSelection(params: {
     };
   }
 
+  if (params.drawdownSafetyPaused) {
+    return {
+      nominalMode: 'PAUSED',
+      targetBudgetPct: 0,
+      isStrongConditionsBoost: false,
+      modeReason:
+        params.drawdownSafetyPauseReason ||
+        `Account-wide pause active at ${params.currentOverallDrawdownPct.toFixed(2)}% overall drawdown (threshold ${cfg.overallDrawdownPausePct.toFixed(2)}%). Recovery authorization required before opening new trades.`
+    };
+  }
+
+  if (params.accountStreakPaused) {
+    return {
+      nominalMode: 'PAUSED',
+      targetBudgetPct: 0,
+      isStrongConditionsBoost: false,
+      modeReason: `Account-wide pause: ${params.accountConsecutiveLosses}/${cfg.accountConsecutiveLossPauseThreshold} consecutive losses across account watchers. Recovery authorization required.`
+    };
+  }
+
+  if (params.cooldownActive) {
+    return {
+      nominalMode: 'PAUSED',
+      targetBudgetPct: 0,
+      isStrongConditionsBoost: false,
+      modeReason: `Account-wide 24-hour cooldown active after ${cfg.consecutiveRedDaysCooldownThreshold} consecutive red days (resumes after ${params.cooldownUntil || 'cooldown expiry'}).`
+    };
+  }
+
+  if (params.rollingFiveDayPaused) {
+    return {
+      nominalMode: 'PAUSED',
+      targetBudgetPct: 0,
+      isStrongConditionsBoost: false,
+      modeReason: `Account-wide pause: rolling 5-trading-day loss cap (${params.rollingFiveDayLossCapPct.toFixed(2)}%) reached.`
+    };
+  }
+
   if (params.dailyLossLocked || params.dailyLossToday >= params.dailyLossLimitAmount - EPSILON) {
     return {
       nominalMode: 'PAUSED',
       targetBudgetPct: 0,
       isStrongConditionsBoost: false,
       modeReason: 'Trading paused for today: Prop Firm maximum daily loss ceiling reached.'
+    };
+  }
+
+  if (params.aiDailyCeilingLocked) {
+    return {
+      nominalMode: 'PAUSED',
+      targetBudgetPct: 0,
+      isStrongConditionsBoost: false,
+      modeReason: `Trading paused for today: hard AI daily loss ceiling (${effectiveCeilingPct.toFixed(2)}%) reached.`
     };
   }
 
@@ -725,25 +1155,50 @@ function resolveAdaptiveBudgetSelection(params: {
     }
   }
 
-  if (!cfg.adaptiveRiskEnabled) {
-    const capped = Math.min(cfg.normalDailyBudgetPct, params.hardDailyLimitPct);
-    return {
-      nominalMode: 'NORMAL',
-      targetBudgetPct: capped,
-      isStrongConditionsBoost: false,
-      modeReason: `Adaptive scaling disabled; capped at baseline ${capped.toFixed(2)}% daily budget.`
-    };
-  }
-
+  // Survival mode is ALWAYS enforced at >= 4% drawdown or during authorized post-pause recovery,
+  // even when adaptive_risk_enabled is toggled off.
   const overallDdRatio =
     params.maxOverallDrawdownAmount > 0 ? params.currentOverallDrawdown / params.maxOverallDrawdownAmount : 1;
   const dailyLossRatio =
     params.dailyLossLimitAmount > 0 ? params.dailyLossToday / params.dailyLossLimitAmount : 1;
+  const rollingRatio =
+    params.rollingFiveDayLossCapPct > 0 ? params.rollingFiveDayLossPct / params.rollingFiveDayLossCapPct : 1;
+
+  if (
+    params.drawdownRecoverySurvivalForced ||
+    params.currentOverallDrawdownPct >= 4.0 - EPSILON ||
+    (cfg.adaptiveRiskEnabled && rollingRatio >= 0.7)
+  ) {
+    const survivalPct = Math.min(cfg.survivalDailyBudgetPct, effectiveCeilingPct);
+    const reasons: string[] = [];
+    if (params.drawdownRecoverySurvivalForced) reasons.push('authorized recovery after drawdown pause');
+    if (params.currentOverallDrawdownPct >= 4.0 - EPSILON) reasons.push(`${params.currentOverallDrawdownPct.toFixed(2)}% overall drawdown`);
+    if (rollingRatio >= 0.7) reasons.push(`${params.rollingFiveDayLossPct.toFixed(2)}%/${params.rollingFiveDayLossCapPct.toFixed(2)}% rolling 5-day loss used`);
+    return {
+      nominalMode: 'SURVIVAL',
+      targetBudgetPct: survivalPct,
+      isStrongConditionsBoost: false,
+      modeReason: `Survival mode (${survivalPct.toFixed(2)}% daily AI budget) due to ${reasons.join(', ')}. Hard AI daily ceiling (${effectiveCeilingPct.toFixed(2)}%) remains active.`
+    };
+  }
+
+  // Even if adaptive scaling is disabled, NEVER allow bypassing the 1.5% hard AI daily ceiling
+  if (!cfg.adaptiveRiskEnabled) {
+    const capped = Math.min(cfg.normalDailyBudgetPct, effectiveCeilingPct);
+    return {
+      nominalMode: 'NORMAL',
+      targetBudgetPct: capped,
+      isStrongConditionsBoost: false,
+      modeReason: `Adaptive scaling disabled; still enforcing ${capped.toFixed(2)}% daily AI budget and ${effectiveCeilingPct.toFixed(2)}% hard AI daily ceiling.`
+    };
+  }
 
   // Trigger CAUTIOUS earlier than hard daily limit whenever losses or drawdown pressure appear
   const hasLossPressure =
     params.dailyLossToday > EPSILON ||
     params.consecutiveLosses >= 1 ||
+    params.accountConsecutiveLosses >= 1 ||
+    params.currentOverallDrawdownPct >= 2.0 - EPSILON ||
     overallDdRatio >= 0.2 ||
     dailyLossRatio >= 0.2 ||
     params.yesterdayClosedNegative ||
@@ -751,11 +1206,14 @@ function resolveAdaptiveBudgetSelection(params: {
     (mq && typeof mq.qualityScore === 'number' && mq.qualityScore < 80);
 
   if (hasLossPressure) {
-    const cautiousPct = Math.min(cfg.cautiousDailyBudgetPct, params.hardDailyLimitPct);
+    const cautiousPct = Math.min(cfg.cautiousDailyBudgetPct, effectiveCeilingPct);
     const reasons: string[] = [];
     if (params.dailyLossToday > EPSILON) reasons.push(`daily loss $${params.dailyLossToday.toFixed(2)}`);
-    if (params.consecutiveLosses >= 1) reasons.push(`${params.consecutiveLosses} consecutive loss`);
-    if (overallDdRatio >= 0.2) reasons.push(`${(overallDdRatio * 100).toFixed(0)}% of max overall drawdown used`);
+    if (params.accountConsecutiveLosses >= 1) reasons.push(`${params.accountConsecutiveLosses} consecutive account loss`);
+    else if (params.consecutiveLosses >= 1) reasons.push(`${params.consecutiveLosses} consecutive loss`);
+    if (params.currentOverallDrawdownPct >= 2.0 - EPSILON || overallDdRatio >= 0.2) {
+      reasons.push(`${params.currentOverallDrawdownPct.toFixed(2)}% overall drawdown`);
+    }
     if (params.yesterdayClosedNegative) reasons.push('prior losing day');
     if (mq && mq.htfAligned === false) reasons.push('HTF alignment caution');
     if (mq && typeof mq.qualityScore === 'number' && mq.qualityScore < 80) reasons.push(`moderate setup quality (${Math.round(mq.qualityScore)}%)`);
@@ -764,11 +1222,11 @@ function resolveAdaptiveBudgetSelection(params: {
       nominalMode: 'CAUTIOUS',
       targetBudgetPct: cautiousPct,
       isStrongConditionsBoost: false,
-      modeReason: `Cautious mode (${cautiousPct.toFixed(2)}% daily AI budget) due to ${reasons.join(', ')}. Hard daily ceiling remains untouched.`
+      modeReason: `Cautious mode (${cautiousPct.toFixed(2)}% daily AI budget) due to ${reasons.join(', ')}. Hard AI ceiling (${effectiveCeilingPct.toFixed(2)}%) remains untouched.`
     };
   }
 
-  // STRONG: only when explicitly verified independently AND zero drawdown/loss pressure
+  // STRONG: independently verified setup, zero drawdown/loss pressure, STILL capped by 1.5% hard AI ceiling
   const hasStrongVerification = Boolean(
     mq &&
       (mq.hasStrongConfluence === true ||
@@ -780,21 +1238,21 @@ function resolveAdaptiveBudgetSelection(params: {
   );
 
   if (hasStrongVerification && params.currentOverallDrawdown <= EPSILON && params.dailyLossToday <= EPSILON) {
-    const strongPct = Math.min(cfg.strongDailyBudgetPct, params.hardDailyLimitPct);
+    const strongPct = Math.min(cfg.strongDailyBudgetPct, effectiveCeilingPct);
     return {
       nominalMode: 'NORMAL',
       targetBudgetPct: strongPct,
       isStrongConditionsBoost: strongPct > cfg.normalDailyBudgetPct,
-      modeReason: `Strong independently verified setup conditions allow up to ${strongPct.toFixed(2)}% adaptive daily AI budget (below ${params.hardDailyLimitPct.toFixed(2)}% hard daily loss ceiling).`
+      modeReason: `Strong independently verified setup conditions allow up to ${strongPct.toFixed(2)}% adaptive daily AI budget (capped by ${effectiveCeilingPct.toFixed(2)}% hard AI daily ceiling).`
     };
   }
 
-  const normalPct = Math.min(cfg.normalDailyBudgetPct, params.hardDailyLimitPct);
+  const normalPct = Math.min(cfg.normalDailyBudgetPct, effectiveCeilingPct);
   return {
     nominalMode: 'NORMAL',
     targetBudgetPct: normalPct,
     isStrongConditionsBoost: false,
-    modeReason: `Normal conditions: AI daily trading budget capped at ${normalPct.toFixed(2)}% (never targeting the ${params.hardDailyLimitPct.toFixed(2)}% maximum daily loss ceiling).`
+    modeReason: `Normal conditions: AI daily trading budget capped at ${normalPct.toFixed(2)}% (hard AI ceiling ${effectiveCeilingPct.toFixed(2)}%, firm daily limit ${params.hardDailyLimitPct.toFixed(2)}%).`
   };
 }
 
@@ -1179,6 +1637,20 @@ async function loadPropFirmEvaluationInputs(params: {
   // Check if daily rollover occurred
   const dayRolledOver = Boolean(existingRiskRow && existingRiskRow.trading_day_key !== tradingDayKey);
 
+  // Preserve daily loss baselines across restarts within the SAME trading day.
+  // Only refresh baselines when initializing or rolling into a brand-new trading day.
+  const sameDayStoredStartBal =
+    !dayRolledOver && existingRiskRow?.daily_start_balance != null && Number.isFinite(Number(existingRiskRow.daily_start_balance))
+      ? Number(existingRiskRow.daily_start_balance)
+      : null;
+  const sameDayStoredStartEq =
+    !dayRolledOver && existingRiskRow?.daily_start_equity != null && Number.isFinite(Number(existingRiskRow.daily_start_equity))
+      ? Number(existingRiskRow.daily_start_equity)
+      : null;
+
+  const dailyStartBalance = sameDayStoredStartBal !== null ? sameDayStoredStartBal : (accountBalance - dailyRealizedPnl);
+  const dailyStartEquity = sameDayStoredStartEq !== null ? sameDayStoredStartEq : (accountEquity - dailyRealizedPnl);
+
   // Permanent overall drawdown lock NEVER clears on rollover or restart!
   const exposure = computePropFirmOpenExposureWithoutDoubleCounting({
     initialAccountSize,
@@ -1190,7 +1662,9 @@ async function loadPropFirmEvaluationInputs(params: {
     drawdownBasis,
     dailyLossBasis,
     highWatermarkBalance,
-    highWatermarkEquity
+    highWatermarkEquity,
+    dailyStartBalance,
+    dailyStartEquity
   });
 
   const breachedNow = exposure.currentOverallDrawdown >= maxOverallDrawdownAmount - EPSILON;
@@ -1201,6 +1675,89 @@ async function loadPropFirmEvaluationInputs(params: {
         ? `Maximum overall ${drawdownType} ${drawdownBasis} drawdown breached ($${exposure.currentOverallDrawdown.toFixed(2)} >= $${maxOverallDrawdownAmount.toFixed(2)}). Account permanently locked.`
         : null);
   const permanentLockedAt = existingRiskRow?.permanent_locked_at || (breachedNow ? now.toISOString() : null);
+
+  // Four-layer rolling metrics (firm-configured reset time/timezone, commissions/swaps via deriveTradeNetPnl, floating P&L non-double-counted)
+  const rolling = computeFourLayerRollingMetrics({
+    trades,
+    resetTime: settings.daily_reset_time || '00:00',
+    resetTimezone: settings.daily_reset_timezone || 'UTC',
+    todayKey: tradingDayKey,
+    resetBoundaryUtc,
+    nowMs: now.getTime(),
+    liveFloatingPnl,
+    openPlannedSlRisk,
+    persistedHistory: existingRiskRow?.daily_pnl_history || null,
+    persistedCooldownUntil: existingRiskRow?.cooldown_until || null,
+    accountRecoveryResetAt: existingRiskRow?.account_recovery_reset_at || null,
+    consecutiveRedDaysThreshold: adaptiveConfig.consecutiveRedDaysCooldownThreshold,
+    cooldownHours: adaptiveConfig.redDayCooldownHours
+  });
+
+  const aiHardDailyCeilingPct = Math.min(hardDailyLimitPct, adaptiveConfig.aiHardDailyCeilingPct);
+  const aiHardDailyCeilingAmount = initialAccountSize * (aiHardDailyCeilingPct / 100);
+  const rollingFiveDayLossCapPct = adaptiveConfig.rollingFiveDayLossCapPct;
+  const rollingFiveDayLossCapAmount = initialAccountSize * (rollingFiveDayLossCapPct / 100);
+  const rollingFiveDayLossPct = initialAccountSize > 0 ? (rolling.rollingFiveDayLoss / initialAccountSize) * 100 : 100;
+  const rollingFiveDayPaused = rolling.rollingFiveDayLoss >= rollingFiveDayLossCapAmount - EPSILON;
+
+  // 7% overall drawdown account-wide safety pause (capped below firm max DD)
+  const effectiveSafetyPausePct = Math.min(adaptiveConfig.overallDrawdownPausePct, maxOverallDrawdownPct);
+  const overallDrawdownPauseAmount = initialAccountSize * (effectiveSafetyPausePct / 100);
+  const currentOverallDrawdownPct = initialAccountSize > 0 ? (exposure.currentOverallDrawdown / initialAccountSize) * 100 : 100;
+
+  let storedAuthorizedDdPct =
+    existingRiskRow?.drawdown_pause_authorized_dd_pct != null && Number.isFinite(Number(existingRiskRow.drawdown_pause_authorized_dd_pct))
+      ? Number(existingRiskRow.drawdown_pause_authorized_dd_pct)
+      : null;
+
+  // If account recovered back below the 7% threshold, clear the prior override so 7% pauses anew in the future
+  if (storedAuthorizedDdPct !== null && currentOverallDrawdownPct < effectiveSafetyPausePct - EPSILON) {
+    storedAuthorizedDdPct = null;
+  }
+
+  const drawdownRecoverySurvivalForced =
+    storedAuthorizedDdPct !== null &&
+    currentOverallDrawdownPct >= effectiveSafetyPausePct - EPSILON &&
+    currentOverallDrawdownPct < storedAuthorizedDdPct + 0.5 - EPSILON;
+
+  const drawdownSafetyPausedNow =
+    !permanentDrawdownLocked &&
+    currentOverallDrawdownPct >= effectiveSafetyPausePct - EPSILON &&
+    (storedAuthorizedDdPct === null || currentOverallDrawdownPct >= storedAuthorizedDdPct + 0.5 - EPSILON);
+
+  const drawdownSafetyPaused =
+    !permanentDrawdownLocked &&
+    (drawdownSafetyPausedNow ||
+      (Boolean(existingRiskRow?.drawdown_safety_paused) &&
+        currentOverallDrawdownPct >= effectiveSafetyPausePct - EPSILON &&
+        storedAuthorizedDdPct === null));
+
+  const drawdownSafetyPauseReason = drawdownSafetyPaused
+    ? (existingRiskRow?.drawdown_safety_pause_reason && !drawdownSafetyPausedNow
+        ? existingRiskRow.drawdown_safety_pause_reason
+        : `Account-wide safety pause triggered at ${currentOverallDrawdownPct.toFixed(2)}% overall ${drawdownType} ${drawdownBasis} drawdown (pause threshold ${effectiveSafetyPausePct.toFixed(2)}%, firm max ${maxOverallDrawdownPct.toFixed(2)}%). Recovery authorization required before opening new trades. Existing positions are NOT auto-liquidated.`)
+    : null;
+  const drawdownSafetyPausedAt = drawdownSafetyPaused
+    ? (existingRiskRow?.drawdown_safety_paused_at || now.toISOString())
+    : null;
+
+  // Account-wide consecutive losses pause (3 losses across ALL watchers on this account)
+  const effectiveAccountConsecutiveLosses = Math.max(
+    rolling.accountConsecutiveLosses,
+    0
+  );
+  const storedAcctStreakPaused = Boolean(existingRiskRow?.account_streak_paused);
+  const accountStreakPaused =
+    storedAcctStreakPaused ||
+    effectiveAccountConsecutiveLosses >= adaptiveConfig.accountConsecutiveLossPauseThreshold;
+  const accountStreakPauseReason = accountStreakPaused
+    ? (existingRiskRow?.account_streak_pause_reason && storedAcctStreakPaused
+        ? existingRiskRow.account_streak_pause_reason
+        : `Account-wide pause: ${effectiveAccountConsecutiveLosses}/${adaptiveConfig.accountConsecutiveLossPauseThreshold} consecutive losses across account watchers. Explicit recovery authorization required to resume.`)
+    : null;
+  const accountStreakPausedAt = accountStreakPaused
+    ? (existingRiskRow?.account_streak_paused_at || now.toISOString())
+    : null;
 
   return {
     ok: true as const,
@@ -1217,6 +1774,27 @@ async function loadPropFirmEvaluationInputs(params: {
     maxOverallDrawdownAmount,
     dailyLossLimitAmount,
     hardDailyLimitPct,
+    aiHardDailyCeilingPct,
+    aiHardDailyCeilingAmount,
+    rollingFiveDayLossCapPct,
+    rollingFiveDayLossCapAmount,
+    rollingFiveDayLossPct,
+    rollingFiveDayPaused,
+    effectiveSafetyPausePct,
+    overallDrawdownPauseAmount,
+    currentOverallDrawdownPct,
+    storedAuthorizedDdPct,
+    drawdownRecoverySurvivalForced,
+    drawdownSafetyPaused,
+    drawdownSafetyPauseReason,
+    drawdownSafetyPausedAt,
+    accountConsecutiveLosses: effectiveAccountConsecutiveLosses,
+    accountStreakPaused,
+    accountStreakPauseReason,
+    accountStreakPausedAt,
+    rolling,
+    dailyStartBalance,
+    dailyStartEquity,
     perTradeRiskLimit,
     highWatermarkBalance,
     highWatermarkEquity,
@@ -1252,31 +1830,70 @@ function buildSnapshotFromLoaded(params: {
   dataSource: 'supabase' | 'memory_fallback';
 }): PropFirmAccountRiskSnapshot {
   const { loaded } = params;
-  const { exposure } = loaded;
+  const { exposure, rolling } = loaded;
   const reserved = Math.max(0, params.reservedRiskAmount);
 
   const remainingDailyAllowance = Math.max(
     0,
     loaded.dailyLossLimitAmount - exposure.actualDailyLoss - exposure.additionalDailyOpenExposure - reserved
   );
+  const remainingAiDailyCeiling = Math.max(
+    0,
+    loaded.aiHardDailyCeilingAmount - exposure.actualDailyLoss - exposure.additionalDailyOpenExposure - reserved
+  );
   const remainingOverallDrawdown = Math.max(
     0,
     loaded.maxOverallDrawdownAmount - exposure.currentOverallDrawdown - exposure.additionalOverallOpenExposure - reserved
   );
+  const safetyCapAmount =
+    loaded.drawdownRecoverySurvivalForced && loaded.storedAuthorizedDdPct !== null
+      ? Math.min(
+          loaded.maxOverallDrawdownAmount,
+          loaded.initialAccountSize * ((loaded.storedAuthorizedDdPct + 0.5) / 100)
+        )
+      : loaded.overallDrawdownPauseAmount;
+  const remainingDrawdownSafetyBuffer = Math.max(
+    0,
+    safetyCapAmount - exposure.currentOverallDrawdown - exposure.additionalOverallOpenExposure - reserved
+  );
+  const remainingRollingFiveDayAllowance = Math.max(
+    0,
+    loaded.rollingFiveDayLossCapAmount - rolling.rollingFiveDayLoss - rolling.additionalRollingOpenExposure - reserved
+  );
 
-  const adaptiveDailyRiskBudget = loaded.initialAccountSize * (params.targetBudgetPct / 100);
+  const effectiveCeilingPct = Math.min(loaded.hardDailyLimitPct, loaded.aiHardDailyCeilingPct);
+  const cappedTargetBudgetPct = Math.min(params.targetBudgetPct, effectiveCeilingPct);
+  const adaptiveDailyRiskBudget = loaded.initialAccountSize * (cappedTargetBudgetPct / 100);
   const dailyRealizedLoss = loaded.dailyRealizedPnl < 0 ? Math.abs(loaded.dailyRealizedPnl) : 0;
-  const usedAdaptiveRiskBudget = dailyRealizedLoss + exposure.openWorstCaseSlRisk + reserved;
+  const usedAdaptiveRiskBudget =
+    Math.max(dailyRealizedLoss, exposure.actualDailyLoss) +
+    Math.max(exposure.additionalDailyOpenExposure, 0) +
+    reserved;
   const remainingAdaptiveBudget = Math.max(0, adaptiveDailyRiskBudget - usedAdaptiveRiskBudget);
 
-  const permittedTradeRiskDollar = loaded.permanentDrawdownLocked || params.dailyLossLocked || params.nominalMode === 'PAUSED'
+  const aiDailyCeilingLocked = exposure.actualDailyLoss >= loaded.aiHardDailyCeilingAmount - EPSILON;
+
+  const accountWidePaused =
+    loaded.permanentDrawdownLocked ||
+    loaded.drawdownSafetyPaused ||
+    loaded.accountStreakPaused ||
+    rolling.cooldownActive ||
+    loaded.rollingFiveDayPaused ||
+    params.dailyLossLocked ||
+    aiDailyCeilingLocked ||
+    params.nominalMode === 'PAUSED';
+
+  const permittedTradeRiskDollar = accountWidePaused
     ? 0
     : Math.max(
         0,
         Math.min(
           loaded.perTradeRiskLimit,
           remainingDailyAllowance,
+          remainingAiDailyCeiling,
           remainingOverallDrawdown,
+          remainingDrawdownSafetyBuffer,
+          remainingRollingFiveDayAllowance,
           remainingAdaptiveBudget
         )
       );
@@ -1289,21 +1906,39 @@ function buildSnapshotFromLoaded(params: {
   if (loaded.permanentDrawdownLocked) {
     currentRiskMode = 'PAUSED';
     riskModeReason = loaded.permanentLockReason || 'Permanent overall drawdown breach lock active.';
+  } else if (loaded.drawdownSafetyPaused) {
+    currentRiskMode = 'PAUSED';
+    riskModeReason = loaded.drawdownSafetyPauseReason || 'Account-wide safety drawdown pause active.';
+  } else if (loaded.accountStreakPaused) {
+    currentRiskMode = 'PAUSED';
+    riskModeReason = loaded.accountStreakPauseReason || 'Account-wide consecutive loss pause active.';
+  } else if (rolling.cooldownActive) {
+    currentRiskMode = 'PAUSED';
+    riskModeReason = `Account-wide 24-hour cooldown active after ${loaded.adaptiveConfig.consecutiveRedDaysCooldownThreshold} consecutive red days (resumes after ${rolling.cooldownUntil || 'cooldown expiry'}).`;
+  } else if (loaded.rollingFiveDayPaused || remainingRollingFiveDayAllowance <= EPSILON) {
+    currentRiskMode = 'PAUSED';
+    riskModeReason = `Account-wide pause: rolling 5-trading-day loss cap ($${loaded.rollingFiveDayLossCapAmount.toFixed(2)} / ${loaded.rollingFiveDayLossCapPct.toFixed(2)}%) reached.`;
   } else if (params.dailyLossLocked || remainingDailyAllowance <= EPSILON) {
     currentRiskMode = 'PAUSED';
-    riskModeReason = 'Trading paused: remaining daily loss allowance exhausted.';
+    riskModeReason = 'Trading paused: remaining firm daily loss allowance exhausted.';
+  } else if (aiDailyCeilingLocked || remainingAiDailyCeiling <= EPSILON) {
+    currentRiskMode = 'PAUSED';
+    riskModeReason = `Trading paused: hard AI daily loss ceiling ($${loaded.aiHardDailyCeilingAmount.toFixed(2)} / ${loaded.aiHardDailyCeilingPct.toFixed(2)}%) reached.`;
   } else if (remainingOverallDrawdown <= EPSILON) {
     currentRiskMode = 'PAUSED';
     riskModeReason = 'Trading paused: remaining overall drawdown protection reached.';
+  } else if (remainingDrawdownSafetyBuffer <= EPSILON) {
+    currentRiskMode = 'PAUSED';
+    riskModeReason = `Account-wide pause: ${loaded.effectiveSafetyPausePct.toFixed(2)}% overall drawdown safety buffer exhausted.`;
   } else if (currentRiskMode !== 'PAUSED' && remainingAdaptiveBudget <= EPSILON) {
     currentRiskMode = 'PAUSED';
-    riskModeReason = `Daily adaptive AI budget ($${adaptiveDailyRiskBudget.toFixed(2)}) fully utilized; trading paused until next session reset while staying below hard daily ceiling ($${loaded.dailyLossLimitAmount.toFixed(2)}).`;
+    riskModeReason = `Daily adaptive AI budget ($${adaptiveDailyRiskBudget.toFixed(2)}) fully utilized; trading paused until next session reset while staying below hard AI daily ceiling ($${loaded.aiHardDailyCeilingAmount.toFixed(2)}) and firm ceiling ($${loaded.dailyLossLimitAmount.toFixed(2)}).`;
   } else if (
     currentRiskMode === 'NORMAL' &&
     permittedTradeRiskDollar < adaptiveDailyRiskBudget - EPSILON
   ) {
     currentRiskMode = 'REDUCED';
-    riskModeReason = `Permitted trade risk reduced to $${permittedTradeRiskDollar.toFixed(2)} due to remaining ${remainingOverallDrawdown < remainingDailyAllowance ? 'overall drawdown / prior usage' : 'daily / adaptive'} headroom.`;
+    riskModeReason = `Permitted trade risk reduced to $${permittedTradeRiskDollar.toFixed(2)} due to remaining ${remainingRollingFiveDayAllowance < remainingDrawdownSafetyBuffer && remainingRollingFiveDayAllowance < remainingDailyAllowance ? 'rolling 5-day' : (remainingDrawdownSafetyBuffer < remainingDailyAllowance ? 'overall drawdown safety' : 'daily / adaptive')} headroom.`;
   }
 
   return {
@@ -1322,10 +1957,27 @@ function buildSnapshotFromLoaded(params: {
     actualDailyLoss: Number(exposure.actualDailyLoss.toFixed(2)),
     remainingDailyAllowance: Number(remainingDailyAllowance.toFixed(2)),
     dailyRealizedPnl: Number(loaded.dailyRealizedPnl.toFixed(2)),
+    dailyStartBalance: Number(loaded.dailyStartBalance.toFixed(2)),
+    dailyStartEquity: Number(loaded.dailyStartEquity.toFixed(2)),
+    aiHardDailyCeilingPct: Number(loaded.aiHardDailyCeilingPct.toFixed(4)),
+    aiHardDailyCeilingAmount: Number(loaded.aiHardDailyCeilingAmount.toFixed(2)),
+    remainingAiDailyCeiling: Number(remainingAiDailyCeiling.toFixed(2)),
     adaptiveDailyRiskBudget: Number(adaptiveDailyRiskBudget.toFixed(2)),
-    adaptiveBudgetPct: Number(params.targetBudgetPct.toFixed(4)),
+    adaptiveBudgetPct: Number(cappedTargetBudgetPct.toFixed(4)),
     usedAdaptiveRiskBudget: Number(usedAdaptiveRiskBudget.toFixed(2)),
     remainingAdaptiveBudget: Number(remainingAdaptiveBudget.toFixed(2)),
+    rollingFiveDayLossCapPct: Number(loaded.rollingFiveDayLossCapPct.toFixed(4)),
+    rollingFiveDayLossCapAmount: Number(loaded.rollingFiveDayLossCapAmount.toFixed(2)),
+    rollingFiveDayPnl: Number(rolling.rollingFiveDayPnl.toFixed(2)),
+    rollingFiveDayLoss: Number(rolling.rollingFiveDayLoss.toFixed(2)),
+    remainingRollingFiveDayAllowance: Number(remainingRollingFiveDayAllowance.toFixed(2)),
+    rollingFiveDayPaused: loaded.rollingFiveDayPaused,
+    dailyPnlHistory: rolling.dailyPnlHistory,
+    overallDrawdownPausePct: Number(loaded.effectiveSafetyPausePct.toFixed(4)),
+    overallDrawdownPauseAmount: Number(loaded.overallDrawdownPauseAmount.toFixed(2)),
+    remainingDrawdownSafetyBuffer: Number(remainingDrawdownSafetyBuffer.toFixed(2)),
+    drawdownSafetyPaused: loaded.drawdownSafetyPaused,
+    drawdownSafetyPauseReason: loaded.drawdownSafetyPauseReason,
     maximumOverallDrawdown: Number(loaded.maxOverallDrawdownAmount.toFixed(2)),
     currentOverallDrawdown: Number(exposure.currentOverallDrawdown.toFixed(2)),
     remainingOverallDrawdown: Number(remainingOverallDrawdown.toFixed(2)),
@@ -1345,6 +1997,15 @@ function buildSnapshotFromLoaded(params: {
     permanentLockReason: loaded.permanentLockReason,
     permanentLockedAt: loaded.permanentLockedAt,
     dailyLossLocked: params.dailyLossLocked || exposure.actualDailyLoss >= loaded.dailyLossLimitAmount - EPSILON,
+    accountConsecutiveLosses: loaded.accountConsecutiveLosses,
+    accountConsecutiveLossThreshold: loaded.adaptiveConfig.accountConsecutiveLossPauseThreshold,
+    accountStreakPaused: loaded.accountStreakPaused,
+    accountStreakPauseReason: loaded.accountStreakPauseReason,
+    consecutiveRedDays: rolling.consecutiveRedDays,
+    cooldownUntil: rolling.cooldownUntil,
+    cooldownActive: rolling.cooldownActive,
+    recoveryAuthorizedAt: loaded.existingRiskRow?.recovery_authorized_at || null,
+    recoveryAuthorizedBy: loaded.existingRiskRow?.recovery_authorized_by || null,
     tradingDayKey: loaded.tradingDayKey,
     resetBoundaryUtc: loaded.resetBoundaryUtc.toISOString(),
     nextResetBoundaryUtc: loaded.nextResetBoundaryUtc.toISOString(),
@@ -1359,11 +2020,78 @@ function buildSnapshotFromLoaded(params: {
   };
 }
 
+function buildPersistRowFromLoaded(params: {
+  userId: string;
+  loaded: Extract<Awaited<ReturnType<typeof loadPropFirmEvaluationInputs>>, { ok: true }>;
+  snapshot: PropFirmAccountRiskSnapshot;
+  effectiveReserved: number;
+  reservationExpiresAt: string | null;
+}): PersistedAccountRiskRow {
+  const { loaded, snapshot } = params;
+  return {
+    user_id: params.userId,
+    initial_account_size: loaded.initialAccountSize,
+    drawdown_type: loaded.drawdownType,
+    drawdown_calculation_basis: loaded.drawdownBasis,
+    max_overall_drawdown_pct: loaded.maxOverallDrawdownPct,
+    max_overall_drawdown_amount: loaded.maxOverallDrawdownAmount,
+    current_overall_drawdown: snapshot.currentOverallDrawdown,
+    remaining_overall_drawdown: snapshot.remainingOverallDrawdown,
+    high_watermark_balance: loaded.highWatermarkBalance,
+    high_watermark_equity: loaded.highWatermarkEquity,
+    cumulative_realized_pnl: loaded.cumulativeRealizedPnl,
+    permanent_drawdown_locked: loaded.permanentDrawdownLocked,
+    permanent_lock_reason: loaded.permanentLockReason,
+    permanent_locked_at: loaded.permanentLockedAt,
+    trading_day_key: loaded.tradingDayKey,
+    reset_boundary_utc: loaded.resetBoundaryUtc.toISOString(),
+    next_reset_boundary_utc: loaded.nextResetBoundaryUtc.toISOString(),
+    daily_loss_limit_amount: loaded.dailyLossLimitAmount,
+    actual_daily_loss: snapshot.actualDailyLoss,
+    remaining_daily_allowance: snapshot.remainingDailyAllowance,
+    adaptive_budget_pct_today: snapshot.adaptiveBudgetPct,
+    adaptive_budget_amount_today: snapshot.adaptiveDailyRiskBudget,
+    used_adaptive_risk_today: snapshot.usedAdaptiveRiskBudget,
+    remaining_adaptive_budget: snapshot.remainingAdaptiveBudget,
+    open_worst_case_exposure: snapshot.openWorstCaseExposure,
+    reserved_risk_amount: params.effectiveReserved,
+    reservation_expires_at: params.reservationExpiresAt,
+    risk_mode: snapshot.currentRiskMode,
+    risk_mode_reason: snapshot.riskModeReason,
+    last_daily_reset_at: loaded.dayRolledOver ? loaded.now.toISOString() : (loaded.existingRiskRow?.last_daily_reset_at || loaded.now.toISOString()),
+    version: loaded.existingRiskRow?.version ?? 0,
+    updated_at: loaded.now.toISOString(),
+    daily_start_balance: loaded.dailyStartBalance,
+    daily_start_equity: loaded.dailyStartEquity,
+    rolling_five_day_pnl: loaded.rolling.rollingFiveDayPnl,
+    rolling_five_day_loss: loaded.rolling.rollingFiveDayLoss,
+    daily_pnl_history: loaded.rolling.dailyPnlHistory,
+    account_consecutive_losses: loaded.accountConsecutiveLosses,
+    account_streak_paused: loaded.accountStreakPaused,
+    account_streak_pause_reason: loaded.accountStreakPauseReason,
+    account_streak_paused_at: loaded.accountStreakPausedAt,
+    consecutive_red_days: loaded.rolling.consecutiveRedDays,
+    cooldown_until: loaded.rolling.cooldownUntil,
+    drawdown_safety_paused: loaded.drawdownSafetyPaused,
+    drawdown_safety_pause_reason: loaded.drawdownSafetyPauseReason,
+    drawdown_safety_paused_at: loaded.drawdownSafetyPausedAt,
+    drawdown_pause_authorized_dd_pct: loaded.storedAuthorizedDdPct,
+    account_recovery_reset_at: loaded.existingRiskRow?.account_recovery_reset_at || null,
+    recovery_authorized_at: loaded.existingRiskRow?.recovery_authorized_at || null,
+    recovery_authorized_by: loaded.existingRiskRow?.recovery_authorized_by || null,
+    recovery_authorization_note: loaded.existingRiskRow?.recovery_authorization_note || null
+  };
+}
+
 /**
  * Authoritative account-wide Prop Firm risk allocator & gate.
  * Coordinates atomically across all watchers of a user account, enforces
- * overall drawdown (STATIC/TRAILING), daily loss ceiling, adaptive daily budgets,
+ * all four protection layers (1.5% hard AI daily ceiling, tiered 1.0%/0.5%/0.25% budgets,
+ * 3.5% rolling 5-day cap, 7% drawdown safety pause, 3-loss account pause,
+ * 24h red-day cooldown), firm drawdown rules (STATIC/TRAILING, BALANCE/EQUITY),
  * and per-watcher consecutive-loss circuit breakers.
+ *
+ * Pauses block new risk-increasing trades ONLY — existing positions are never auto-liquidated here.
  */
 export async function authorizePropFirmTradeRisk(
   params: PropFirmRiskAuthorizationParams
@@ -1422,9 +2150,11 @@ export async function authorizePropFirmTradeRisk(
     }
 
     const dailyLossLocked = loaded.exposure.actualDailyLoss >= loaded.dailyLossLimitAmount - EPSILON;
+    const aiDailyCeilingLocked = loaded.exposure.actualDailyLoss >= loaded.aiHardDailyCeilingAmount - EPSILON;
     const yesterdayClosedNegative = hadPriorLossesOnLastActiveDay(loaded.trades, loaded.resetMs);
 
-    // Check if circuit breaker is paused and whether BOTH fresh valid setup AND healthy risk reassessment allow resume
+    // Check if per-watcher circuit breaker is paused and whether BOTH fresh valid setup AND healthy risk reassessment allow resume
+    // (Account-wide pauses like 7% DD, 3-loss account streak, 24h cooldown, or 5-day cap can NEVER be bypassed here.)
     let effectiveCircuitPaused = Boolean(circuitState?.paused);
     let resumedCircuitThisScan = false;
     if (effectiveCircuitPaused && circuitState) {
@@ -1435,9 +2165,15 @@ export async function authorizePropFirmTradeRisk(
         !(typeof params.marketQuality?.qualityScore === 'number' && params.marketQuality.qualityScore < 75);
       const riskAllows =
         !loaded.permanentDrawdownLocked &&
+        !loaded.drawdownSafetyPaused &&
+        !loaded.accountStreakPaused &&
+        !loaded.rolling.cooldownActive &&
+        !loaded.rollingFiveDayPaused &&
         !dailyLossLocked &&
+        !aiDailyCeilingLocked &&
         loaded.maxOverallDrawdownAmount - loaded.exposure.currentOverallDrawdown - loaded.exposure.additionalOverallOpenExposure - effectiveReserved > EPSILON &&
-        loaded.dailyLossLimitAmount - loaded.exposure.actualDailyLoss - loaded.exposure.additionalDailyOpenExposure - effectiveReserved > EPSILON;
+        loaded.dailyLossLimitAmount - loaded.exposure.actualDailyLoss - loaded.exposure.additionalDailyOpenExposure - effectiveReserved > EPSILON &&
+        loaded.aiHardDailyCeilingAmount - loaded.exposure.actualDailyLoss - loaded.exposure.additionalDailyOpenExposure - effectiveReserved > EPSILON;
 
       if (hasFreshValidSetup && marketAllows && riskAllows) {
         effectiveCircuitPaused = false;
@@ -1448,14 +2184,27 @@ export async function authorizePropFirmTradeRisk(
     const budgetSelection = resolveAdaptiveBudgetSelection({
       adaptiveConfig: loaded.adaptiveConfig,
       hardDailyLimitPct: loaded.hardDailyLimitPct,
+      aiHardDailyCeilingPct: loaded.aiHardDailyCeilingPct,
       dailyLossToday: loaded.exposure.actualDailyLoss,
       dailyLossLimitAmount: loaded.dailyLossLimitAmount,
       currentOverallDrawdown: loaded.exposure.currentOverallDrawdown,
+      currentOverallDrawdownPct: loaded.currentOverallDrawdownPct,
       maxOverallDrawdownAmount: loaded.maxOverallDrawdownAmount,
+      rollingFiveDayLossPct: loaded.rollingFiveDayLossPct,
+      rollingFiveDayLossCapPct: loaded.rollingFiveDayLossCapPct,
       consecutiveLosses: circuitState?.consecutive_losses ?? 0,
+      accountConsecutiveLosses: loaded.accountConsecutiveLosses,
       circuitPaused: effectiveCircuitPaused,
+      accountStreakPaused: loaded.accountStreakPaused,
+      cooldownActive: loaded.rolling.cooldownActive,
+      cooldownUntil: loaded.rolling.cooldownUntil,
+      rollingFiveDayPaused: loaded.rollingFiveDayPaused,
+      drawdownSafetyPaused: loaded.drawdownSafetyPaused,
+      drawdownSafetyPauseReason: loaded.drawdownSafetyPauseReason,
+      drawdownRecoverySurvivalForced: loaded.drawdownRecoverySurvivalForced,
       permanentDrawdownLocked: loaded.permanentDrawdownLocked,
       dailyLossLocked,
+      aiDailyCeilingLocked,
       yesterdayClosedNegative,
       marketQuality: params.marketQuality
     });
@@ -1473,44 +2222,18 @@ export async function authorizePropFirmTradeRisk(
       dataSource: loaded.accountTableMissing ? 'memory_fallback' : 'supabase'
     });
 
-    // Persist HWM / permanent overall drawdown lock / daily reset transition atomically
     const proposedRisk = Number.isFinite(params.proposedTradeRisk) ? Math.max(0, Number(params.proposedTradeRisk)) : 0;
 
-    // Persist state before checking trade rejection so permanent locks and rollovers survive
-    const basePersistRow: PersistedAccountRiskRow = {
-      user_id: params.userId,
-      initial_account_size: loaded.initialAccountSize,
-      drawdown_type: loaded.drawdownType,
-      drawdown_calculation_basis: loaded.drawdownBasis,
-      max_overall_drawdown_pct: loaded.maxOverallDrawdownPct,
-      max_overall_drawdown_amount: loaded.maxOverallDrawdownAmount,
-      current_overall_drawdown: snapshot.currentOverallDrawdown,
-      remaining_overall_drawdown: snapshot.remainingOverallDrawdown,
-      high_watermark_balance: loaded.highWatermarkBalance,
-      high_watermark_equity: loaded.highWatermarkEquity,
-      cumulative_realized_pnl: loaded.cumulativeRealizedPnl,
-      permanent_drawdown_locked: loaded.permanentDrawdownLocked,
-      permanent_lock_reason: loaded.permanentLockReason,
-      permanent_locked_at: loaded.permanentLockedAt,
-      trading_day_key: loaded.tradingDayKey,
-      reset_boundary_utc: loaded.resetBoundaryUtc.toISOString(),
-      next_reset_boundary_utc: loaded.nextResetBoundaryUtc.toISOString(),
-      daily_loss_limit_amount: loaded.dailyLossLimitAmount,
-      actual_daily_loss: snapshot.actualDailyLoss,
-      remaining_daily_allowance: snapshot.remainingDailyAllowance,
-      adaptive_budget_pct_today: snapshot.adaptiveBudgetPct,
-      adaptive_budget_amount_today: snapshot.adaptiveDailyRiskBudget,
-      used_adaptive_risk_today: snapshot.usedAdaptiveRiskBudget,
-      remaining_adaptive_budget: snapshot.remainingAdaptiveBudget,
-      open_worst_case_exposure: snapshot.openWorstCaseExposure,
-      reserved_risk_amount: effectiveReserved,
-      reservation_expires_at: effectiveReserved > 0 ? (loaded.existingRiskRow?.reservation_expires_at || new Date(nowMs + DEFAULT_RESERVATION_TTL_MS).toISOString()) : null,
-      risk_mode: snapshot.currentRiskMode,
-      risk_mode_reason: snapshot.riskModeReason,
-      last_daily_reset_at: loaded.dayRolledOver ? loaded.now.toISOString() : (loaded.existingRiskRow?.last_daily_reset_at || loaded.now.toISOString()),
-      version: loaded.existingRiskRow?.version ?? 0,
-      updated_at: loaded.now.toISOString()
-    };
+    // Persist state before checking trade rejection so permanent locks, safety pauses, cooldowns, baselines, and rollovers survive restarts
+    const basePersistRow = buildPersistRowFromLoaded({
+      userId: params.userId,
+      loaded,
+      snapshot,
+      effectiveReserved,
+      reservationExpiresAt: effectiveReserved > 0
+        ? (loaded.existingRiskRow?.reservation_expires_at || new Date(nowMs + DEFAULT_RESERVATION_TTL_MS).toISOString())
+        : null
+    });
 
     const syncRes = await persistAccountRiskRowCAS(
       params.supabase,
@@ -1553,7 +2276,7 @@ export async function authorizePropFirmTradeRisk(
       }
     }
 
-    // Evaluate blocking conditions
+    // Evaluate blocking conditions in strict precedence order
     if (loaded.permanentDrawdownLocked) {
       return {
         allowed: false,
@@ -1569,13 +2292,58 @@ export async function authorizePropFirmTradeRisk(
       };
     }
 
-    if (effectiveCircuitPaused) {
+    if (loaded.drawdownSafetyPaused) {
       return {
         allowed: false,
         evaluated: true,
-        reasonCode: 'CONSECUTIVE_LOSS_CIRCUIT_PAUSED',
-        reason: circuitState?.pause_reason || `Watcher paused after ${circuitState?.consecutive_losses ?? loaded.adaptiveConfig.consecutiveLossPauseThreshold} consecutive losses. Requires a fresh valid setup and passing risk reassessment.`,
-        blockCategory: 'CONSECUTIVE_LOSS_CIRCUIT_PAUSED',
+        reasonCode: 'OVERALL_DRAWDOWN_SAFETY_PAUSE',
+        reason: loaded.drawdownSafetyPauseReason || `Account-wide pause active at ${loaded.currentOverallDrawdownPct.toFixed(2)}% overall drawdown.`,
+        blockCategory: 'OVERALL_DRAWDOWN_SAFETY_PAUSE',
+        permittedTradeRiskDollar: 0,
+        permittedRiskPct: 0,
+        riskMode: 'PAUSED',
+        snapshot,
+        circuitState
+      };
+    }
+
+    if (loaded.accountStreakPaused) {
+      return {
+        allowed: false,
+        evaluated: true,
+        reasonCode: 'ACCOUNT_CONSECUTIVE_LOSS_PAUSE',
+        reason: loaded.accountStreakPauseReason || `Account-wide pause after ${loaded.accountConsecutiveLosses} consecutive losses.`,
+        blockCategory: 'ACCOUNT_CONSECUTIVE_LOSS_PAUSE',
+        permittedTradeRiskDollar: 0,
+        permittedRiskPct: 0,
+        riskMode: 'PAUSED',
+        snapshot,
+        circuitState
+      };
+    }
+
+    if (loaded.rolling.cooldownActive) {
+      return {
+        allowed: false,
+        evaluated: true,
+        reasonCode: 'CONSECUTIVE_RED_DAY_COOLDOWN',
+        reason: `Account-wide 24-hour cooldown active after ${loaded.adaptiveConfig.consecutiveRedDaysCooldownThreshold} consecutive red days (resumes after ${loaded.rolling.cooldownUntil}).`,
+        blockCategory: 'CONSECUTIVE_RED_DAY_COOLDOWN',
+        permittedTradeRiskDollar: 0,
+        permittedRiskPct: 0,
+        riskMode: 'PAUSED',
+        snapshot,
+        circuitState
+      };
+    }
+
+    if (loaded.rollingFiveDayPaused) {
+      return {
+        allowed: false,
+        evaluated: true,
+        reasonCode: 'ROLLING_FIVE_DAY_LOSS_CAP_REACHED',
+        reason: `Account-wide pause: rolling 5-trading-day loss ($${loaded.rolling.rollingFiveDayLoss.toFixed(2)}) reached cap ($${loaded.rollingFiveDayLossCapAmount.toFixed(2)} / ${loaded.rollingFiveDayLossCapPct.toFixed(2)}%).`,
+        blockCategory: 'ROLLING_FIVE_DAY_LIMIT',
         permittedTradeRiskDollar: 0,
         permittedRiskPct: 0,
         riskMode: 'PAUSED',
@@ -1599,19 +2367,55 @@ export async function authorizePropFirmTradeRisk(
       };
     }
 
+    if (aiDailyCeilingLocked) {
+      return {
+        allowed: false,
+        evaluated: true,
+        reasonCode: 'AI_DAILY_CEILING_REACHED',
+        reason: `Hard AI daily loss ceiling ($${loaded.aiHardDailyCeilingAmount.toFixed(2)} / ${loaded.aiHardDailyCeilingPct.toFixed(2)}%) reached.`,
+        blockCategory: 'AI_DAILY_CEILING_LIMIT',
+        permittedTradeRiskDollar: 0,
+        permittedRiskPct: 0,
+        riskMode: 'PAUSED',
+        snapshot,
+        circuitState
+      };
+    }
+
+    if (effectiveCircuitPaused) {
+      return {
+        allowed: false,
+        evaluated: true,
+        reasonCode: 'CONSECUTIVE_LOSS_CIRCUIT_PAUSED',
+        reason: circuitState?.pause_reason || `Watcher paused after ${circuitState?.consecutive_losses ?? loaded.adaptiveConfig.consecutiveLossPauseThreshold} consecutive losses. Requires a fresh valid setup and passing risk reassessment.`,
+        blockCategory: 'CONSECUTIVE_LOSS_CIRCUIT_PAUSED',
+        permittedTradeRiskDollar: 0,
+        permittedRiskPct: 0,
+        riskMode: 'PAUSED',
+        snapshot,
+        circuitState
+      };
+    }
+
     if (snapshot.permittedTradeRiskDollar <= EPSILON) {
-      const zeroCode =
-        snapshot.remainingOverallDrawdown <= EPSILON
-          ? 'OVERALL_DRAWDOWN_HEADROOM_EXHAUSTED'
-          : snapshot.remainingDailyAllowance <= EPSILON
-          ? 'DAILY_LOSS_ALLOWANCE_EXHAUSTED'
-          : 'ADAPTIVE_DAILY_BUDGET_EXHAUSTED';
-      const zeroCat =
-        snapshot.remainingOverallDrawdown <= EPSILON
-          ? 'MAX_DRAWDOWN_LIMIT'
-          : snapshot.remainingDailyAllowance <= EPSILON
-          ? 'DAILY_DRAWDOWN_LIMIT'
-          : 'ADAPTIVE_DAILY_BUDGET_LIMIT';
+      let zeroCode = 'ADAPTIVE_DAILY_BUDGET_EXHAUSTED';
+      let zeroCat: PropFirmRiskAuthorizationResult['blockCategory'] = 'ADAPTIVE_DAILY_BUDGET_LIMIT';
+      if (snapshot.remainingOverallDrawdown <= EPSILON) {
+        zeroCode = 'OVERALL_DRAWDOWN_HEADROOM_EXHAUSTED';
+        zeroCat = 'MAX_DRAWDOWN_LIMIT';
+      } else if (snapshot.remainingDrawdownSafetyBuffer <= EPSILON) {
+        zeroCode = 'OVERALL_DRAWDOWN_SAFETY_BUFFER_EXHAUSTED';
+        zeroCat = 'OVERALL_DRAWDOWN_SAFETY_PAUSE';
+      } else if (snapshot.remainingRollingFiveDayAllowance <= EPSILON) {
+        zeroCode = 'ROLLING_FIVE_DAY_ALLOWANCE_EXHAUSTED';
+        zeroCat = 'ROLLING_FIVE_DAY_LIMIT';
+      } else if (snapshot.remainingDailyAllowance <= EPSILON) {
+        zeroCode = 'DAILY_LOSS_ALLOWANCE_EXHAUSTED';
+        zeroCat = 'DAILY_DRAWDOWN_LIMIT';
+      } else if (snapshot.remainingAiDailyCeiling <= EPSILON) {
+        zeroCode = 'AI_DAILY_CEILING_EXHAUSTED';
+        zeroCat = 'AI_DAILY_CEILING_LIMIT';
+      }
       return {
         allowed: false,
         evaluated: true,
@@ -1627,20 +2431,32 @@ export async function authorizePropFirmTradeRisk(
     }
 
     if (proposedRisk > snapshot.permittedTradeRiskDollar + EPSILON) {
-      // Determine specific limiting ceiling
       let reasonCode = 'ADAPTIVE_DAILY_BUDGET_EXCEEDED';
       let blockCategory: PropFirmRiskAuthorizationResult['blockCategory'] = 'ADAPTIVE_DAILY_BUDGET_LIMIT';
       let reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds remaining adaptive daily AI budget ($${snapshot.remainingAdaptiveBudget.toFixed(2)} of $${snapshot.adaptiveDailyRiskBudget.toFixed(2)}).`;
 
-      if (proposedRisk > snapshot.remainingOverallDrawdown + EPSILON && snapshot.remainingOverallDrawdown <= snapshot.remainingDailyAllowance + EPSILON && snapshot.remainingOverallDrawdown <= snapshot.remainingAdaptiveBudget + EPSILON) {
+      const minCap = snapshot.permittedTradeRiskDollar;
+      if (proposedRisk > snapshot.remainingOverallDrawdown + EPSILON && Math.abs(snapshot.remainingOverallDrawdown - minCap) <= EPSILON) {
         reasonCode = 'MAX_DRAWDOWN_HEADROOM_EXCEEDED';
         blockCategory = 'MAX_DRAWDOWN_LIMIT';
         reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) would breach remaining overall ${loaded.drawdownType} drawdown allowance ($${snapshot.remainingOverallDrawdown.toFixed(2)}).`;
-      } else if (proposedRisk > snapshot.remainingDailyAllowance + EPSILON && snapshot.remainingDailyAllowance <= snapshot.remainingAdaptiveBudget + EPSILON) {
+      } else if (proposedRisk > snapshot.remainingDrawdownSafetyBuffer + EPSILON && Math.abs(snapshot.remainingDrawdownSafetyBuffer - minCap) <= EPSILON) {
+        reasonCode = 'OVERALL_DRAWDOWN_SAFETY_BUFFER_EXCEEDED';
+        blockCategory = 'OVERALL_DRAWDOWN_SAFETY_PAUSE';
+        reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds remaining ${loaded.effectiveSafetyPausePct.toFixed(2)}% overall drawdown safety buffer ($${snapshot.remainingDrawdownSafetyBuffer.toFixed(2)}).`;
+      } else if (proposedRisk > snapshot.remainingRollingFiveDayAllowance + EPSILON && Math.abs(snapshot.remainingRollingFiveDayAllowance - minCap) <= EPSILON) {
+        reasonCode = 'ROLLING_FIVE_DAY_LIMIT_EXCEEDED';
+        blockCategory = 'ROLLING_FIVE_DAY_LIMIT';
+        reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds remaining rolling 5-trading-day allowance ($${snapshot.remainingRollingFiveDayAllowance.toFixed(2)} of $${snapshot.rollingFiveDayLossCapAmount.toFixed(2)}).`;
+      } else if (proposedRisk > snapshot.remainingDailyAllowance + EPSILON && Math.abs(snapshot.remainingDailyAllowance - minCap) <= EPSILON) {
         reasonCode = 'DAILY_LOSS_ALLOWANCE_EXCEEDED';
         blockCategory = 'DAILY_DRAWDOWN_LIMIT';
-        reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds remaining daily loss allowance ($${snapshot.remainingDailyAllowance.toFixed(2)}).`;
-      } else if (proposedRisk > loaded.perTradeRiskLimit + EPSILON && loaded.perTradeRiskLimit <= snapshot.permittedTradeRiskDollar + EPSILON) {
+        reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds remaining firm daily loss allowance ($${snapshot.remainingDailyAllowance.toFixed(2)}).`;
+      } else if (proposedRisk > snapshot.remainingAiDailyCeiling + EPSILON && Math.abs(snapshot.remainingAiDailyCeiling - minCap) <= EPSILON) {
+        reasonCode = 'AI_DAILY_CEILING_EXCEEDED';
+        blockCategory = 'AI_DAILY_CEILING_LIMIT';
+        reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds remaining hard AI daily ceiling ($${snapshot.remainingAiDailyCeiling.toFixed(2)} of $${snapshot.aiHardDailyCeilingAmount.toFixed(2)}).`;
+      } else if (proposedRisk > loaded.perTradeRiskLimit + EPSILON && Math.abs(loaded.perTradeRiskLimit - minCap) <= EPSILON) {
         reasonCode = 'RISK_PER_TRADE_EXCEEDED';
         blockCategory = 'RISK_PER_TRADE_LIMIT';
         reason = `Proposed trade risk ($${proposedRisk.toFixed(2)}) exceeds configured risk per trade ($${loaded.perTradeRiskLimit.toFixed(2)}).`;
@@ -1716,7 +2532,7 @@ export async function authorizePropFirmTradeRisk(
       });
     }
 
-    // If paused watcher passed both fresh valid setup & healthy risk reassessment, unpause into CAUTIOUS mode
+    // If paused watcher passed both fresh valid setup & healthy risk reassessment, unpause into CAUTIOUS/SURVIVAL mode
     if (resumedCircuitThisScan && circuitState) {
       const updatedCircuit: PropFirmWatcherCircuitState = {
         ...circuitState,
@@ -1747,6 +2563,7 @@ export async function authorizePropFirmTradeRisk(
 
 /**
  * Updates cumulative Prop Firm account drawdown, high watermarks, permanent lockouts,
+ * account-wide consecutive loss pause (3 losses), rolling 5-day history, 24h red-day cooldown,
  * and per-watcher consecutive-loss circuit breaker when a trade closes.
  */
 export async function recordPropFirmTradeClosure(params: {
@@ -1765,6 +2582,9 @@ export async function recordPropFirmTradeClosure(params: {
 }): Promise<{
   evaluated: boolean;
   permanentDrawdownLocked: boolean;
+  drawdownSafetyPaused: boolean;
+  accountStreakPaused: boolean;
+  accountConsecutiveLosses: number;
   circuitPaused: boolean;
   consecutiveLosses: number;
   snapshot: PropFirmAccountRiskSnapshot | null;
@@ -1774,6 +2594,9 @@ export async function recordPropFirmTradeClosure(params: {
     return {
       evaluated: false,
       permanentDrawdownLocked: false,
+      drawdownSafetyPaused: false,
+      accountStreakPaused: false,
+      accountConsecutiveLosses: 0,
       circuitPaused: false,
       consecutiveLosses: 0,
       snapshot: null
@@ -1789,6 +2612,7 @@ export async function recordPropFirmTradeClosure(params: {
     });
 
     const defaultThreshold = loaded.ok ? loaded.adaptiveConfig.consecutiveLossPauseThreshold : 2;
+    const acctThreshold = loaded.ok ? loaded.adaptiveConfig.accountConsecutiveLossPauseThreshold : 3;
     const { state: currentCircuit, tableMissing: circuitTableMissing } = await fetchWatcherCircuitState(
       params.supabase,
       params.userId,
@@ -1803,22 +2627,24 @@ export async function recordPropFirmTradeClosure(params: {
     let nextPausedAt = currentCircuit.paused_at || null;
     let reassessmentPassed = currentCircuit.reassessment_passed;
 
-    if (params.tradeId && currentCircuit.last_trade_id === params.tradeId) {
-      // Idempotent guard: already processed this trade closure
-    } else if (normOutcome === 'LOSS') {
-      nextLosses += 1;
-      reassessmentPassed = false;
-      if (nextLosses >= defaultThreshold) {
-        nextPaused = true;
-        nextPauseReason = `Paused by consecutive-loss circuit breaker (${nextLosses} consecutive losses >= threshold ${defaultThreshold}). Requires a fresh valid setup and passing risk reassessment.`;
-        nextPausedAt = params.closedAt || new Date().toISOString();
+    const isDuplicateClosure = Boolean(params.tradeId && currentCircuit.last_trade_id === params.tradeId);
+
+    if (!isDuplicateClosure) {
+      if (normOutcome === 'LOSS') {
+        nextLosses += 1;
+        reassessmentPassed = false;
+        if (nextLosses >= defaultThreshold) {
+          nextPaused = true;
+          nextPauseReason = `Paused by consecutive-loss circuit breaker (${nextLosses} consecutive losses >= threshold ${defaultThreshold}). Requires a fresh valid setup and passing risk reassessment.`;
+          nextPausedAt = params.closedAt || new Date().toISOString();
+        }
+      } else if (normOutcome === 'WIN' || normOutcome === 'BREAKEVEN') {
+        nextLosses = 0;
+        nextPaused = false;
+        nextPauseReason = null;
+        nextPausedAt = null;
+        reassessmentPassed = true;
       }
-    } else if (normOutcome === 'WIN' || normOutcome === 'BREAKEVEN') {
-      nextLosses = 0;
-      nextPaused = false;
-      nextPauseReason = null;
-      nextPausedAt = null;
-      reassessmentPassed = true;
     }
 
     const updatedCircuit: PropFirmWatcherCircuitState = {
@@ -1844,31 +2670,76 @@ export async function recordPropFirmTradeClosure(params: {
       return {
         evaluated: true,
         permanentDrawdownLocked: false,
+        drawdownSafetyPaused: false,
+        accountStreakPaused: false,
+        accountConsecutiveLosses: nextLosses,
         circuitPaused: nextPaused,
         consecutiveLosses: nextLosses,
         snapshot: null
       };
     }
 
+    // Track account-wide consecutive loss streak even if trade_learning hasn't yet received this trade row
+    const tradePresentInHistory = Boolean(
+      params.tradeId && loaded.trades.some(t => t.trade_id === params.tradeId || t.id === params.tradeId)
+    );
+    let nextAcctLosses = loaded.accountConsecutiveLosses;
+    if (!isDuplicateClosure && !tradePresentInHistory) {
+      if (normOutcome === 'LOSS') {
+        nextAcctLosses += 1;
+      } else if (normOutcome === 'WIN' || normOutcome === 'BREAKEVEN') {
+        nextAcctLosses = 0;
+      }
+    }
+    const nextAcctStreakPaused =
+      Boolean(loaded.accountStreakPaused) || nextAcctLosses >= acctThreshold;
+    const nextAcctStreakPauseReason = nextAcctStreakPaused
+      ? (loaded.accountStreakPauseReason ||
+          `Account-wide pause: ${nextAcctLosses}/${acctThreshold} consecutive losses across account watchers. Explicit recovery authorization required to resume.`)
+      : null;
+
     const dailyLossLocked = loaded.exposure.actualDailyLoss >= loaded.dailyLossLimitAmount - EPSILON;
+    const aiDailyCeilingLocked = loaded.exposure.actualDailyLoss >= loaded.aiHardDailyCeilingAmount - EPSILON;
     const yesterdayClosedNegative = hadPriorLossesOnLastActiveDay(loaded.trades, loaded.resetMs);
+
     const budgetSelection = resolveAdaptiveBudgetSelection({
       adaptiveConfig: loaded.adaptiveConfig,
       hardDailyLimitPct: loaded.hardDailyLimitPct,
+      aiHardDailyCeilingPct: loaded.aiHardDailyCeilingPct,
       dailyLossToday: loaded.exposure.actualDailyLoss,
       dailyLossLimitAmount: loaded.dailyLossLimitAmount,
       currentOverallDrawdown: loaded.exposure.currentOverallDrawdown,
+      currentOverallDrawdownPct: loaded.currentOverallDrawdownPct,
       maxOverallDrawdownAmount: loaded.maxOverallDrawdownAmount,
+      rollingFiveDayLossPct: loaded.rollingFiveDayLossPct,
+      rollingFiveDayLossCapPct: loaded.rollingFiveDayLossCapPct,
       consecutiveLosses: nextLosses,
+      accountConsecutiveLosses: nextAcctLosses,
       circuitPaused: nextPaused,
+      accountStreakPaused: nextAcctStreakPaused,
+      cooldownActive: loaded.rolling.cooldownActive,
+      cooldownUntil: loaded.rolling.cooldownUntil,
+      rollingFiveDayPaused: loaded.rollingFiveDayPaused,
+      drawdownSafetyPaused: loaded.drawdownSafetyPaused,
+      drawdownSafetyPauseReason: loaded.drawdownSafetyPauseReason,
+      drawdownRecoverySurvivalForced: loaded.drawdownRecoverySurvivalForced,
       permanentDrawdownLocked: loaded.permanentDrawdownLocked,
       dailyLossLocked,
+      aiDailyCeilingLocked,
       yesterdayClosedNegative
     });
 
     const pausedCircuits = await fetchUserPausedCircuits(params.supabase, params.userId);
+    const loadedAdjusted = {
+      ...loaded,
+      accountConsecutiveLosses: nextAcctLosses,
+      accountStreakPaused: nextAcctStreakPaused,
+      accountStreakPauseReason: nextAcctStreakPauseReason,
+      accountStreakPausedAt: nextAcctStreakPaused ? (loaded.accountStreakPausedAt || loaded.now.toISOString()) : null
+    };
+
     const snapshot = buildSnapshotFromLoaded({
-      loaded,
+      loaded: loadedAdjusted,
       nominalMode: budgetSelection.nominalMode,
       targetBudgetPct: budgetSelection.targetBudgetPct,
       isStrongConditionsBoost: budgetSelection.isStrongConditionsBoost,
@@ -1879,40 +2750,13 @@ export async function recordPropFirmTradeClosure(params: {
       dataSource: loaded.accountTableMissing ? 'memory_fallback' : 'supabase'
     });
 
-    const row: PersistedAccountRiskRow = {
-      user_id: params.userId,
-      initial_account_size: loaded.initialAccountSize,
-      drawdown_type: loaded.drawdownType,
-      drawdown_calculation_basis: loaded.drawdownBasis,
-      max_overall_drawdown_pct: loaded.maxOverallDrawdownPct,
-      max_overall_drawdown_amount: loaded.maxOverallDrawdownAmount,
-      current_overall_drawdown: snapshot.currentOverallDrawdown,
-      remaining_overall_drawdown: snapshot.remainingOverallDrawdown,
-      high_watermark_balance: loaded.highWatermarkBalance,
-      high_watermark_equity: loaded.highWatermarkEquity,
-      cumulative_realized_pnl: loaded.cumulativeRealizedPnl,
-      permanent_drawdown_locked: loaded.permanentDrawdownLocked,
-      permanent_lock_reason: loaded.permanentLockReason,
-      permanent_locked_at: loaded.permanentLockedAt,
-      trading_day_key: loaded.tradingDayKey,
-      reset_boundary_utc: loaded.resetBoundaryUtc.toISOString(),
-      next_reset_boundary_utc: loaded.nextResetBoundaryUtc.toISOString(),
-      daily_loss_limit_amount: loaded.dailyLossLimitAmount,
-      actual_daily_loss: snapshot.actualDailyLoss,
-      remaining_daily_allowance: snapshot.remainingDailyAllowance,
-      adaptive_budget_pct_today: snapshot.adaptiveBudgetPct,
-      adaptive_budget_amount_today: snapshot.adaptiveDailyRiskBudget,
-      used_adaptive_risk_today: snapshot.usedAdaptiveRiskBudget,
-      remaining_adaptive_budget: snapshot.remainingAdaptiveBudget,
-      open_worst_case_exposure: snapshot.openWorstCaseExposure,
-      reserved_risk_amount: snapshot.reservedRiskAmount,
-      reservation_expires_at: loaded.existingRiskRow?.reservation_expires_at || null,
-      risk_mode: snapshot.currentRiskMode,
-      risk_mode_reason: snapshot.riskModeReason,
-      last_daily_reset_at: loaded.existingRiskRow?.last_daily_reset_at || loaded.now.toISOString(),
-      version: loaded.existingRiskRow?.version ?? 0,
-      updated_at: loaded.now.toISOString()
-    };
+    const row = buildPersistRowFromLoaded({
+      userId: params.userId,
+      loaded: loadedAdjusted,
+      snapshot,
+      effectiveReserved: snapshot.reservedRiskAmount,
+      reservationExpiresAt: loaded.existingRiskRow?.reservation_expires_at || null
+    });
 
     await persistAccountRiskRowCAS(
       params.supabase,
@@ -1943,6 +2787,9 @@ export async function recordPropFirmTradeClosure(params: {
     return {
       evaluated: true,
       permanentDrawdownLocked: loaded.permanentDrawdownLocked,
+      drawdownSafetyPaused: loaded.drawdownSafetyPaused,
+      accountStreakPaused: nextAcctStreakPaused,
+      accountConsecutiveLosses: nextAcctLosses,
       circuitPaused: nextPaused,
       consecutiveLosses: nextLosses,
       snapshot
@@ -1951,8 +2798,201 @@ export async function recordPropFirmTradeClosure(params: {
 }
 
 /**
+ * Explicit recovery authorization for an account paused by either the 7% overall
+ * drawdown safety pause OR the 3-consecutive-loss account-wide pause.
+ *
+ * Refuses to override:
+ * - Permanent firm max-drawdown breach locks
+ * - Active 24-hour red-day cooldowns
+ * - Exhausted daily loss ceiling or rolling 5-day loss cap
+ * - Requests missing confirmAcknowledged=true or authorizedBy
+ *
+ * Resuming from a 7% drawdown safety pause forces SURVIVAL mode (0.25% daily budget)
+ * and automatically re-pauses if drawdown worsens by an additional 0.5%.
+ */
+export async function authorizePropFirmAccountRecovery(params: {
+  supabase: any;
+  userId: string;
+  authorizedBy: string;
+  note?: string;
+  confirmAcknowledged: boolean;
+  propFirmSettings?: PropFirmSettings | null;
+  runtimeOverride?: PropFirmRiskAuthorizationParams['runtimeOverride'];
+}): Promise<{
+  allowed: boolean;
+  reasonCode: string;
+  reason: string;
+  snapshot: PropFirmAccountRiskSnapshot | null;
+}> {
+  if (!params.confirmAcknowledged || !params.authorizedBy || !params.authorizedBy.trim()) {
+    return {
+      allowed: false,
+      reasonCode: 'RECOVERY_AUTHORIZATION_INCOMPLETE',
+      reason: 'Explicit confirmation (confirmAcknowledged=true) and authorizedBy identifier are required to authorize recovery.',
+      snapshot: null
+    };
+  }
+
+  return await withAccountRiskMutex(params.userId, async () => {
+    const loaded = await loadPropFirmEvaluationInputs({
+      supabase: params.supabase,
+      userId: params.userId,
+      propFirmSettings: params.propFirmSettings,
+      runtimeOverride: params.runtimeOverride
+    });
+
+    if (!loaded.ok) {
+      return {
+        allowed: false,
+        reasonCode: loaded.reasonCode,
+        reason: loaded.reason,
+        snapshot: null
+      };
+    }
+
+    if (loaded.permanentDrawdownLocked) {
+      return {
+        allowed: false,
+        reasonCode: 'PERMANENT_DRAWDOWN_LOCK_CANNOT_BE_OVERRIDDEN',
+        reason: 'Overall Prop Firm maximum drawdown has been breached. Recovery authorization cannot override a permanent breach lock.',
+        snapshot: null
+      };
+    }
+
+    if (loaded.rolling.cooldownActive) {
+      return {
+        allowed: false,
+        reasonCode: 'COOLDOWN_STILL_ACTIVE',
+        reason: `24-hour red-day cooldown is still active until ${loaded.rolling.cooldownUntil}. Wait for cooldown expiry before resuming.`,
+        snapshot: null
+      };
+    }
+
+    if (loaded.rollingFiveDayPaused) {
+      return {
+        allowed: false,
+        reasonCode: 'ROLLING_FIVE_DAY_CAP_ACTIVE',
+        reason: `Rolling 5-trading-day loss cap ($${loaded.rollingFiveDayLossCapAmount.toFixed(2)}) is still reached. Wait for window rollover before resuming.`,
+        snapshot: null
+      };
+    }
+
+    if (loaded.exposure.actualDailyLoss >= loaded.dailyLossLimitAmount - EPSILON || loaded.exposure.actualDailyLoss >= loaded.aiHardDailyCeilingAmount - EPSILON) {
+      return {
+        allowed: false,
+        reasonCode: 'DAILY_LIMIT_ACTIVE',
+        reason: 'Daily loss ceiling is currently exhausted. Recovery can resume after the next daily session reset.',
+        snapshot: null
+      };
+    }
+
+    const nowIso = loaded.now.toISOString();
+    const nextAuthorizedDdPct =
+      loaded.currentOverallDrawdownPct >= loaded.effectiveSafetyPausePct - EPSILON
+        ? loaded.currentOverallDrawdownPct
+        : null;
+
+    const loadedRecovered = {
+      ...loaded,
+      storedAuthorizedDdPct: nextAuthorizedDdPct,
+      drawdownRecoverySurvivalForced: nextAuthorizedDdPct !== null,
+      drawdownSafetyPaused: false,
+      drawdownSafetyPauseReason: null,
+      drawdownSafetyPausedAt: null,
+      accountConsecutiveLosses: 0,
+      accountStreakPaused: false,
+      accountStreakPauseReason: null,
+      accountStreakPausedAt: null,
+      existingRiskRow: {
+        ...(loaded.existingRiskRow || ({} as any)),
+        account_recovery_reset_at: nowIso,
+        recovery_authorized_at: nowIso,
+        recovery_authorized_by: params.authorizedBy.trim(),
+        recovery_authorization_note: params.note?.trim() || null
+      }
+    };
+
+    const budgetSelection = resolveAdaptiveBudgetSelection({
+      adaptiveConfig: loadedRecovered.adaptiveConfig,
+      hardDailyLimitPct: loadedRecovered.hardDailyLimitPct,
+      aiHardDailyCeilingPct: loadedRecovered.aiHardDailyCeilingPct,
+      dailyLossToday: loadedRecovered.exposure.actualDailyLoss,
+      dailyLossLimitAmount: loadedRecovered.dailyLossLimitAmount,
+      currentOverallDrawdown: loadedRecovered.exposure.currentOverallDrawdown,
+      currentOverallDrawdownPct: loadedRecovered.currentOverallDrawdownPct,
+      maxOverallDrawdownAmount: loadedRecovered.maxOverallDrawdownAmount,
+      rollingFiveDayLossPct: loadedRecovered.rollingFiveDayLossPct,
+      rollingFiveDayLossCapPct: loadedRecovered.rollingFiveDayLossCapPct,
+      consecutiveLosses: 0,
+      accountConsecutiveLosses: 0,
+      circuitPaused: false,
+      accountStreakPaused: false,
+      cooldownActive: false,
+      cooldownUntil: loadedRecovered.rolling.cooldownUntil,
+      rollingFiveDayPaused: false,
+      drawdownSafetyPaused: false,
+      drawdownSafetyPauseReason: null,
+      drawdownRecoverySurvivalForced: loadedRecovered.drawdownRecoverySurvivalForced,
+      permanentDrawdownLocked: false,
+      dailyLossLocked: false,
+      aiDailyCeilingLocked: false,
+      yesterdayClosedNegative: hadPriorLossesOnLastActiveDay(loadedRecovered.trades, loadedRecovered.resetMs)
+    });
+
+    const pausedCircuits = await fetchUserPausedCircuits(params.supabase, params.userId);
+    const snapshot = buildSnapshotFromLoaded({
+      loaded: loadedRecovered,
+      nominalMode: budgetSelection.nominalMode,
+      targetBudgetPct: budgetSelection.targetBudgetPct,
+      isStrongConditionsBoost: false,
+      modeReason: budgetSelection.modeReason,
+      reservedRiskAmount: activeMemoryReservedAmount(params.userId, loaded.now.getTime()),
+      dailyLossLocked: false,
+      pausedCircuits,
+      dataSource: loaded.accountTableMissing ? 'memory_fallback' : 'supabase'
+    });
+
+    const row = buildPersistRowFromLoaded({
+      userId: params.userId,
+      loaded: loadedRecovered,
+      snapshot,
+      effectiveReserved: snapshot.reservedRiskAmount,
+      reservationExpiresAt: loaded.existingRiskRow?.reservation_expires_at || null
+    });
+    row.account_recovery_reset_at = nowIso;
+    row.recovery_authorized_at = nowIso;
+    row.recovery_authorized_by = params.authorizedBy.trim();
+    row.recovery_authorization_note = params.note?.trim() || null;
+
+    const persistRes = await persistAccountRiskRowCAS(
+      params.supabase,
+      row,
+      loaded.existingRiskRow ? (loaded.existingRiskRow.version ?? 0) : null,
+      loaded.accountTableMissing
+    );
+    if (!persistRes.success) {
+      return {
+        allowed: false,
+        reasonCode: 'RECOVERY_PERSIST_FAILED',
+        reason: persistRes.error || 'Failed to persist recovery authorization.',
+        snapshot
+      };
+    }
+
+    return {
+      allowed: true,
+      reasonCode: 'RECOVERY_AUTHORIZED',
+      reason: nextAuthorizedDdPct !== null
+        ? `Recovery authorized by ${params.authorizedBy.trim()}. Account resumed strictly in SURVIVAL mode (${loadedRecovered.adaptiveConfig.survivalDailyBudgetPct.toFixed(2)}% daily budget) and will re-pause if drawdown increases by 0.50% or reaches firm max drawdown.`
+        : `Recovery authorized by ${params.authorizedBy.trim()}. Account-wide loss streak pause cleared.`,
+      snapshot
+    };
+  });
+}
+
+/**
  * Read-safe Prop Firm live risk dashboard snapshot returning all required risk,
- * adaptive budget, overall drawdown, and mode/reason metrics without side-effects.
+ * adaptive budget, four-layer protection state, overall drawdown, and mode/reason metrics without side-effects.
  */
 export async function getPropFirmRiskDashboardSnapshot(params: {
   supabase: any;
@@ -1990,6 +3030,7 @@ export async function getPropFirmRiskDashboardSnapshot(params: {
 
   const pausedCircuits = await fetchUserPausedCircuits(params.supabase, params.userId);
   const dailyLossLocked = loaded.exposure.actualDailyLoss >= loaded.dailyLossLimitAmount - EPSILON;
+  const aiDailyCeilingLocked = loaded.exposure.actualDailyLoss >= loaded.aiHardDailyCeilingAmount - EPSILON;
   const yesterdayClosedNegative = hadPriorLossesOnLastActiveDay(loaded.trades, loaded.resetMs);
 
   const maxCircuitStreak = pausedCircuits.reduce((max, c) => Math.max(max, c.consecutive_losses || 0), 0);
@@ -1998,14 +3039,27 @@ export async function getPropFirmRiskDashboardSnapshot(params: {
   const budgetSelection = resolveAdaptiveBudgetSelection({
     adaptiveConfig: loaded.adaptiveConfig,
     hardDailyLimitPct: loaded.hardDailyLimitPct,
+    aiHardDailyCeilingPct: loaded.aiHardDailyCeilingPct,
     dailyLossToday: loaded.exposure.actualDailyLoss,
     dailyLossLimitAmount: loaded.dailyLossLimitAmount,
     currentOverallDrawdown: loaded.exposure.currentOverallDrawdown,
+    currentOverallDrawdownPct: loaded.currentOverallDrawdownPct,
     maxOverallDrawdownAmount: loaded.maxOverallDrawdownAmount,
+    rollingFiveDayLossPct: loaded.rollingFiveDayLossPct,
+    rollingFiveDayLossCapPct: loaded.rollingFiveDayLossCapPct,
     consecutiveLosses: maxCircuitStreak,
+    accountConsecutiveLosses: loaded.accountConsecutiveLosses,
     circuitPaused: anyAccountWatcherPaused,
+    accountStreakPaused: loaded.accountStreakPaused,
+    cooldownActive: loaded.rolling.cooldownActive,
+    cooldownUntil: loaded.rolling.cooldownUntil,
+    rollingFiveDayPaused: loaded.rollingFiveDayPaused,
+    drawdownSafetyPaused: loaded.drawdownSafetyPaused,
+    drawdownSafetyPauseReason: loaded.drawdownSafetyPauseReason,
+    drawdownRecoverySurvivalForced: loaded.drawdownRecoverySurvivalForced,
     permanentDrawdownLocked: loaded.permanentDrawdownLocked,
     dailyLossLocked,
+    aiDailyCeilingLocked,
     yesterdayClosedNegative,
     marketQuality: params.marketQuality
   });

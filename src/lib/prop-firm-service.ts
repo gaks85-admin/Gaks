@@ -31,65 +31,115 @@ export interface PropFirmSettings {
   normal_daily_budget_pct?: number | null;
   strong_daily_budget_pct?: number | null;
   cautious_daily_budget_pct?: number | null;
+  survival_daily_budget_pct?: number | null;
+  ai_hard_daily_ceiling_pct?: number | null;
+  rolling_five_day_loss_cap_pct?: number | null;
+  overall_drawdown_pause_pct?: number | null;
   consecutive_loss_pause_threshold?: number | null;
+  account_consecutive_loss_pause_threshold?: number | null;
+  consecutive_red_days_cooldown_threshold?: number | null;
+  red_day_cooldown_hours?: number | null;
   created_at?: string;
   updated_at?: string;
 }
+
+export const PROP_FIRM_DEFAULT_THRESHOLDS = {
+  aiHardDailyCeilingPct: 1.5,
+  normalDailyBudgetPct: 1.0,
+  cautiousDailyBudgetPct: 0.5,
+  survivalDailyBudgetPct: 0.25,
+  rollingFiveDayLossCapPct: 3.5,
+  overallDrawdownPausePct: 7.0,
+  accountConsecutiveLossPauseThreshold: 3,
+  consecutiveRedDaysCooldownThreshold: 2,
+  redDayCooldownHours: 24
+} as const;
 
 export interface ResolvedAdaptivePropFirmConfig {
   valid: boolean;
   error?: string;
   adaptiveRiskEnabled: boolean;
+  aiHardDailyCeilingPct: number;
   normalDailyBudgetPct: number;
   strongDailyBudgetPct: number;
   cautiousDailyBudgetPct: number;
+  survivalDailyBudgetPct: number;
+  rollingFiveDayLossCapPct: number;
+  overallDrawdownPausePct: number;
   consecutiveLossPauseThreshold: number;
+  accountConsecutiveLossPauseThreshold: number;
+  consecutiveRedDaysCooldownThreshold: number;
+  redDayCooldownHours: number;
 }
 
 export function resolveAdaptiveRiskConfig(settings?: Partial<PropFirmSettings> | null): ResolvedAdaptivePropFirmConfig {
+  const defaults = PROP_FIRM_DEFAULT_THRESHOLDS;
   const adaptiveRiskEnabled = settings?.adaptive_risk_enabled !== false;
+
+  const rawHardCeiling = settings?.ai_hard_daily_ceiling_pct;
   const rawNormal = settings?.normal_daily_budget_pct;
   const rawStrong = settings?.strong_daily_budget_pct;
   const rawCautious = settings?.cautious_daily_budget_pct;
+  const rawSurvival = settings?.survival_daily_budget_pct;
+  const rawRollingCap = settings?.rolling_five_day_loss_cap_pct;
+  const rawDdPause = settings?.overall_drawdown_pause_pct;
   const rawThreshold = settings?.consecutive_loss_pause_threshold;
+  const rawAcctThreshold = settings?.account_consecutive_loss_pause_threshold;
+  const rawRedDays = settings?.consecutive_red_days_cooldown_threshold;
+  const rawCooldownHours = settings?.red_day_cooldown_hours;
 
-  const normalDailyBudgetPct = rawNormal == null ? 1.0 : Number(rawNormal);
-  const strongDailyBudgetPct = rawStrong == null ? 2.0 : Number(rawStrong);
-  const cautiousDailyBudgetPct = rawCautious == null ? 0.5 : Number(rawCautious);
+  // Hard AI daily ceiling can NEVER exceed the approved 1.5% maximum
+  const parsedHardCeiling = rawHardCeiling == null ? defaults.aiHardDailyCeilingPct : Number(rawHardCeiling);
+  const normalDailyBudgetPct = rawNormal == null ? defaults.normalDailyBudgetPct : Number(rawNormal);
+  const strongDailyBudgetPct = rawStrong == null ? defaults.aiHardDailyCeilingPct : Number(rawStrong);
+  const cautiousDailyBudgetPct = rawCautious == null ? defaults.cautiousDailyBudgetPct : Number(rawCautious);
+  const survivalDailyBudgetPct = rawSurvival == null ? defaults.survivalDailyBudgetPct : Number(rawSurvival);
+  const rollingFiveDayLossCapPct = rawRollingCap == null ? defaults.rollingFiveDayLossCapPct : Number(rawRollingCap);
+  const overallDrawdownPausePct = rawDdPause == null ? defaults.overallDrawdownPausePct : Number(rawDdPause);
   const consecutiveLossPauseThreshold = rawThreshold == null ? 2 : Number(rawThreshold);
+  const accountConsecutiveLossPauseThreshold =
+    rawAcctThreshold == null ? defaults.accountConsecutiveLossPauseThreshold : Number(rawAcctThreshold);
+  const consecutiveRedDaysCooldownThreshold =
+    rawRedDays == null ? defaults.consecutiveRedDaysCooldownThreshold : Number(rawRedDays);
+  const redDayCooldownHours = rawCooldownHours == null ? defaults.redDayCooldownHours : Number(rawCooldownHours);
 
+  const makeInvalid = (error: string): ResolvedAdaptivePropFirmConfig => ({
+    valid: false,
+    error,
+    adaptiveRiskEnabled,
+    aiHardDailyCeilingPct: defaults.aiHardDailyCeilingPct,
+    normalDailyBudgetPct: defaults.normalDailyBudgetPct,
+    strongDailyBudgetPct: defaults.aiHardDailyCeilingPct,
+    cautiousDailyBudgetPct: defaults.cautiousDailyBudgetPct,
+    survivalDailyBudgetPct: defaults.survivalDailyBudgetPct,
+    rollingFiveDayLossCapPct: defaults.rollingFiveDayLossCapPct,
+    overallDrawdownPausePct: defaults.overallDrawdownPausePct,
+    consecutiveLossPauseThreshold: 2,
+    accountConsecutiveLossPauseThreshold: defaults.accountConsecutiveLossPauseThreshold,
+    consecutiveRedDaysCooldownThreshold: defaults.consecutiveRedDaysCooldownThreshold,
+    redDayCooldownHours: defaults.redDayCooldownHours
+  });
+
+  if (!Number.isFinite(parsedHardCeiling) || parsedHardCeiling <= 0 || parsedHardCeiling > 100) {
+    return makeInvalid(`Invalid ai_hard_daily_ceiling_pct: ${String(rawHardCeiling)}`);
+  }
   if (!Number.isFinite(normalDailyBudgetPct) || normalDailyBudgetPct <= 0 || normalDailyBudgetPct > 100) {
-    return {
-      valid: false,
-      error: `Invalid normal_daily_budget_pct: ${String(rawNormal)}`,
-      adaptiveRiskEnabled,
-      normalDailyBudgetPct: 1.0,
-      strongDailyBudgetPct: 2.0,
-      cautiousDailyBudgetPct: 0.5,
-      consecutiveLossPauseThreshold: 2
-    };
+    return makeInvalid(`Invalid normal_daily_budget_pct: ${String(rawNormal)}`);
   }
   if (!Number.isFinite(strongDailyBudgetPct) || strongDailyBudgetPct <= 0 || strongDailyBudgetPct > 100) {
-    return {
-      valid: false,
-      error: `Invalid strong_daily_budget_pct: ${String(rawStrong)}`,
-      adaptiveRiskEnabled,
-      normalDailyBudgetPct,
-      strongDailyBudgetPct: 2.0,
-      cautiousDailyBudgetPct,
-      consecutiveLossPauseThreshold
-    };
+    return makeInvalid(`Invalid strong_daily_budget_pct: ${String(rawStrong)}`);
   }
   if (!Number.isFinite(cautiousDailyBudgetPct) || cautiousDailyBudgetPct <= 0 || cautiousDailyBudgetPct > 100) {
-    return {
-      valid: false,
-      error: `Invalid cautious_daily_budget_pct: ${String(rawCautious)}`,
-      adaptiveRiskEnabled,
-      normalDailyBudgetPct,
-      strongDailyBudgetPct,
-      cautiousDailyBudgetPct: 0.5,
-      consecutiveLossPauseThreshold
-    };
+    return makeInvalid(`Invalid cautious_daily_budget_pct: ${String(rawCautious)}`);
+  }
+  if (!Number.isFinite(survivalDailyBudgetPct) || survivalDailyBudgetPct <= 0 || survivalDailyBudgetPct > 100) {
+    return makeInvalid(`Invalid survival_daily_budget_pct: ${String(rawSurvival)}`);
+  }
+  if (!Number.isFinite(rollingFiveDayLossCapPct) || rollingFiveDayLossCapPct <= 0 || rollingFiveDayLossCapPct > 100) {
+    return makeInvalid(`Invalid rolling_five_day_loss_cap_pct: ${String(rawRollingCap)}`);
+  }
+  if (!Number.isFinite(overallDrawdownPausePct) || overallDrawdownPausePct <= 0 || overallDrawdownPausePct > 100) {
+    return makeInvalid(`Invalid overall_drawdown_pause_pct: ${String(rawDdPause)}`);
   }
   if (
     !Number.isFinite(consecutiveLossPauseThreshold) ||
@@ -97,24 +147,45 @@ export function resolveAdaptiveRiskConfig(settings?: Partial<PropFirmSettings> |
     consecutiveLossPauseThreshold < 1 ||
     consecutiveLossPauseThreshold > 10
   ) {
-    return {
-      valid: false,
-      error: `Invalid consecutive_loss_pause_threshold: ${String(rawThreshold)}`,
-      adaptiveRiskEnabled,
-      normalDailyBudgetPct,
-      strongDailyBudgetPct,
-      cautiousDailyBudgetPct,
-      consecutiveLossPauseThreshold: 2
-    };
+    return makeInvalid(`Invalid consecutive_loss_pause_threshold: ${String(rawThreshold)}`);
   }
+  if (
+    !Number.isFinite(accountConsecutiveLossPauseThreshold) ||
+    !Number.isInteger(accountConsecutiveLossPauseThreshold) ||
+    accountConsecutiveLossPauseThreshold < 1 ||
+    accountConsecutiveLossPauseThreshold > 20
+  ) {
+    return makeInvalid(`Invalid account_consecutive_loss_pause_threshold: ${String(rawAcctThreshold)}`);
+  }
+  if (
+    !Number.isFinite(consecutiveRedDaysCooldownThreshold) ||
+    !Number.isInteger(consecutiveRedDaysCooldownThreshold) ||
+    consecutiveRedDaysCooldownThreshold < 1 ||
+    consecutiveRedDaysCooldownThreshold > 10
+  ) {
+    return makeInvalid(`Invalid consecutive_red_days_cooldown_threshold: ${String(rawRedDays)}`);
+  }
+  if (!Number.isFinite(redDayCooldownHours) || redDayCooldownHours < 1 || redDayCooldownHours > 168) {
+    return makeInvalid(`Invalid red_day_cooldown_hours: ${String(rawCooldownHours)}`);
+  }
+
+  // Enforce invariant: AI hard daily ceiling cannot be raised above 1.5%
+  const aiHardDailyCeilingPct = Math.min(parsedHardCeiling, defaults.aiHardDailyCeilingPct);
 
   return {
     valid: true,
     adaptiveRiskEnabled,
-    normalDailyBudgetPct,
-    strongDailyBudgetPct,
-    cautiousDailyBudgetPct,
-    consecutiveLossPauseThreshold
+    aiHardDailyCeilingPct,
+    normalDailyBudgetPct: Math.min(normalDailyBudgetPct, aiHardDailyCeilingPct),
+    strongDailyBudgetPct: Math.min(strongDailyBudgetPct, aiHardDailyCeilingPct),
+    cautiousDailyBudgetPct: Math.min(cautiousDailyBudgetPct, aiHardDailyCeilingPct),
+    survivalDailyBudgetPct: Math.min(survivalDailyBudgetPct, aiHardDailyCeilingPct),
+    rollingFiveDayLossCapPct,
+    overallDrawdownPausePct,
+    consecutiveLossPauseThreshold,
+    accountConsecutiveLossPauseThreshold,
+    consecutiveRedDaysCooldownThreshold,
+    redDayCooldownHours
   };
 }
 
@@ -340,14 +411,28 @@ export async function savePropFirmSettings(
         errMsg.includes('normal_daily_budget_pct') ||
         errMsg.includes('strong_daily_budget_pct') ||
         errMsg.includes('cautious_daily_budget_pct') ||
-        errMsg.includes('consecutive_loss_pause_threshold'))
+        errMsg.includes('survival_daily_budget_pct') ||
+        errMsg.includes('ai_hard_daily_ceiling_pct') ||
+        errMsg.includes('rolling_five_day_loss_cap_pct') ||
+        errMsg.includes('overall_drawdown_pause_pct') ||
+        errMsg.includes('consecutive_loss_pause_threshold') ||
+        errMsg.includes('account_consecutive_loss_pause_threshold') ||
+        errMsg.includes('consecutive_red_days_cooldown_threshold') ||
+        errMsg.includes('red_day_cooldown_hours'))
     ) {
       const stripped = { ...payload };
       delete stripped.adaptive_risk_enabled;
       delete stripped.normal_daily_budget_pct;
       delete stripped.strong_daily_budget_pct;
       delete stripped.cautious_daily_budget_pct;
+      delete stripped.survival_daily_budget_pct;
+      delete stripped.ai_hard_daily_ceiling_pct;
+      delete stripped.rolling_five_day_loss_cap_pct;
+      delete stripped.overall_drawdown_pause_pct;
       delete stripped.consecutive_loss_pause_threshold;
+      delete stripped.account_consecutive_loss_pause_threshold;
+      delete stripped.consecutive_red_days_cooldown_threshold;
+      delete stripped.red_day_cooldown_hours;
       return await executeUpsert(stripped);
     }
     return firstRes;

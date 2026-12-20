@@ -400,10 +400,11 @@ export async function evaluateWatcherPropFirmGate(
   let temporaryDataUnavailable = false;
   const combinedDetails = [...decision.reasons];
 
-  const shouldEnforceAdaptive =
-    params.enforceAdaptiveRisk === true || settings.adaptive_risk_enabled === true;
-
-  if (finalAllowed && shouldEnforceAdaptive) {
+  // Four-layer protection (1.5% hard AI daily ceiling, 3.5% rolling 5-day cap,
+  // 7% overall drawdown pause, 3-loss account pause, 24h red-day cooldown, and
+  // firm overall max drawdown lock) is ALWAYS enforced on prop-firm accounts —
+  // disabling adaptive_risk_enabled cannot bypass it.
+  if (finalAllowed) {
     const authRes = await authorizePropFirmTradeRisk({
       supabase: params.supabase,
       userId: params.userId,
