@@ -38,6 +38,8 @@ export interface SettingsTabProps {
   geminiKey: string;
   setGeminiKey: (val: string) => void;
   geminiKeyExists: boolean;
+  geminiMaskedKey?: string | null;
+  geminiSavedCredType?: 'standard' | 'authorization' | 'unknown';
   handleSaveGeminiKey: () => void;
   isGeminiKeySaving: boolean;
   handleLogout: () => void;
@@ -45,9 +47,10 @@ export interface SettingsTabProps {
   toggleTheme?: () => void;
   // Gemini Onboarding Props
   handleTestGeminiKey?: () => void;
+  handleRetrySavedGeminiVerification?: () => void;
   isGeminiKeyTesting?: boolean;
   geminiTestResult?: GeminiTestResult | null;
-  geminiStatus?: 'connected' | 'not_connected' | 'quota_exhausted' | 'invalid' | 'connection_failed' | string;
+  geminiStatus?: 'connected' | 'pending_verification' | 'not_connected' | 'quota_exhausted' | 'invalid' | 'connection_failed' | string;
   handleDeleteGeminiKey?: () => void;
   geminiSaveError?: string | null;
   geminiSaveSuccess?: string | null;
@@ -71,12 +74,15 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   geminiKey,
   setGeminiKey,
   geminiKeyExists,
+  geminiMaskedKey = null,
+  geminiSavedCredType = 'unknown',
   handleSaveGeminiKey,
   isGeminiKeySaving,
   handleLogout,
   theme = 'dark',
   toggleTheme,
   handleTestGeminiKey,
+  handleRetrySavedGeminiVerification,
   isGeminiKeyTesting = false,
   geminiTestResult = null,
   geminiStatus = 'not_connected',
@@ -357,37 +363,43 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   {geminiStatus === 'connected' && (
                     <>
                       <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                      <span className="text-emerald-600 dark:text-emerald-400">Connected</span>
+                      <span className="text-emerald-600 dark:text-emerald-400">Verified</span>
+                    </>
+                  )}
+                  {geminiStatus === 'pending_verification' && (
+                    <>
+                      <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                      <span className="text-amber-600 dark:text-amber-400">Pending Verification</span>
                     </>
                   )}
                   {geminiStatus === 'quota_exhausted' && (
                     <>
                       <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                      <span className="text-amber-600 dark:text-amber-400">Quota exhausted</span>
+                      <span className="text-amber-600 dark:text-amber-400">Rate Limit Reached</span>
                     </>
                   )}
                   {(geminiStatus === 'permission_denied' || geminiStatus === 'PERMISSION_ERROR') && (
                     <>
                       <span className="w-2 h-2 rounded-full bg-rose-500"></span>
-                      <span className="text-rose-600 dark:text-rose-400">Permission denied (403)</span>
+                      <span className="text-rose-600 dark:text-rose-400">Invalid Key (403)</span>
                     </>
                   )}
                   {(geminiStatus === 'invalid' || geminiStatus === 'INVALID_KEY') && (
                     <>
                       <span className="w-2 h-2 rounded-full bg-rose-500"></span>
-                      <span className="text-rose-600 dark:text-rose-400">Invalid key</span>
+                      <span className="text-rose-600 dark:text-rose-400">Invalid Key</span>
                     </>
                   )}
                   {geminiStatus === 'temporary_error' && (
                     <>
                       <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                      <span className="text-amber-600 dark:text-amber-400">Temporary Error (503)</span>
+                      <span className="text-amber-600 dark:text-amber-400">Temporarily Unavailable</span>
                     </>
                   )}
                   {geminiStatus === 'timeout' && (
                     <>
                       <span className="w-2 h-2 rounded-full bg-amber-500"></span>
-                      <span className="text-amber-600 dark:text-amber-400">Timeout</span>
+                      <span className="text-amber-600 dark:text-amber-400">Verification Timed Out</span>
                     </>
                   )}
                   {geminiStatus === 'database_error' && (
@@ -398,8 +410,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   )}
                   {geminiStatus === 'network_error' && (
                     <>
-                      <span className="w-2 h-2 rounded-full bg-rose-500"></span>
-                      <span className="text-rose-600 dark:text-rose-400">Network Error</span>
+                      <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                      <span className="text-amber-600 dark:text-amber-400">Network Unavailable</span>
                     </>
                   )}
                   {geminiStatus === 'connection_failed' && (
@@ -450,9 +462,53 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </div>
                 <div className="p-3.5 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-1">
                   <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400 uppercase tracking-widest">Step 3 — Verify & Save</div>
-                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-snug">Test the credential before saving. Only authenticated credentials can be saved.</p>
+                  <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-snug">Test your credential before saving. If Google Gemini has a brief outage, you can still save securely as pending verification.</p>
                 </div>
               </div>
+
+              {/* Saved Credential Summary Card (masked only — never displays full key) */}
+              {geminiKeyExists && (
+                <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  geminiStatus === 'pending_verification'
+                    ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800'
+                    : geminiStatus === 'invalid'
+                    ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800'
+                    : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800'
+                }`}>
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                        Saved Credential
+                      </span>
+                      <code className="text-xs font-mono font-semibold text-zinc-900 dark:text-white">
+                        {geminiMaskedKey || '[ENCRYPTED]'}
+                      </code>
+                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
+                        {geminiSavedCredType === 'authorization' ? 'Authorization Key' : geminiSavedCredType === 'standard' ? 'Standard Key' : 'Gemini Key'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-snug">
+                      {geminiStatus === 'pending_verification'
+                        ? 'Saved as pending verification while Google Gemini was unavailable. Retry verification when Gemini recovers.'
+                        : geminiStatus === 'invalid'
+                        ? 'Saved credential failed verification. Paste a valid key below to replace it.'
+                        : 'Stored encrypted on the server. Paste a new key below only if you want to replace it.'}
+                    </p>
+                  </div>
+
+                  {handleRetrySavedGeminiVerification && (
+                    <button
+                      type="button"
+                      onClick={handleRetrySavedGeminiVerification}
+                      disabled={isGeminiKeyTesting || isGeminiKeySaving}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-full bg-zinc-900 dark:bg-white text-white dark:text-black text-[11px] font-bold hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isGeminiKeyTesting ? 'animate-spin' : ''}`} />
+                      <span>{geminiStatus === 'pending_verification' ? 'Retry Verification' : 'Re-verify Saved Key'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* 403 Permission Denied Troubleshooting Alert */}
               {(geminiStatus === 'permission_denied' || geminiStatus === 'PERMISSION_ERROR' || geminiTestResult?.status === 'permission_denied' || geminiSaveError?.includes('denied access')) && (
@@ -470,7 +526,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   <ol className="list-decimal pl-5 space-y-1 leading-relaxed text-zinc-700 dark:text-zinc-300">
                     <li>Open <a href={GEMINI_API_KEY_URL} target="_blank" rel="noopener noreferrer" className="underline font-bold text-amber-600 dark:text-amber-400">Google AI Studio API Keys</a>.</li>
                     <li>Click <strong>&quot;Create API key&quot;</strong> and select <strong>&quot;Create API key in new project&quot;</strong> (creating a new project bypasses restrictions on your previous project).</li>
-                    <li>Paste the new API key below and click <strong>&quot;Save &amp; Test&quot;</strong>.</li>
+                    <li>Paste the new API key below and click <strong>&quot;Test API Key&quot;</strong> and <strong>&quot;Save API Key&quot;</strong>.</li>
                   </ol>
                 </div>
               )}
@@ -491,7 +547,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       type={showKeyText ? "text" : "password"}
                       value={geminiKey}
                       onChange={(e) => setGeminiKey(e.target.value)}
-                      placeholder="Paste your Gemini API key or authorization credential"
+                      placeholder={geminiKeyExists ? `Saved key (${geminiMaskedKey || 'encrypted'}) — paste new key to replace` : "Paste your Gemini API key or authorization credential"}
                       className="w-full bg-transparent border-0 px-4 py-3.5 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-0 font-mono placeholder:text-zinc-400 dark:placeholder:text-zinc-600"
                     />
                     <button
@@ -510,6 +566,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     type="button"
                     onClick={handleTestGeminiKey}
                     disabled={isGeminiKeyTesting || isGeminiKeySaving || !geminiKey.trim()}
+                    aria-busy={isGeminiKeyTesting}
                     className="w-full sm:w-1/2 flex items-center justify-center gap-2 px-5 py-3 rounded-full bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-xs font-bold text-zinc-900 dark:text-white hover:bg-zinc-200 dark:hover:bg-zinc-800 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     {isGeminiKeyTesting ? (
@@ -539,7 +596,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     ) : (
                       <>
                         <Sparkles className="w-4 h-4" />
-                        <span>Save API Key</span>
+                        <span>{geminiTestResult?.canSaveAsPending ? 'Save as Pending' : 'Save API Key'}</span>
                       </>
                     )}
                   </button>
@@ -566,11 +623,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-700 dark:text-amber-300'
                       : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
                   }`}>
-                    <span>
-                      {geminiTestResult.success
-                        ? `${geminiTestResult.message} (${geminiTestResult.credentialType === 'authorization' ? 'Authorization Key' : 'Standard Key'})`
-                        : geminiTestResult.message}
-                    </span>
+                    <span>{geminiTestResult.message}</span>
                   </div>
                 )}
 
@@ -581,7 +634,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 )}
 
                 {geminiSaveSuccess && (
-                  <div className="p-3.5 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-medium">
+                  <div className={`p-3.5 rounded-2xl border text-xs font-medium ${
+                    geminiStatus === 'pending_verification'
+                      ? 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                      : 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                  }`}>
                     {geminiSaveSuccess}
                   </div>
                 )}

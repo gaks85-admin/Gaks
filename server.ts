@@ -11,6 +11,7 @@ import strategySummaryHandler from './api/strategy/summary.ts';
 import telegramDisconnectHandler from './api/telegram/disconnect.ts';
 import telegramWebhookHandler from './api/telegram/webhook.ts';
 import signalBacktestHandler from './api/backtest/signals.ts';
+import geminiKeysHandler from './api/gemini/keys.ts';
 import { sanitizeErrorMessage } from './src/lib/secret-sanitizer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -24,7 +25,7 @@ async function startServer() {
 
   // Global CORS middleware (skip authenticated endpoints that enforce an explicit origin allowlist)
   app.use((req, res, next) => {
-    if (req.path.startsWith('/api/telegram/disconnect')) {
+    if (req.path.startsWith('/api/telegram/disconnect') || req.path.startsWith('/api/gemini/keys')) {
       return next();
     }
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -59,6 +60,7 @@ async function startServer() {
   app.all('/api/telegram/disconnect*', (req, res) => telegramDisconnectHandler(req as any, res as any));
   app.all('/api/telegram/webhook*', (req, res) => telegramWebhookHandler(req as any, res as any));
   app.all('/api/telegram-webhook*', (req, res) => telegramWebhookHandler(req as any, res as any));
+  app.all('/api/gemini/keys*', (req, res) => geminiKeysHandler(req as any, res as any));
 
   if (process.env.NODE_ENV === 'production') {
     app.use(express.static(path.resolve(__dirname, 'dist')));

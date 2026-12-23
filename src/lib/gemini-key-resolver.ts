@@ -1,5 +1,12 @@
-import { redactApiKey } from './apiKeys.js';
+import { decryptGeminiKey } from './gemini-key-crypto.js';
 import { redactSecretsInText, sanitizeErrorMessage } from './secret-sanitizer.js';
+
+function redactApiKey(key: string | null | undefined): string {
+  if (!key) return '[NO_KEY]';
+  const trimmed = key.trim();
+  if (trimmed.length <= 8) return '[REDACTED]';
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
 
 export interface GeminiKeyResolutionResult {
   userId: string;
@@ -9,11 +16,12 @@ export interface GeminiKeyResolutionResult {
   keyRedacted: string;
   keyFingerprint: string;
   apiKey: string | null;
-  status: 'RESOLVED' | 'MISSING_KEY';
+  status: 'RESOLVED' | 'MISSING_KEY' | 'PENDING_VERIFICATION' | 'INVALID_KEY';
+  verificationStatus?: string;
 }
 
 /**
- * Computes a safe 8-character SHA-256 fingerprint of an API key for safe diagnostics.
+ * Computes a safe 8-character FNV-1a fingerprint of an API key for safe diagnostics.
  * Never exposes any characters of the actual key.
  */
 export function computeKeyFingerprint(key: string | null | undefined): string {
@@ -35,8 +43,15 @@ export function redactApiKeyInText(text: string | null | undefined): string {
   return redactSecretsInText(text);
 }
 
+function isMissingStatusColumnError(err: any): boolean {
+  const msg = String(err?.message || '').toLowerCase();
+  const code = String(err?.code || '');
+  return code === '42703' || code === 'PGRST204' || (msg.includes('status') && msg.includes('does not exist'));
+}
+
 /**
  * Resolves the Gemini API key authoritatively for a specific user from Supabase user_api_keys table.
+ * Transparently decrypts encrypted keys and respects verification status.
  * Strictly NEVER falls back to process.env.GEMINI_API_KEY for user execution.
  * Prints structured diagnostics safely without exposing full keys.
  */
@@ -44,34 +59,59 @@ export async function resolveUserGeminiKey(
   supabase: any,
   userId: string,
   watcherId: string = 'manual-scan',
-  context?: { userEmail?: string; pair?: string; timeframe?: string }
+  context?: { userEmail?: string; pair?: string; timeframe?: string; includePendingVerification?: boolean }
 ): Promise<GeminiKeyResolutionResult> {
   let rawKey: string | null = null;
+  let rowStatus: string | undefined = undefined;
 
   if (supabase && userId) {
     try {
-      const { data: keyRecord, error } = await supabase
+      let queryRes = await supabase
         .from('user_api_keys')
-        .select('api_key')
+        .select('api_key, status')
         .eq('user_id', userId)
         .eq('provider', 'gemini')
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle();
 
-      if (!error && keyRecord && keyRecord.api_key) {
-        rawKey = String(keyRecord.api_key).trim();
+      if (queryRes?.error && isMissingStatusColumnError(queryRes.error)) {
+        queryRes = await supabase
+          .from('user_api_keys')
+          .select('api_key')
+          .eq('user_id', userId)
+          .eq('provider', 'gemini')
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+      }
+
+      const keyRecord = queryRes?.data;
+      if (!queryRes?.error && keyRecord && keyRecord.api_key) {
+        rowStatus = keyRecord.status ? String(keyRecord.status).trim().toLowerCase() : undefined;
+        rawKey = decryptGeminiKey(String(keyRecord.api_key).trim());
       }
     } catch (err) {
-      console.error(`[Gemini Key Resolution] DB query exception for user ${userId}:`, sanitizeErrorMessage(err));
+      console.error(`[Gemini Key Resolution] DB/decryption exception for user ${userId}:`, sanitizeErrorMessage(err));
     }
   }
 
-  const keyPresent = !!rawKey;
+  const isInvalidStatus = rowStatus === 'invalid';
+  const isPendingStatus = rowStatus === 'pending_verification';
+  const allowKeyUse = Boolean(rawKey) && !isInvalidStatus && (!isPendingStatus || Boolean(context?.includePendingVerification));
+
+  const resolvedApiKey = allowKeyUse ? rawKey : null;
+  const keyPresent = !!resolvedApiKey;
   const keySource = keyPresent ? 'user_api_keys' : 'NONE';
-  const keyRedacted = redactApiKey(rawKey);
-  const keyFingerprint = computeKeyFingerprint(rawKey);
-  const status = keyPresent ? 'RESOLVED' : 'MISSING_KEY';
+  const keyRedacted = redactApiKey(resolvedApiKey || rawKey);
+  const keyFingerprint = computeKeyFingerprint(resolvedApiKey || rawKey);
+  const status: GeminiKeyResolutionResult['status'] = keyPresent
+    ? 'RESOLVED'
+    : isPendingStatus
+    ? 'PENDING_VERIFICATION'
+    : isInvalidStatus
+    ? 'INVALID_KEY'
+    : 'MISSING_KEY';
 
   const userEmail = context?.userEmail || 'unknown';
   const pair = context?.pair || 'unknown';
@@ -98,8 +138,9 @@ Status: ${status}`);
     keyPresent,
     keyRedacted,
     keyFingerprint,
-    apiKey: rawKey,
-    status
+    apiKey: resolvedApiKey,
+    status,
+    verificationStatus: rowStatus || (keyPresent ? 'active' : undefined)
   };
 }
 

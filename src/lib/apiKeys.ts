@@ -1,8 +1,3 @@
-import { GoogleGenAI } from '@google/genai';
-import { runGeminiRequest } from './geminiWrapper.js';
-import { executeBoundedGeminiCall } from './geminiWrapper.js';
-import { sendTelegramMessage } from './telegramWrapper.js';
-import { redactApiKeyInText } from './gemini-key-resolver.js';
 import { redactSecretsInText, sanitizeErrorMessage } from './secret-sanitizer.js';
 
 async function getSupabase() {
@@ -12,11 +7,20 @@ async function getSupabase() {
 
 export const GEMINI_API_KEY_URL = 'https://aistudio.google.com/app/apikey';
 
+export const GEMINI_UI_MESSAGES = {
+  INVALID_KEY: 'Your Gemini API key is invalid. Check the key and try again.',
+  RATE_LIMIT: 'Gemini API rate limit reached. Please wait before retrying.',
+  TEMPORARY_OUTAGE: 'Google Gemini is temporarily unavailable. Your key has not been marked invalid.',
+  TIMEOUT: 'Gemini verification timed out. Please retry.',
+  SUCCESS: 'Gemini API key verified successfully.',
+} as const;
+
 export interface UserApiKey {
   id?: string;
   user_id: string;
   provider: string;
   api_key: string;
+  status?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -33,6 +37,8 @@ export function classifyCredentialType(key: string | null | undefined): Credenti
 
 export type GeminiTestStatus =
   | 'connected'
+  | 'pending_verification'
+  | 'not_connected'
   | 'invalid'
   | 'quota_exhausted'
   | 'connection_failed'
@@ -53,11 +59,26 @@ export interface GeminiTestResult {
   model?: string;
   errorType?: string;
   httpStatus?: number;
+  isTemporaryOutage?: boolean;
+  canSaveAsPending?: boolean;
+  maskedKey?: string;
+  diagnosticDetail?: string;
+}
+
+export interface GeminiKeyStatusInfo {
+  configured: boolean;
+  status: GeminiTestStatus;
+  verificationStatus: 'verified' | 'pending_verification' | 'invalid' | 'quota_exhausted' | 'not_connected';
+  maskedKey: string | null;
+  credentialType: CredentialType;
+  lastTestedAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastError?: string | null;
 }
 
 /**
-  Redacts API keys for safe logging and UI display.
-  Never logs full key content.
+ * Redacts API keys for safe logging and UI display.
+ * Never logs full key content.
  */
 export function redactApiKey(key: string | null | undefined): string {
   if (!key) return '[NO_KEY]';
@@ -87,16 +108,14 @@ export interface ParsedGeminiError {
 }
 
 /**
- * Safely parses Google Gemini API errors to extract http status, RPC error code, reason, and user message.
- * Maps errors strictly to discrete classifications: 400, 401, 403, 429, 503, TIMEOUT, DATABASE_ERROR, NETWORK_ERROR.
+ * Maps Gemini API and backend verification errors cleanly into exact user-facing statuses and messages.
  */
 export function parseGeminiError(err: any): ParsedGeminiError {
-  let status = err?.status || err?.statusCode || err?.response?.status || 0;
+  let status = err?.status || err?.statusCode || err?.httpStatus || err?.response?.status || 0;
   let code = typeof err?.code === 'string' ? err.code : 'UNKNOWN_ERROR';
   let reason: string | undefined = undefined;
   let rawMessage = typeof err?.message === 'string' ? err.message : String(err || '');
 
-  // Safely unwrap JSON if error message contains serialized JSON response
   const trimmedMsg = rawMessage.trim();
   if (trimmedMsg.startsWith('{') && trimmedMsg.endsWith('}')) {
     try {
@@ -110,106 +129,200 @@ export function parseGeminiError(err: any): ParsedGeminiError {
         }
       }
     } catch {
-      // ignore JSON parse error
+      // ignore non-JSON
     }
   }
 
-  const cleanMsg = redactApiKeyInText(rawMessage);
+  const cleanMsg = redactSecretsInText(rawMessage);
   const lowerMsg = cleanMsg.toLowerCase();
 
-  // Infer status code if not explicitly present
   if (!status) {
-    if (code === 'UNAUTHENTICATED' || lowerMsg.includes('unauthenticated') || lowerMsg.includes('oauth') || lowerMsg.includes('access_token_type_unsupported')) {
+    if (code === 'UNAUTHENTICATED' || lowerMsg.includes('unauthenticated') || lowerMsg.includes('access_token_type_unsupported') || lowerMsg.includes('invalid api key') || lowerMsg.includes('api_key_invalid')) {
       status = 401;
-    } else if (code === 'PERMISSION_DENIED' || lowerMsg.includes('permission') || lowerMsg.includes('denied access') || lowerMsg.includes('project has been denied')) {
+    } else if (code === 'PERMISSION_DENIED' || lowerMsg.includes('permission denied') || lowerMsg.includes('denied access') || lowerMsg.includes('forbidden')) {
       status = 403;
     } else if (code === 'RESOURCE_EXHAUSTED' || lowerMsg.includes('quota') || lowerMsg.includes('rate limit') || lowerMsg.includes('resource_exhausted')) {
       status = 429;
-    } else if (code === 'INVALID_ARGUMENT' || lowerMsg.includes('invalid argument') || lowerMsg.includes('bad request') || lowerMsg.includes('minimum allowed deadline')) {
+    } else if (code === 'INVALID_ARGUMENT' || lowerMsg.includes('invalid argument') || lowerMsg.includes('bad request')) {
       status = 400;
-    } else if (code === 'UNAVAILABLE' || lowerMsg.includes('503') || lowerMsg.includes('unavailable') || lowerMsg.includes('high demand') || lowerMsg.includes('spikes in demand')) {
-      status = 503;
-    } else if (code === 'DEADLINE_EXCEEDED' || lowerMsg.includes('504') || lowerMsg.includes('deadline')) {
-      status = 504;
-    } else if (lowerMsg.includes('timeout') || lowerMsg.includes('timed out') || err?.name === 'TimeoutError' || err?.name === 'AbortError' || lowerMsg.includes('abort')) {
+    } else if (code === 'VERIFICATION_TIMEOUT' || lowerMsg.includes('timed out') || lowerMsg.includes('timeout') || err?.name === 'TimeoutError') {
       status = 408;
+    } else if (code === 'UNAVAILABLE' || lowerMsg.includes('503') || lowerMsg.includes('502') || lowerMsg.includes('500') || lowerMsg.includes('504') || lowerMsg.includes('unavailable') || lowerMsg.includes('high demand')) {
+      status = 503;
     }
   }
 
-  let classifiedError: ClassifiedErrorType = 'UNKNOWN_ERROR';
-  let testStatus: GeminiTestStatus = 'connection_failed';
-  let message = cleanMsg;
-
-  if (status === 400 || lowerMsg.includes('invalid argument') || lowerMsg.includes('bad request') || lowerMsg.includes('minimum allowed deadline')) {
-    status = 400;
-    classifiedError = 'INVALID_REQUEST';
-    testStatus = 'invalid';
-    code = 'INVALID_REQUEST';
-    message = 'Invalid request configuration or model parameters (400).';
-  } else if (status === 401 || lowerMsg.includes('unauthenticated') || lowerMsg.includes('access_token_type_unsupported') || lowerMsg.includes('invalid api key') || lowerMsg.includes('api_key_invalid')) {
-    status = 401;
-    classifiedError = 'INVALID_CREDENTIALS';
-    testStatus = 'invalid';
-    code = 'INVALID_CREDENTIALS';
-    reason = reason || 'ACCESS_TOKEN_TYPE_UNSUPPORTED';
-    message = 'Invalid Gemini API key or credentials (401).';
-  } else if (status === 403 || lowerMsg.includes('permission') || lowerMsg.includes('denied access') || lowerMsg.includes('forbidden')) {
-    status = 403;
-    classifiedError = 'PERMISSION_ERROR';
-    testStatus = 'permission_denied';
-    code = 'PERMISSION_ERROR';
-    if (lowerMsg.includes('denied access') || lowerMsg.includes('project has been denied')) {
-      message = 'Google project denied access (403): The project linked to this key has been restricted or lacks Generative Language API access. Please generate a new key in Google AI Studio.';
-    } else {
-      message = 'Gemini permission denied for this credential (403). Please verify API key permissions.';
-    }
-  } else if (status === 429 || lowerMsg.includes('quota') || lowerMsg.includes('resource_exhausted') || lowerMsg.includes('rate limit')) {
-    status = 429;
-    classifiedError = 'QUOTA_EXHAUSTED';
-    testStatus = 'quota_exhausted';
-    code = 'QUOTA_EXHAUSTED';
-    message = 'Gemini API quota has been exhausted (429). Please try again later or check your quota.';
-  } else if (status === 503 || status === 504 || lowerMsg.includes('503') || lowerMsg.includes('504') || lowerMsg.includes('unavailable') || lowerMsg.includes('high demand') || lowerMsg.includes('spikes in demand')) {
-    status = 503;
-    classifiedError = 'TEMPORARY_ERROR';
-    testStatus = 'temporary_error';
-    code = 'TEMPORARY_ERROR';
-    message = 'Gemini service is temporarily unavailable (503). Please retry in a few moments.';
-  } else if (status === 408 || lowerMsg.includes('timeout') || lowerMsg.includes('timed out') || err?.name === 'TimeoutError' || err?.name === 'AbortError') {
-    status = 408;
-    classifiedError = 'TIMEOUT';
-    testStatus = 'timeout';
-    code = 'TIMEOUT';
-    message = 'Gemini request timed out. Please check your network connection and retry.';
-  } else if (lowerMsg.includes('database') || lowerMsg.includes('db error') || lowerMsg.includes('persistence') || lowerMsg.includes('user_api_keys')) {
-    status = 500;
-    classifiedError = 'DATABASE_ERROR';
-    testStatus = 'database_error';
-    code = 'DATABASE_ERROR';
-    message = 'Database error: Failed to persist API key.';
-  } else if (lowerMsg.includes('fetch') || lowerMsg.includes('network') || lowerMsg.includes('enotfound') || lowerMsg.includes('econnrefused') || (err?.name === 'TypeError' && lowerMsg.includes('fetch'))) {
-    status = 0;
-    classifiedError = 'NETWORK_ERROR';
-    testStatus = 'network_error';
-    code = 'NETWORK_ERROR';
-    message = 'Network connection failed. Unable to reach Gemini API.';
-  } else {
-    classifiedError = 'UNKNOWN_ERROR';
-    testStatus = 'connection_failed';
-    code = code !== 'UNKNOWN_ERROR' ? code : 'CONNECTION_FAILED';
-    message = cleanMsg && cleanMsg.length > 5 && !cleanMsg.includes('failed') ? cleanMsg : 'Gemini connection failed. Please check network and try again.';
+  if (status === 408 || lowerMsg.includes('timed out') || lowerMsg.includes('timeout') || err?.name === 'TimeoutError') {
+    return {
+      status: 408,
+      code: 'VERIFICATION_TIMEOUT',
+      reason,
+      message: GEMINI_UI_MESSAGES.TIMEOUT,
+      classifiedError: 'TIMEOUT',
+      testStatus: 'timeout',
+    };
   }
 
-  return { status, code, reason, message, classifiedError, testStatus };
+  if (status === 400 || status === 401 || lowerMsg.includes('unauthenticated') || lowerMsg.includes('api_key_invalid') || lowerMsg.includes('invalid api key')) {
+    return {
+      status: status === 400 ? 400 : 401,
+      code: 'INVALID_CREDENTIALS',
+      reason,
+      message: GEMINI_UI_MESSAGES.INVALID_KEY,
+      classifiedError: 'INVALID_CREDENTIALS',
+      testStatus: 'invalid',
+    };
+  }
+
+  if (status === 403 || lowerMsg.includes('permission') || lowerMsg.includes('denied access') || lowerMsg.includes('forbidden')) {
+    return {
+      status: 403,
+      code: 'PERMISSION_ERROR',
+      reason,
+      message: GEMINI_UI_MESSAGES.INVALID_KEY,
+      classifiedError: 'PERMISSION_ERROR',
+      testStatus: 'permission_denied',
+    };
+  }
+
+  if (status === 429 || lowerMsg.includes('quota') || lowerMsg.includes('resource_exhausted') || lowerMsg.includes('rate limit')) {
+    return {
+      status: 429,
+      code: 'RATE_LIMIT_REACHED',
+      reason,
+      message: GEMINI_UI_MESSAGES.RATE_LIMIT,
+      classifiedError: 'QUOTA_EXHAUSTED',
+      testStatus: 'quota_exhausted',
+    };
+  }
+
+  if (
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    lowerMsg.includes('503') ||
+    lowerMsg.includes('unavailable') ||
+    lowerMsg.includes('high demand') ||
+    lowerMsg.includes('bad gateway')
+  ) {
+    return {
+      status: status || 503,
+      code: 'TEMPORARY_ERROR',
+      reason,
+      message: GEMINI_UI_MESSAGES.TEMPORARY_OUTAGE,
+      classifiedError: 'TEMPORARY_ERROR',
+      testStatus: 'temporary_error',
+    };
+  }
+
+  if (lowerMsg.includes('database') || lowerMsg.includes('db error') || lowerMsg.includes('persistence')) {
+    return {
+      status: 500,
+      code: 'DATABASE_ERROR',
+      reason,
+      message: 'Database error: Failed to persist API key.',
+      classifiedError: 'DATABASE_ERROR',
+      testStatus: 'database_error',
+    };
+  }
+
+  if (lowerMsg.includes('fetch') || lowerMsg.includes('network') || lowerMsg.includes('enotfound') || lowerMsg.includes('econnrefused')) {
+    return {
+      status: 503,
+      code: 'NETWORK_ERROR',
+      reason,
+      message: GEMINI_UI_MESSAGES.TEMPORARY_OUTAGE,
+      classifiedError: 'NETWORK_ERROR',
+      testStatus: 'temporary_error',
+    };
+  }
+
+  return {
+    status: status || 0,
+    code: code !== 'UNKNOWN_ERROR' ? code : 'CONNECTION_FAILED',
+    reason,
+    message: GEMINI_UI_MESSAGES.TEMPORARY_OUTAGE,
+    classifiedError: 'UNKNOWN_ERROR',
+    testStatus: 'connection_failed',
+  };
+}
+
+async function getAccessToken(): Promise<string | null> {
+  const supabase = await getSupabase();
+  const { data: { session } } = await supabase.auth.getSession();
+  return session?.access_token || null;
 }
 
 /**
- * Sends a minimal authenticated Gemini request to test key validity.
- * Standardized to use gemini-3.6-flash.
- * Accepts standard (AIza...) and current authorization (AQ...) credentials.
- * Never logs complete keys. Does not fall back to process.env credentials.
+ * Fetches masked Gemini credential status from the authenticated backend endpoint.
+ * Never returns the raw stored API key to the browser.
  */
-export async function testGeminiKey(key: string, userEmail?: string): Promise<GeminiTestResult> {
+export async function getGeminiKeyStatus(): Promise<GeminiKeyStatusInfo> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return {
+        configured: false,
+        status: 'not_connected',
+        verificationStatus: 'not_connected',
+        maskedKey: null,
+        credentialType: 'unknown',
+      };
+    }
+
+    const response = await fetch('/api/gemini/keys', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.success) {
+      return {
+        configured: false,
+        status: 'not_connected',
+        verificationStatus: 'not_connected',
+        maskedKey: null,
+        credentialType: 'unknown',
+      };
+    }
+
+    return {
+      configured: Boolean(data.configured),
+      status: (data.status as GeminiTestStatus) || 'not_connected',
+      verificationStatus: data.verificationStatus || 'not_connected',
+      maskedKey: data.maskedKey || null,
+      credentialType: (data.credentialType as CredentialType) || 'unknown',
+      lastTestedAt: data.lastTestedAt || null,
+      lastSuccessAt: data.lastSuccessAt || null,
+      lastError: data.lastError || null,
+    };
+  } catch (err) {
+    console.error('Exception in getGeminiKeyStatus:', sanitizeErrorMessage(err));
+    return {
+      configured: false,
+      status: 'not_connected',
+      verificationStatus: 'not_connected',
+      maskedKey: null,
+      credentialType: 'unknown',
+    };
+  }
+}
+
+/**
+ * Legacy helper kept for compatibility — intentionally never exposes raw API keys to browser state.
+ */
+export async function getGeminiKey(): Promise<string | null> {
+  return null;
+}
+
+/**
+ * Verifies a user-submitted Gemini credential via the server-side /api/gemini/keys endpoint.
+ * Never executes Gemini calls directly from the browser or exposes full keys.
+ */
+export async function testGeminiKey(key: string, _userEmail?: string): Promise<GeminiTestResult> {
   const trimmedKey = key ? key.trim() : '';
   const credentialType = classifyCredentialType(trimmedKey);
 
@@ -220,155 +333,94 @@ export async function testGeminiKey(key: string, userEmail?: string): Promise<Ge
       credentialType: 'unknown',
       status: 'invalid',
       code: 'CREDENTIAL_REQUIRED',
-      message: 'Credential required.',
-      errorType: 'invalid_key'
+      message: GEMINI_UI_MESSAGES.INVALID_KEY,
+      httpStatus: 400,
     };
   }
 
-  const redacted = redactApiKey(trimmedKey);
-  const MODEL_NAME = 'gemini-3.6-flash';
-
   try {
-    const ai = new GoogleGenAI({
-      apiKey: trimmedKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build'
-        }
-      }
-    });
-
-    const testRes = await executeBoundedGeminiCall(
-      ai,
-      { model: MODEL_NAME, contents: 'ping', timeoutMs: 9500, apiDeadlineMs: 10000, maxRetriesFor503: 0 },
-      { userEmail, watcherId: 'credential-test', requestId: `req_key_test_${Date.now()}` }
-    );
-
-    if (!testRes.success) {
-      const statusCode = testRes.diagnosticStatus === 'TIMEOUT' ? 408 :
-                         testRes.diagnosticStatus === 'PERMISSION_ERROR' ? 403 :
-                         testRes.diagnosticStatus === 'INVALID_KEY' ? 401 :
-                         testRes.diagnosticStatus === 'INVALID_REQUEST' ? 400 :
-                         testRes.diagnosticStatus?.startsWith('QUOTA') ? 429 :
-                         testRes.diagnosticStatus?.startsWith('TEMPORARY') ? 503 : 0;
-      const parsed = parseGeminiError({
-        status: statusCode,
-        message: testRes.cleanErrorMessage || 'Credential test failed',
-        code: testRes.diagnosticStatus
-      });
-
-      console.log(`[Gemini Credential Test]
-User: ${userEmail || 'unknown'}
-Credential Type: ${credentialType}
-Result: FAILED
-Status: ${parsed.status}
-Code: ${parsed.code}
-Reason: ${parsed.reason || 'N/A'}
-Model: ${MODEL_NAME}`);
-
+    const token = await getAccessToken();
+    if (!token) {
       return {
         success: false,
         provider: 'gemini',
         credentialType,
-        status: parsed.testStatus,
-        code: parsed.code,
-        reason: parsed.reason,
-        message: parsed.message,
-        model: MODEL_NAME,
-        errorType: parsed.classifiedError,
-        httpStatus: parsed.status
+        status: 'connection_failed',
+        code: 'AUTH_REQUIRED',
+        message: 'You must be logged in to verify your Gemini API key.',
+        httpStatus: 401,
       };
     }
 
-    console.log(`[Gemini Credential Test]
-User: ${userEmail || 'unknown'}
-Credential Type: ${credentialType}
-Result: SUCCESS
-Status: 200
-Model: ${MODEL_NAME}`);
+    const response = await fetch('/api/gemini/keys', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        action: 'test',
+        apiKey: trimmedKey,
+      }),
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== 'object') {
+      const fallback = parseGeminiError({ status: response.status, message: response.statusText });
+      return {
+        success: false,
+        provider: 'gemini',
+        credentialType,
+        status: fallback.testStatus,
+        code: fallback.code,
+        message: fallback.message,
+        httpStatus: response.status,
+      };
+    }
 
     return {
-      success: true,
+      success: Boolean(data.success),
       provider: 'gemini',
-      credentialType,
-      status: 'connected',
-      model: MODEL_NAME,
-      message: '✓ Gemini credential verified',
-      httpStatus: 200
+      credentialType: (data.credentialType as CredentialType) || credentialType,
+      status: (data.status as GeminiTestStatus) || (data.success ? 'connected' : 'connection_failed'),
+      code: data.code,
+      reason: data.reason,
+      message: data.message || (data.success ? GEMINI_UI_MESSAGES.SUCCESS : GEMINI_UI_MESSAGES.TEMPORARY_OUTAGE),
+      model: data.model,
+      errorType: data.code,
+      httpStatus: data.httpStatus ?? response.status,
+      isTemporaryOutage: Boolean(data.isTemporaryOutage),
+      canSaveAsPending: Boolean(data.canSaveAsPending),
+      maskedKey: data.maskedKey,
+      diagnosticDetail: data.diagnosticDetail,
     };
   } catch (err: any) {
     const parsed = parseGeminiError(err);
-
-    console.log(`[Gemini Credential Test]
-User: ${userEmail || 'unknown'}
-Credential Type: ${credentialType}
-Result: FAILED
-Status: ${parsed.status}
-Code: ${parsed.code}
-Reason: ${parsed.reason || 'N/A'}
-Model: ${MODEL_NAME}`);
-
     return {
       success: false,
       provider: 'gemini',
       credentialType,
       status: parsed.testStatus,
       code: parsed.code,
-      reason: parsed.reason,
       message: parsed.message,
-      model: MODEL_NAME,
       errorType: parsed.classifiedError,
-      httpStatus: parsed.status
+      httpStatus: parsed.status,
+      isTemporaryOutage: parsed.testStatus === 'temporary_error' || parsed.testStatus === 'timeout',
+      canSaveAsPending: parsed.testStatus === 'temporary_error' || parsed.testStatus === 'timeout',
     };
-  }
-}
-
-/**
- * Retrieves the Gemini API key for the currently authenticated user.
- * Returns null if no key is saved or if user is not authenticated.
- */
-export async function getGeminiKey(): Promise<string | null> {
-  try {
-    const supabase = await getSupabase();
-    const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError || !session?.user) {
-      console.warn("getGeminiKey: No active session found", sessionError ? sanitizeErrorMessage(sessionError) : '');
-      return null;
-    }
-
-    const { data, error } = await supabase
-      .from('user_api_keys')
-      .select('api_key')
-      .eq('user_id', session.user.id)
-      .eq('provider', 'gemini')
-      .maybeSingle();
-
-    if (error) {
-      console.warn("Could not fetch Gemini key from database:", redactSecretsInText(error.message));
-      return null;
-    }
-
-    if (data && data.api_key) {
-      return data.api_key;
-    }
-
-    return null;
-  } catch (err) {
-    console.error("Exception in getGeminiKey:", sanitizeErrorMessage(err));
-    return null;
   }
 }
 
 export interface SaveGeminiKeyOptions {
   isAlreadyVerified?: boolean;
   verifiedResult?: GeminiTestResult;
+  forceVerify?: boolean;
 }
 
 /**
- * Saves a new Gemini API key to Supabase only if it passes authentication testing.
- * Blocks saving invalid or failing credentials.
- * Avoids redundant Gemini verification when the credential was already verified in the UI.
- * Standardizes to gemini-3.6-flash and logs structured diagnostics with safe metadata only.
+ * Persists a personal Gemini API key via the authenticated server endpoint.
+ * Verified keys are saved as verified ('connected'); temporary upstream outages (503/500/502/timeout)
+ * are saved securely as 'pending_verification'; invalid/unauthorized keys are rejected.
  */
 export async function saveGeminiKey(
   key: string,
@@ -376,229 +428,133 @@ export async function saveGeminiKey(
 ): Promise<{
   success: boolean;
   error?: string;
+  message?: string;
   status?: GeminiTestStatus;
+  verificationStatus?: 'verified' | 'pending_verification' | 'invalid';
+  maskedKey?: string;
+  credentialType?: CredentialType;
   testResult?: GeminiTestResult;
   classifiedError?: string;
 }> {
   const trimmedKey = key ? key.trim() : '';
   if (!trimmedKey) {
-    return { success: false, error: "Credential required." };
+    return { success: false, error: GEMINI_UI_MESSAGES.INVALID_KEY, status: 'invalid' };
   }
 
-  const credentialType = classifyCredentialType(trimmedKey);
-  const keyPrefix = trimmedKey.startsWith('AQ') ? 'AQ...' : trimmedKey.startsWith('AIza') ? 'AIza...' : 'OTHER...';
-  const keyLength = trimmedKey.length;
-  const MODEL_NAME = 'gemini-3.6-flash';
-
-  let userId = 'unknown';
-  let userEmail = 'unknown';
-  let failureStage: 'START' | 'VERIFY' | 'DB' | 'POSTCHECK' | 'NONE' = 'START';
-
   try {
-    const supabase = await getSupabase();
-    const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError || !session?.user) {
-      console.warn("[Gemini Save] No session error or session user", sessionError ? sanitizeErrorMessage(sessionError) : '');
-      return { success: false, error: "You must be logged in to save API keys." };
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'You must be logged in to save API keys.' };
     }
 
-    userId = session.user.id;
-    userEmail = session.user.email || 'unknown';
-    const redactedKey = redactApiKey(trimmedKey);
+    const response = await fetch('/api/gemini/keys', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        action: 'save',
+        apiKey: trimmedKey,
+        isAlreadyVerified: Boolean(options?.isAlreadyVerified),
+        forceVerify: Boolean(options?.forceVerify),
+      }),
+    });
 
-    const isAlreadyVerified = Boolean(
-      options?.isAlreadyVerified &&
-      options?.verifiedResult &&
-      options.verifiedResult.success
-    );
-
-    // [SAVE GEMINI START]
-    console.log(`[SAVE GEMINI START]
-- user ID: ${userId}
-- credential type: ${credentialType === 'authorization' ? 'AUTHORIZATION' : credentialType === 'standard' ? 'STANDARD' : 'UNKNOWN'}
-- key prefix only: ${keyPrefix}
-- key length: ${keyLength}
-- verification state: ${isAlreadyVerified ? 'ALREADY_VERIFIED' : 'UNVERIFIED'}`);
-
-    let testRes: GeminiTestResult;
-
-    if (isAlreadyVerified && options?.verifiedResult) {
-      testRes = options.verifiedResult;
-      // [SAVE GEMINI VERIFY]
-      console.log(`[SAVE GEMINI VERIFY]
-- model: ${MODEL_NAME}
-- verification result: SUCCESS (reused verified state)
-- HTTP status if available: 200
-- classified error if failed: NONE`);
-    } else {
-      // Validate credential before saving
-      failureStage = 'VERIFY';
-      testRes = await testGeminiKey(trimmedKey, userEmail);
-
-      // [SAVE GEMINI VERIFY]
-      console.log(`[SAVE GEMINI VERIFY]
-- model: ${MODEL_NAME}
-- verification result: ${testRes.success ? 'SUCCESS' : 'FAILED'}
-- HTTP status if available: ${testRes.httpStatus ?? (testRes.success ? 200 : 'N/A')}
-- classified error if failed: ${testRes.success ? 'NONE' : (testRes.errorType || testRes.code || 'UNKNOWN_ERROR')}`);
-
-      if (!testRes.success) {
-        failureStage = 'VERIFY';
-        console.log(`[SAVE GEMINI END]
-- SUCCESS or FAILURE: FAILURE
-- exact failure stage: VERIFY`);
-
-        return {
-          success: false,
-          error: `Save blocked: ${testRes.message}`,
-          status: testRes.status,
-          testResult: testRes,
-          classifiedError: testRes.errorType
-        };
-      }
-    }
-
-    // Database operation
-    failureStage = 'DB';
-    const { data: existingKey, error: checkError } = await supabase
-      .from('user_api_keys')
-      .select('id')
-      .eq('user_id', userId)
-      .eq('provider', 'gemini')
-      .maybeSingle();
-
-    if (checkError) {
-      console.warn("Could not query existing key, attempting upsert anyway", sanitizeErrorMessage(checkError));
-    }
-
-    const dbOpType = existingKey?.id ? 'UPDATE' : 'INSERT';
-    const commonFields = {
-      api_key: trimmedKey,
-      updated_at: new Date().toISOString()
-    };
-
-    let result;
-    if (existingKey?.id) {
-      result = await supabase
-        .from('user_api_keys')
-        .update(commonFields)
-        .eq('id', existingKey.id);
-    } else {
-      result = await supabase
-        .from('user_api_keys')
-        .insert({
-          user_id: userId,
-          provider: 'gemini',
-          created_at: new Date().toISOString(),
-          ...commonFields
-        });
-    }
-
-    const dbSuccess = !result.error;
-    const redactedDbError = result.error ? redactApiKeyInText(result.error.message) : 'NONE';
-
-    // [SAVE GEMINI DB]
-    console.log(`[SAVE GEMINI DB]
-- database operation started: ${dbOpType} (user_api_keys)
-- database operation success/failure: ${dbSuccess ? 'SUCCESS' : 'FAILURE'}
-- database error code/message (redacted): ${redactedDbError}`);
-
-    if (result.error) {
-      failureStage = 'DB';
-      console.log(`[SAVE GEMINI END]
-- SUCCESS or FAILURE: FAILURE
-- exact failure stage: DB`);
-
-      const dbErrResult: GeminiTestResult = {
-        success: false,
-        provider: 'gemini',
-        credentialType,
-        status: 'database_error',
-        code: 'DATABASE_ERROR',
-        message: 'Database error: Failed to persist API key.'
-      };
-
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== 'object') {
       return {
         success: false,
-        error: 'Database error: Failed to persist API key.',
-        status: 'database_error',
-        testResult: dbErrResult,
-        classifiedError: 'DATABASE_ERROR'
+        error: GEMINI_UI_MESSAGES.TEMPORARY_OUTAGE,
+        status: 'temporary_error',
       };
     }
 
-    console.log(`[Gemini Save] Successfully persisted credential (${redactedKey}) for user ${userEmail}`);
-
-    // Update profiles gemini_status to READY on successful save
-    try {
-      await supabase.from('profiles').update({
-        gemini_status: 'READY',
-        gemini_last_error: null,
-        updated_at: new Date().toISOString()
-      }).eq('id', userId);
-    } catch {
-      // Profile timestamp update fallback
+    if (!data.success) {
+      return {
+        success: false,
+        error: data.error || data.message || GEMINI_UI_MESSAGES.INVALID_KEY,
+        status: (data.status as GeminiTestStatus) || 'invalid',
+        testResult: data.testResult,
+        classifiedError: data.classifiedError,
+      };
     }
-
-    // Resume all paused watchers and clear watcher gemini errors
-    await supabase.from('watchers').update({
-      status: 'active',
-      gemini_status: 'READY',
-      last_gemini_error: null,
-      next_gemini_retry_at: null,
-      updated_at: new Date().toISOString()
-    }).eq('user_id', userId);
-
-    // [SAVE GEMINI POSTCHECK]
-    // A verified key persisted to DB does not perform a redundant second Gemini round-trip
-    console.log(`[SAVE GEMINI POSTCHECK]
-- whether post-save verification occurs: NO (redundant check bypassed)
-- model used: N/A
-- result: N/A
-- classified error: NONE`);
-
-    failureStage = 'NONE';
-    // [SAVE GEMINI END]
-    console.log(`[SAVE GEMINI END]
-- SUCCESS or FAILURE: SUCCESS
-- exact failure stage: NONE`);
 
     return {
       success: true,
-      status: 'connected',
-      testResult: {
-        success: true,
-        provider: 'gemini',
-        credentialType,
-        status: 'connected',
-        model: MODEL_NAME,
-        message: '✓ Gemini credential verified',
-        httpStatus: 200
-      }
+      status: (data.status as GeminiTestStatus) || 'connected',
+      verificationStatus: data.verificationStatus || 'verified',
+      maskedKey: data.maskedKey,
+      credentialType: data.credentialType,
+      message: data.message,
+      testResult: data.testResult,
     };
   } catch (err: any) {
-    const rawErrorMsg = err?.message || String(err);
     const parsed = parseGeminiError(err);
-    console.error(`Exception in saveGeminiKey at stage ${failureStage}:`, redactApiKeyInText(rawErrorMsg));
-
-    // [SAVE GEMINI END]
-    console.log(`[SAVE GEMINI END]
-- SUCCESS or FAILURE: FAILURE
-- exact failure stage: ${failureStage}`);
-
     return {
       success: false,
-      error: parsed.message || "Could not save Gemini API key. Please try again.",
+      error: parsed.message,
       status: parsed.testStatus,
       classifiedError: parsed.classifiedError,
-      testResult: {
+    };
+  }
+}
+
+/**
+ * Retries verification for an already stored (e.g., pending_verification) personal Gemini key on the server.
+ */
+export async function verifySavedGeminiKey(): Promise<{
+  success: boolean;
+  error?: string;
+  message?: string;
+  status?: GeminiTestStatus;
+  verificationStatus?: string;
+  maskedKey?: string;
+  credentialType?: CredentialType;
+  testResult?: GeminiTestResult;
+}> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'You must be logged in to verify your saved API key.' };
+    }
+
+    const response = await fetch('/api/gemini/keys', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        action: 'verify_saved',
+      }),
+    });
+
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== 'object') {
+      return {
         success: false,
-        provider: 'gemini',
-        credentialType,
-        status: parsed.testStatus,
-        code: parsed.code,
-        message: parsed.message
-      }
+        error: GEMINI_UI_MESSAGES.TEMPORARY_OUTAGE,
+        status: 'temporary_error',
+      };
+    }
+
+    return {
+      success: Boolean(data.success),
+      status: (data.status as GeminiTestStatus) || (data.success ? 'connected' : 'pending_verification'),
+      verificationStatus: data.verificationStatus,
+      maskedKey: data.maskedKey,
+      credentialType: data.credentialType,
+      message: data.message,
+      error: data.error,
+      testResult: data.testResult,
+    };
+  } catch (err: any) {
+    const parsed = parseGeminiError(err);
+    return {
+      success: false,
+      error: parsed.message,
+      status: parsed.testStatus,
     };
   }
 }
@@ -615,32 +571,30 @@ export async function updateGeminiKey(key: string): Promise<{ success: boolean; 
  */
 export async function deleteGeminiKey(): Promise<{ success: boolean; error?: string }> {
   try {
-    const supabase = await getSupabase();
-    const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError || !session?.user) {
-      return { success: false, error: "You must be logged in to delete API keys." };
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'You must be logged in to delete API keys.' };
     }
 
-    const userId = session.user.id;
+    const response = await fetch('/api/gemini/keys', {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
 
-    const { error } = await supabase
-      .from('user_api_keys')
-      .delete()
-      .eq('user_id', userId)
-      .eq('provider', 'gemini');
-
-    if (error) {
-      const safeMsg = redactSecretsInText(error.message);
-      console.warn("Could not delete API key from database:", safeMsg);
-      return { success: false, error: safeMsg };
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.success) {
+      return {
+        success: false,
+        error: data?.error || 'Failed to delete saved API key.',
+      };
     }
 
     return { success: true };
   } catch (err: any) {
-    const safeMsg = sanitizeErrorMessage(err, "An unexpected error occurred.");
-    console.error("Exception in deleteGeminiKey:", safeMsg);
+    const safeMsg = sanitizeErrorMessage(err, 'An unexpected error occurred.');
+    console.error('Exception in deleteGeminiKey:', safeMsg);
     return { success: false, error: safeMsg };
   }
 }
-
-

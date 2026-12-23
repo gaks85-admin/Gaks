@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { createClient } from '@supabase/supabase-js';
 import { generateStrategySummary } from '../../src/lib/strategy-summarizer.js';
+import { parseUserStrategy } from '../../src/lib/strategy-parser.js';
 import { resolveUserGeminiKey } from '../../src/lib/gemini-key-resolver.js';
 import { sanitizeErrorMessage } from '../../src/lib/secret-sanitizer.js';
 
@@ -56,6 +57,16 @@ export default async function strategySummaryHandler(req: Request, res: Response
       return res.status(400).json({
         success: false,
         error: 'Gemini API key is required to generate strategy summary. Please configure your Gemini API key under Settings.'
+      });
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action : 'summarize';
+
+    if (action === 'parse') {
+      const parsedStrategy = await parseUserStrategy(strategyText, keyRes.apiKey);
+      return res.status(200).json({
+        success: true,
+        parsed_strategy: parsedStrategy
       });
     }
 

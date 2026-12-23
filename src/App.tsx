@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useLiveRates } from './hooks/useLiveRates';
 import { supabase } from './supabaseClient';
-import { getGeminiKey, saveGeminiKey, deleteGeminiKey, testGeminiKey, GeminiTestResult, GeminiTestStatus, parseGeminiError, classifyCredentialType } from './lib/apiKeys';
+import { getGeminiKeyStatus, saveGeminiKey, deleteGeminiKey, testGeminiKey, verifySavedGeminiKey, GeminiTestResult, parseGeminiError, classifyCredentialType } from './lib/apiKeys';
 import { getPropFirmSettings, savePropFirmSettings, PropFirmSettings } from './lib/prop-firm-service';
 import { toCanonicalSymbol, toDisplaySymbol, normalizeSymbol } from '../lib/market-utils';
-import { parseUserStrategy } from "./lib/strategy-parser";
 import { compileStrategy } from './lib/strategy-compiler';
 import {
   encodeAccountTypeWithSpread,
@@ -240,6 +239,8 @@ export default function App() {
 
   // Gemini API Key States
   const [geminiKey, setGeminiKey] = useState('');
+  const [geminiMaskedKey, setGeminiMaskedKey] = useState<string | null>(null);
+  const [geminiSavedCredType, setGeminiSavedCredType] = useState<'standard' | 'authorization' | 'unknown'>('unknown');
   const [isGeminiKeyLoading, setIsGeminiKeyLoading] = useState(false);
   const [isGeminiKeySaving, setIsGeminiKeySaving] = useState(false);
   const [isGeminiKeyTesting, setIsGeminiKeyTesting] = useState(false);
@@ -248,6 +249,7 @@ export default function App() {
   const [geminiTestResult, setGeminiTestResult] = useState<GeminiTestResult | null>(null);
   const [geminiKeySuccess, setGeminiKeySuccess] = useState<string | null>(null);
   const [geminiKeyError, setGeminiKeyError] = useState<string | null>(null);
+  const isTestingGeminiRef = useRef(false);
 
   // Watcher Engine States
   const [isWatcherActive, setIsWatcherActive] = useState(false);
@@ -1157,12 +1159,25 @@ export default function App() {
       try {
         console.log(`[Strategy Parser] Strategy received: ${selectedStrat.name}`);
         let parsedJson = null;
-        const geminiKey = await getGeminiKey();
-        
-        if (geminiKey) {
+        if (geminiKeyExists && session?.access_token) {
           try {
-            parsedJson = await parseUserStrategy(selectedStrat.text, geminiKey);
-            console.log("[Strategy Parser] Parsed JSON:", parsedJson);
+            const parseRes = await fetch('/api/strategy/summary', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${session.access_token}`
+              },
+              body: JSON.stringify({
+                action: 'parse',
+                strategyText: selectedStrat.text,
+                userId: session.user.id
+              })
+            });
+            const parseData = await parseRes.json().catch(() => null);
+            if (parseRes.ok && parseData?.success) {
+              parsedJson = parseData.parsed_strategy || null;
+              console.log("[Strategy Parser] Parsed JSON:", parsedJson);
+            }
           } catch (parseError) {
             console.error("[Strategy Parser] Parse failed:", parseError instanceof Error ? parseError.message.replace(/AIza[A-Za-z0-9_-]{20,}|\bAQ\.?[A-Za-z0-9_-]{10,}/g, '[REDACTED_GEMINI_KEY]') : 'Parse error');
           }
@@ -1854,20 +1869,23 @@ export default function App() {
     }
   };
 
-  // Load Gemini key
+  // Load Gemini key status (masked metadata only — never exposes full stored key)
   const loadUserGeminiKey = async () => {
     setIsGeminiKeyLoading(true);
     setGeminiKeySuccess(null);
     setGeminiKeyError(null);
     try {
-      const key = await getGeminiKey();
-      if (key) {
-        setGeminiKey(key);
+      const info = await getGeminiKeyStatus();
+      setGeminiKey('');
+      if (info.configured) {
         setGeminiKeyExists(true);
-        setGeminiStatus('connected');
+        setGeminiMaskedKey(info.maskedKey);
+        setGeminiSavedCredType(info.credentialType);
+        setGeminiStatus(info.status || 'connected');
       } else {
-        setGeminiKey('');
         setGeminiKeyExists(false);
+        setGeminiMaskedKey(null);
+        setGeminiSavedCredType('unknown');
         setGeminiStatus('not_connected');
       }
     } catch (err: any) {
@@ -1879,24 +1897,33 @@ export default function App() {
   };
 
   const handleTestGeminiKey = async () => {
+    if (isTestingGeminiRef.current || isGeminiKeyTesting || isGeminiKeySaving) {
+      return;
+    }
+
     setGeminiKeySuccess(null);
     setGeminiKeyError(null);
     setGeminiTestResult(null);
     const trimmed = geminiKey.trim();
     if (!trimmed) {
+      if (geminiKeyExists) {
+        await handleRetrySavedGeminiVerification();
+        return;
+      }
       const res: GeminiTestResult = {
         success: false,
         provider: 'gemini',
         credentialType: 'unknown',
         status: 'invalid',
         code: 'CREDENTIAL_REQUIRED',
-        message: 'Credential required.'
+        message: 'Your Gemini API key is invalid. Check the key and try again.'
       };
       setGeminiTestResult(res);
       setGeminiStatus('invalid');
       return;
     }
 
+    isTestingGeminiRef.current = true;
     setIsGeminiKeyTesting(true);
     try {
       const userEmail = session?.user?.email || undefined;
@@ -1904,7 +1931,7 @@ export default function App() {
       setGeminiTestResult(res);
       setGeminiStatus(res.status);
       if (res.success) {
-        triggerNotification("✓ Gemini credential verified", "success");
+        triggerNotification(res.message, "success");
       } else {
         triggerNotification(res.message, "info");
       }
@@ -1924,17 +1951,75 @@ export default function App() {
       setGeminiStatus(parsed.testStatus);
       triggerNotification(parsed.message, "info");
     } finally {
+      isTestingGeminiRef.current = false;
+      setIsGeminiKeyTesting(false);
+    }
+  };
+
+  const handleRetrySavedGeminiVerification = async () => {
+    if (isTestingGeminiRef.current || isGeminiKeyTesting || isGeminiKeySaving) {
+      return;
+    }
+
+    setGeminiKeySuccess(null);
+    setGeminiKeyError(null);
+    setGeminiTestResult(null);
+    isTestingGeminiRef.current = true;
+    setIsGeminiKeyTesting(true);
+    try {
+      const res = await verifySavedGeminiKey();
+      if (res.testResult) {
+        setGeminiTestResult(res.testResult);
+      }
+      if (res.maskedKey) setGeminiMaskedKey(res.maskedKey);
+      if (res.credentialType) setGeminiSavedCredType(res.credentialType);
+
+      if (res.success) {
+        setGeminiKeyExists(true);
+        setGeminiStatus('connected');
+        setWatcherErrorMessage(null);
+        setGeminiKeySuccess(res.message || 'Gemini API key verified successfully.');
+        triggerNotification(res.message || 'Gemini API key verified successfully.', 'success');
+      } else {
+        const nextStatus = res.status || 'pending_verification';
+        setGeminiStatus(nextStatus);
+        const msg = res.message || res.error || 'Google Gemini is temporarily unavailable. Your key has not been marked invalid.';
+        if (nextStatus === 'pending_verification') {
+          setGeminiTestResult(res.testResult || {
+            success: false,
+            provider: 'gemini',
+            credentialType: res.credentialType || geminiSavedCredType,
+            status: 'temporary_error',
+            message: msg,
+            isTemporaryOutage: true,
+            canSaveAsPending: true
+          });
+        } else {
+          setGeminiKeyError(msg);
+        }
+        triggerNotification(msg, 'info');
+      }
+    } catch (err: any) {
+      const parsed = parseGeminiError(err);
+      setGeminiKeyError(parsed.message);
+      setGeminiStatus(parsed.testStatus);
+      triggerNotification(parsed.message, 'info');
+    } finally {
+      isTestingGeminiRef.current = false;
       setIsGeminiKeyTesting(false);
     }
   };
 
   const handleSaveGeminiKey = async () => {
+    if (isGeminiKeySaving || isGeminiKeyTesting) {
+      return;
+    }
     setGeminiKeySuccess(null);
     setGeminiKeyError(null);
     const trimmed = geminiKey.trim();
     if (!trimmed) {
-      setGeminiKeyError("Credential required.");
-      triggerNotification("Credential required.", "info");
+      setGeminiKeyError("Your Gemini API key is invalid. Check the key and try again.");
+      triggerNotification("Your Gemini API key is invalid. Check the key and try again.", "info");
       return;
     }
 
@@ -1955,10 +2040,21 @@ export default function App() {
       }
       if (result.success) {
         setGeminiKeyExists(true);
-        setGeminiStatus(result.status || 'connected');
-        setWatcherErrorMessage(null);
-        setGeminiKeySuccess(geminiKeyExists ? "Gemini credential updated successfully!" : "Gemini credential saved successfully!");
-        triggerNotification(geminiKeyExists ? "Gemini credential updated!" : "Gemini credential saved!", "success");
+        setGeminiKey('');
+        if (result.maskedKey) setGeminiMaskedKey(result.maskedKey);
+        if (result.credentialType) setGeminiSavedCredType(result.credentialType);
+
+        if (result.verificationStatus === 'pending_verification' || result.status === 'pending_verification') {
+          setGeminiStatus('pending_verification');
+          const pendingMsg = 'Saved securely as pending verification. Google Gemini is temporarily unavailable; your key has not been marked invalid.';
+          setGeminiKeySuccess(pendingMsg);
+          triggerNotification('Saved as pending verification.', 'info');
+        } else {
+          setGeminiStatus(result.status || 'connected');
+          setWatcherErrorMessage(null);
+          setGeminiKeySuccess(result.message || 'Gemini API key verified successfully.');
+          triggerNotification(result.message || 'Gemini API key verified successfully.', 'success');
+        }
       } else {
         const errorMsg = result.error || "Could not save Gemini API key. Please try again.";
         setGeminiKeyError(errorMsg);
@@ -1991,6 +2087,8 @@ export default function App() {
       const result = await deleteGeminiKey();
       if (result.success) {
         setGeminiKey('');
+        setGeminiMaskedKey(null);
+        setGeminiSavedCredType('unknown');
         setGeminiKeyExists(false);
         setGeminiStatus('not_connected');
         setGeminiKeySuccess("Gemini API key deleted successfully!");
@@ -2027,6 +2125,11 @@ export default function App() {
 
     if (!geminiKeyExists) {
       setWatcherErrorMessage("Gemini API key is required to activate Market Watcher. Please configure your Gemini API key under Settings.");
+      return;
+    }
+
+    if (geminiStatus === 'pending_verification' || geminiStatus === 'invalid') {
+      setWatcherErrorMessage("Your Gemini API key is not verified yet. Please retry verification under Settings before activating Market Watcher.");
       return;
     }
 
@@ -3520,12 +3623,15 @@ export default function App() {
               geminiKey={geminiKey}
               setGeminiKey={setGeminiKey}
               geminiKeyExists={geminiKeyExists}
+              geminiMaskedKey={geminiMaskedKey}
+              geminiSavedCredType={geminiSavedCredType}
               handleSaveGeminiKey={handleSaveGeminiKey}
               isGeminiKeySaving={isGeminiKeySaving}
               handleLogout={handleLogout}
               theme={theme}
               toggleTheme={toggleTheme}
               handleTestGeminiKey={handleTestGeminiKey}
+              handleRetrySavedGeminiVerification={handleRetrySavedGeminiVerification}
               isGeminiKeyTesting={isGeminiKeyTesting}
               geminiTestResult={geminiTestResult}
               geminiStatus={geminiStatus}
