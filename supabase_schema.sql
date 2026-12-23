@@ -612,8 +612,8 @@ CREATE TABLE IF NOT EXISTS public.watcher_evaluations (
     gemini_result TEXT,
     trade_sent BOOLEAN,
     trade_reason TEXT,
-    scan_duration_ms INTEGER,
-    gemini_duration_ms INTEGER,
+    scan_duration_ms BIGINT,
+    gemini_duration_ms BIGINT,
     execution_source TEXT DEFAULT 'THEORETICAL',
     created_at TIMESTAMPTZ DEFAULT NOW()
 );

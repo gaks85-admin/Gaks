@@ -18,17 +18,60 @@ export interface EvaluationRecord {
   failed_mandatory_rules?: string[];
   failed_optional_rules?: string[];
   gemini_used: boolean;
-  gemini_result?: string;
+  gemini_result?: string | null;
   trade_sent: boolean;
-  trade_reason?: string;
+  trade_reason?: string | null;
   scan_duration_ms: number;
-  gemini_duration_ms?: number;
+  gemini_duration_ms?: number | null;
   execution_source?: string;
-  created_at?: string;
+  created_at?: string | number;
   decision_snapshot?: any;
   historical_probability?: number;
   sample_size?: number;
   confidence_level?: string;
+}
+
+/**
+ * Normalizes a numeric millisecond value for PostgreSQL BIGINT storage without
+ * 32-bit integer truncation and without multiplying already-ms values by 1000.
+ */
+export function normalizeBigIntMs(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return null;
+  const rounded = Math.round(num);
+  if (!Number.isSafeInteger(rounded)) return null;
+  return Math.max(0, rounded);
+}
+
+/**
+ * Normalizes TIMESTAMPTZ values (ISO strings or numeric millisecond Unix timestamps)
+ * without truncating or re-multiplying millisecond timestamps by 1000.
+ */
+export function normalizeEvaluationCreatedAt(value?: string | number | Date | null): string {
+  if (value instanceof Date) {
+    return Number.isFinite(value.getTime()) ? value.toISOString() : new Date().toISOString();
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return new Date().toISOString();
+    const dt = new Date(Math.round(value));
+    return Number.isFinite(dt.getTime()) ? dt.toISOString() : new Date().toISOString();
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{11,}$/.test(trimmed)) {
+      const ms = Number(trimmed);
+      if (Number.isSafeInteger(ms)) {
+        const dt = new Date(ms);
+        if (Number.isFinite(dt.getTime())) return dt.toISOString();
+      }
+    }
+    if (trimmed.length > 0) {
+      const parsed = new Date(trimmed);
+      if (Number.isFinite(parsed.getTime())) return parsed.toISOString();
+    }
+  }
+  return new Date().toISOString();
 }
 
 /**
@@ -39,8 +82,13 @@ export async function recordEvaluation(
   supabase: any,
   record: EvaluationRecord
 ): Promise<boolean> {
-  const startTime = Date.now();
   let storedSuccessfully = false;
+
+  const normalizedScanDuration = normalizeBigIntMs(record.scan_duration_ms) ?? 0;
+  const normalizedGeminiDuration =
+    record.gemini_duration_ms === null || record.gemini_duration_ms === undefined
+      ? null
+      : (normalizeBigIntMs(record.gemini_duration_ms) || null);
 
   const payload = {
     user_id: record.user_id,
@@ -59,9 +107,9 @@ export async function recordEvaluation(
     gemini_result: record.gemini_result || null,
     trade_sent: record.trade_sent,
     trade_reason: record.trade_reason || null,
-    scan_duration_ms: record.scan_duration_ms,
-    gemini_duration_ms: record.gemini_duration_ms || null,
-    created_at: record.created_at || new Date().toISOString(),
+    scan_duration_ms: normalizedScanDuration,
+    gemini_duration_ms: normalizedGeminiDuration,
+    created_at: normalizeEvaluationCreatedAt(record.created_at),
     decision_snapshot: record.decision_snapshot || {}
   };
 

@@ -2257,7 +2257,7 @@ Reason: ${activeValidation.reason}`);
       addLog("Cron Started", "success");
       addLog("Watcher Due / Grace Window Passed", "success");
 
-      let scanStart: number = 0;
+      let scanStart: number = Date.now();
       try {
         addLog("Watcher Loaded", "success");
         addLog(`Pair: ${selectedPair}`);
