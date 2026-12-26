@@ -662,6 +662,27 @@ test('6. enrichAdminUsers surfaces prop_firm_risk and recovery_required accurate
   assert.equal(personalB.prop_firm_risk.recovery_required, false);
 });
 
+test('7. enrichAdminUsers detects 4/3 consecutive losses from trade_learning even without persisted risk state row', async () => {
+  const mock = createStatefulMockSupabase({
+    users: [PRIMARY_ADMIN, TRADER_A],
+    prop_firm_settings: [makePropFirmSettings(TRADER_A.id)],
+    trade_learning: [
+      { id: 'tl-1', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 10) },
+      { id: 'tl-2', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 11) },
+      { id: 'tl-3', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 12) },
+      { id: 'tl-4', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 13) },
+    ],
+  });
+
+  const users = await enrichAdminUsers(mock.client);
+  const traderA = users.find((u) => u.id === TRADER_A.id);
+  assert.ok(traderA);
+  assert.equal(traderA.prop_firm_risk.is_prop_firm, true);
+  assert.equal(traderA.prop_firm_risk.account_consecutive_losses, 4);
+  assert.equal(traderA.prop_firm_risk.account_streak_paused, true);
+  assert.equal(traderA.prop_firm_risk.recovery_required, true);
+});
+
 async function run() {
   let passed = 0;
   for (const t of tests) {

@@ -819,15 +819,17 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     tradingPrefsRows,
     propSettingsRows,
     circuitRows,
+    tradeLearningRows,
   ] = await Promise.all([
     supabase.from('profiles').select('*'),
     safeSelect(supabase.from('watchers').select('*').order('updated_at', { ascending: false })),
-    safeSelect(supabase.from('telegram_connections').select('user_id, connected')),
-    safeSelect(supabase.from('user_api_keys').select('user_id, provider, api_key')),
+    safeSelect(supabase.from('telegram_connections').select('*')),
+    safeSelect(supabase.from('user_api_keys').select('*')),
     safeSelect(supabase.from('prop_firm_account_risk_states').select('*')),
-    safeSelect(supabase.from('trading_preferences').select('user_id, account_type')),
-    safeSelect(supabase.from('prop_firm_settings').select('user_id, firm_name, account_size, max_overall_drawdown_pct')),
-    safeSelect(supabase.from('prop_firm_watcher_circuit_states').select('user_id, watcher_id, paused, consecutive_losses, pause_reason')),
+    safeSelect(supabase.from('trading_preferences').select('*')),
+    safeSelect(supabase.from('prop_firm_settings').select('*')),
+    safeSelect(supabase.from('prop_firm_watcher_circuit_states').select('*')),
+    safeSelect(supabase.from('trade_learning').select('*')),
   ]);
 
   if (pErr) throw pErr;
@@ -877,6 +879,14 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     circuitsByUser.set(c.user_id, list);
   }
 
+  const tradesByUser = new Map<string, any[]>();
+  for (const tl of tradeLearningRows || []) {
+    if (!tl?.user_id) continue;
+    const list = tradesByUser.get(tl.user_id) || [];
+    list.push(tl);
+    tradesByUser.set(tl.user_id, list);
+  }
+
   return (profiles || []).map((u: any) => {
     const userWatchers = watchersByUser.get(u.id) || [];
     const activeWatchers = userWatchers.filter((w: any) => w.status === 'active');
@@ -884,11 +894,36 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     const riskRow = riskStateMap.get(u.id) || null;
     const propSetting = propSettingsMap.get(u.id) || null;
     const userCircuits = (circuitsByUser.get(u.id) || []).filter((c: any) => Boolean(c.paused));
+    const userTrades = tradesByUser.get(u.id) || [];
     const rawAcctType = prefsTypeMap.get(u.id) || primaryWatcher?.account_type || '';
     const isPropFirm =
       rawAcctType.toLowerCase().startsWith('prop') || Boolean(riskRow) || Boolean(propSetting);
 
-    const accountStreakPaused = Boolean(riskRow?.account_streak_paused);
+    // Derive live account consecutive losses since last recovery reset so UI stays accurate even before DB migration
+    const resetMs = riskRow?.account_recovery_reset_at
+      ? Date.parse(String(riskRow.account_recovery_reset_at))
+      : NaN;
+    const sortedTradesAsc = [...userTrades].sort((a, b) => {
+      const tA = new Date(a.closed_at || a.created_at || a.opened_at || 0).getTime() || 0;
+      const tB = new Date(b.closed_at || b.created_at || b.opened_at || 0).getTime() || 0;
+      return tA - tB;
+    });
+    let computedConsecutiveLosses = 0;
+    for (const t of sortedTradesAsc) {
+      const rawTs = t.closed_at || t.created_at || t.opened_at;
+      const ms = rawTs ? new Date(rawTs).getTime() : NaN;
+      if (Number.isFinite(resetMs) && Number.isFinite(ms) && ms <= resetMs) continue;
+      const outcome = String(t.outcome || '').trim().toUpperCase();
+      if (outcome === 'LOSS') computedConsecutiveLosses += 1;
+      else if (outcome === 'WIN' || outcome === 'BREAKEVEN') computedConsecutiveLosses = 0;
+    }
+
+    const streakThreshold = 3;
+    const persistedConsecutiveLosses = Number(riskRow?.account_consecutive_losses || 0);
+    const effectiveConsecutiveLosses = Math.max(persistedConsecutiveLosses, computedConsecutiveLosses);
+    const accountStreakPaused =
+      Boolean(riskRow?.account_streak_paused) ||
+      (isPropFirm && effectiveConsecutiveLosses >= streakThreshold);
     const drawdownSafetyPaused = Boolean(riskRow?.drawdown_safety_paused);
     const permanentDrawdownLocked = Boolean(riskRow?.permanent_drawdown_locked);
     const initialAcctSize = Number(riskRow?.initial_account_size || propSetting?.account_size || 0);
@@ -914,9 +949,13 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
         firm_name: propSetting?.firm_name || null,
         risk_mode: riskRow?.risk_mode || null,
         account_streak_paused: accountStreakPaused,
-        account_streak_pause_reason: riskRow?.account_streak_pause_reason || null,
+        account_streak_pause_reason:
+          riskRow?.account_streak_pause_reason ||
+          (accountStreakPaused
+            ? `Account-wide pause: ${effectiveConsecutiveLosses}/${streakThreshold} consecutive losses across account watchers.`
+            : null),
         account_streak_paused_at: riskRow?.account_streak_paused_at || null,
-        account_consecutive_losses: Number(riskRow?.account_consecutive_losses || 0),
+        account_consecutive_losses: effectiveConsecutiveLosses,
         drawdown_safety_paused: drawdownSafetyPaused,
         drawdown_safety_pause_reason: riskRow?.drawdown_safety_pause_reason || null,
         drawdown_safety_paused_at: riskRow?.drawdown_safety_paused_at || null,
@@ -928,7 +967,9 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
         paused_circuits_count: userCircuits.length,
         recovery_authorized_at: riskRow?.recovery_authorized_at || null,
         recovery_authorized_by: riskRow?.recovery_authorized_by || null,
-        recovery_required: !permanentDrawdownLocked && (accountStreakPaused || drawdownSafetyPaused),
+        recovery_required:
+          !permanentDrawdownLocked &&
+          (accountStreakPaused || drawdownSafetyPaused || userCircuits.length > 0),
       },
       watchers: userWatchers.map((w: any) => ({
         id: w.id,

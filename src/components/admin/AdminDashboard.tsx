@@ -1422,6 +1422,8 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
   const [recoveryConfirmOpen, setRecoveryConfirmOpen] = useState(false);
   const [recoveryNote, setRecoveryNote] = useState('');
   const [recoverySubmitting, setRecoverySubmitting] = useState(false);
+  const [recoveryPickerOpen, setRecoveryPickerOpen] = useState(false);
+  const [recoveryPickerUserId, setRecoveryPickerUserId] = useState('');
 
   const loadUserRecoveryStatus = useCallback(async (targetUserId: string) => {
     setRecoveryStatusLoading(true);
@@ -1611,6 +1613,26 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
   const totalPages = Math.ceil(sortedUsers.length / itemsPerPage);
   const currentUsers = sortedUsers.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
+  const recoveryPendingUsers = users.filter(
+    (u) => u.prop_firm_risk?.recovery_required && !u.prop_firm_risk?.permanent_drawdown_locked
+  );
+  const propFirmUsers = users.filter((u) => u.prop_firm_risk?.is_prop_firm);
+
+  const handleOpenTopRecoveryAction = () => {
+    if (recoveryPendingUsers.length === 1) {
+      openUserInspection(recoveryPendingUsers[0], true);
+      return;
+    }
+    if (recoveryPendingUsers.length === 0 && propFirmUsers.length === 1) {
+      openUserInspection(propFirmUsers[0], true);
+      return;
+    }
+    const defaultTarget =
+      recoveryPendingUsers[0]?.id || propFirmUsers[0]?.id || sortedUsers[0]?.id || '';
+    setRecoveryPickerUserId(defaultTarget);
+    setRecoveryPickerOpen(true);
+  };
+
   return (
     <div className="p-6 space-y-6">
       {/* Header & Controls */}
@@ -1620,6 +1642,24 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
           <p className="text-xs text-zinc-500">Audit registered users, check integration status, or manage their market scanners.</p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={handleOpenTopRecoveryAction}
+            className={`px-3 py-2 text-xs font-bold rounded-xl border transition-colors cursor-pointer flex items-center gap-1.5 ${
+              recoveryPendingUsers.length > 0
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800'
+            }`}
+            title="Inspect and authorize Prop Firm account recovery"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Authorize Account Recovery
+            {recoveryPendingUsers.length > 0 && (
+              <span className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-[10px]">
+                {recoveryPendingUsers.length}
+              </span>
+            )}
+          </button>
           <select 
             value={aiStatusFilter}
             onChange={e => setAiStatusFilter(e.target.value)}
@@ -1647,6 +1687,38 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
           </button>
         </div>
       </div>
+
+      {recoveryPendingUsers.length > 0 && (
+        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-bold text-amber-700 dark:text-amber-300">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {recoveryPendingUsers.length} Prop Firm {recoveryPendingUsers.length === 1 ? 'account is' : 'accounts are'} paused and waiting for recovery authorization
+            </span>
+          </div>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-amber-500/20">
+            {recoveryPendingUsers.map((pu) => (
+              <div key={pu.id} className="flex items-center justify-between gap-3 w-full">
+                <div className="text-[11px] text-zinc-700 dark:text-zinc-300">
+                  <strong className="text-zinc-950 dark:text-white">{pu.email}</strong>
+                  <span className="text-zinc-500 ml-2">
+                    {pu.prop_firm_risk?.account_streak_pause_reason ||
+                      pu.prop_firm_risk?.drawdown_safety_pause_reason ||
+                      `${pu.prop_firm_risk?.account_consecutive_losses || 0} consecutive losses`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openUserInspection(pu, true)}
+                  className="px-3 py-1.5 text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-zinc-950 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Authorize Account Recovery
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {actionError && (
         <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 dark:text-rose-400 flex items-center justify-between gap-3">
@@ -1801,10 +1873,14 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                     </td>
                     <td className="py-4 px-5">
                       <div className="flex items-center justify-end gap-2">
-                        {user.prop_firm_risk?.recovery_required && !user.prop_firm_risk?.permanent_drawdown_locked && (
+                        {user.prop_firm_risk?.is_prop_firm && !user.prop_firm_risk?.permanent_drawdown_locked && (
                           <button
                             onClick={() => openUserInspection(user, true)}
-                            className="px-2.5 py-1 text-[10px] font-bold bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 rounded-lg hover:bg-amber-500/25 transition-colors cursor-pointer flex items-center gap-1"
+                            className={`px-2.5 py-1 text-[10px] font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 border ${
+                              user.prop_firm_risk?.recovery_required
+                                ? 'bg-amber-500/15 border-amber-500/35 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                                : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800'
+                            }`}
                             title="Authorize Prop Firm Account Recovery"
                           >
                             <RotateCcw className="w-3 h-3" /> Authorize Recovery
@@ -1875,6 +1951,68 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Account Picker Modal for Header Authorize Account Recovery */}
+      {recoveryPickerOpen && (
+        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
+          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4 animate-fade-in text-zinc-950 dark:text-white">
+            <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3">
+              <div>
+                <h4 className="text-sm font-bold text-zinc-950 dark:text-white">Authorize Account Recovery</h4>
+                <p className="text-[11px] text-zinc-500 mt-0.5">Select a user account to inspect Prop Firm pause status and authorize recovery.</p>
+              </div>
+              <button
+                onClick={() => setRecoveryPickerOpen(false)}
+                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 block">
+                Target User Account
+              </label>
+              <select
+                value={recoveryPickerUserId}
+                onChange={(e) => setRecoveryPickerUserId(e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-amber-500"
+              >
+                {(propFirmUsers.length > 0 ? propFirmUsers : sortedUsers).map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.email}
+                    {u.prop_firm_risk?.recovery_required ? ' — Recovery Needed' : u.prop_firm_risk?.is_prop_firm ? ' — Prop Firm' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex gap-2 pt-2">
+              <button
+                type="button"
+                disabled={!recoveryPickerUserId}
+                onClick={() => {
+                  const chosen = users.find((u) => u.id === recoveryPickerUserId);
+                  setRecoveryPickerOpen(false);
+                  if (chosen) {
+                    openUserInspection(chosen, true);
+                  }
+                }}
+                className="flex-1 py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" /> Check Status &amp; Authorize Recovery
+              </button>
+              <button
+                type="button"
+                onClick={() => setRecoveryPickerOpen(false)}
+                className="py-2.5 px-3 rounded-xl bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-xs font-bold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
