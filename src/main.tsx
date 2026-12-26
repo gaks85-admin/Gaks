@@ -5,7 +5,15 @@ import './index.css';
 import { registerSW } from 'virtual:pwa-register';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({ immediate: true });
+  if (import.meta.env.PROD) {
+    registerSW({ immediate: true });
+  } else {
+    navigator.serviceWorker.getRegistrations().then((registrations) => {
+      registrations.forEach((reg) => {
+        reg.unregister().catch(() => {});
+      });
+    }).catch(() => {});
+  }
 }
 
 interface ErrorBoundaryProps {

@@ -248,10 +248,35 @@ export function parseGeminiError(err: any): ParsedGeminiError {
   };
 }
 
+function isTransientNetworkFailure(err: unknown): boolean {
+  if (!err) return false;
+  const msg = sanitizeErrorMessage(err, '').toLowerCase();
+  const name = typeof (err as any)?.name === 'string' ? (err as any).name.toLowerCase() : '';
+  return (
+    name === 'abortError'.toLowerCase() ||
+    msg.includes('failed to fetch') ||
+    msg.includes('fetch failed') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('load failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('etimedout')
+  );
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function getAccessToken(): Promise<string | null> {
-  const supabase = await getSupabase();
-  const { data: { session } } = await supabase.auth.getSession();
-  return session?.access_token || null;
+  try {
+    const supabase = await getSupabase();
+    const { data: { session } } = await supabase.auth.getSession();
+    return session?.access_token || null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -259,34 +284,74 @@ async function getAccessToken(): Promise<string | null> {
  * Never returns the raw stored API key to the browser.
  */
 export async function getGeminiKeyStatus(): Promise<GeminiKeyStatusInfo> {
+  const notConnected = (
+    status: GeminiTestStatus = 'not_connected',
+    lastError: string | null = null
+  ): GeminiKeyStatusInfo => ({
+    configured: false,
+    status,
+    verificationStatus: 'not_connected',
+    maskedKey: null,
+    credentialType: 'unknown',
+    lastError,
+  });
+
   try {
-    const token = await getAccessToken();
-    if (!token) {
-      return {
-        configured: false,
-        status: 'not_connected',
-        verificationStatus: 'not_connected',
-        maskedKey: null,
-        credentialType: 'unknown',
-      };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return notConnected('network_error', 'You appear to be offline.');
     }
 
-    const response = await fetch('/api/gemini/keys', {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    });
+    const token = await getAccessToken();
+    if (!token) {
+      return notConnected('not_connected');
+    }
+
+    const retryDelays = [0, 350, 800];
+    let response: Response | null = null;
+    let lastFetchErr: unknown = null;
+
+    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+      if (retryDelays[attempt] > 0) {
+        await delayMs(retryDelays[attempt]);
+      }
+      try {
+        const res = await fetch('/api/gemini/keys', {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (res.status >= 500 && attempt < retryDelays.length - 1) {
+          response = res;
+          continue;
+        }
+        response = res;
+        lastFetchErr = null;
+        break;
+      } catch (err) {
+        lastFetchErr = err;
+        if (!isTransientNetworkFailure(err) || attempt === retryDelays.length - 1) {
+          break;
+        }
+      }
+    }
+
+    if (lastFetchErr || !response) {
+      const safeErr = sanitizeErrorMessage(lastFetchErr, 'Failed to fetch');
+      if (isTransientNetworkFailure(lastFetchErr)) {
+        console.warn('Transient network issue in getGeminiKeyStatus:', safeErr);
+        return notConnected('network_error', 'Unable to reach Gemini key status service. Please retry.');
+      }
+      console.error('Exception in getGeminiKeyStatus:', safeErr);
+      return notConnected('not_connected');
+    }
 
     const data = await response.json().catch(() => null);
     if (!response.ok || !data?.success) {
-      return {
-        configured: false,
-        status: 'not_connected',
-        verificationStatus: 'not_connected',
-        maskedKey: null,
-        credentialType: 'unknown',
-      };
+      if (response.status >= 500) {
+        return notConnected('temporary_error', data?.error || null);
+      }
+      return notConnected('not_connected');
     }
 
     return {
@@ -300,14 +365,13 @@ export async function getGeminiKeyStatus(): Promise<GeminiKeyStatusInfo> {
       lastError: data.lastError || null,
     };
   } catch (err) {
-    console.error('Exception in getGeminiKeyStatus:', sanitizeErrorMessage(err));
-    return {
-      configured: false,
-      status: 'not_connected',
-      verificationStatus: 'not_connected',
-      maskedKey: null,
-      credentialType: 'unknown',
-    };
+    const safeErr = sanitizeErrorMessage(err);
+    if (isTransientNetworkFailure(err)) {
+      console.warn('Transient network issue in getGeminiKeyStatus:', safeErr);
+      return notConnected('network_error', 'Unable to reach Gemini key status service. Please retry.');
+    }
+    console.error('Exception in getGeminiKeyStatus:', safeErr);
+    return notConnected('not_connected');
   }
 }
 

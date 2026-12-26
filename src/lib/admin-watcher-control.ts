@@ -1,4 +1,10 @@
 import { sanitizeErrorMessage } from './secret-sanitizer.js';
+import {
+  authorizePropFirmAccountRecovery,
+  getPropFirmRiskDashboardSnapshot,
+} from './prop-firm-adaptive-risk.js';
+import { resolveAuthoritativeAccountConfig } from './account-config-resolver.js';
+import { defaultMarketDataService } from './market-data-service.js';
 
 export interface AdminStopReceipt {
   watcherId: string;
@@ -561,14 +567,268 @@ export async function enrichAdminWatchers(supabase: any): Promise<any[]> {
   });
 }
 
+function buildAdminPriceQuoteLoader() {
+  return async (sym: string): Promise<number | null> => {
+    try {
+      const md = await defaultMarketDataService.getMarketData({
+        symbol: sym,
+        timeframe: 'M5',
+        requiredCount: 5,
+        purpose: 'admin_recovery_floating_pnl',
+      });
+      if (md?.isValid && Array.isArray(md.candles) && md.candles.length > 0) {
+        const last = md.candles[md.candles.length - 1];
+        const closePrice = Number(last?.close);
+        if (Number.isFinite(closePrice) && closePrice > 0) {
+          return closePrice;
+        }
+      }
+    } catch {
+      // Fail closed cleanly inside prop-firm evaluator if live price is needed
+    }
+    return null;
+  };
+}
+
+export async function getPropFirmRecoveryStatusAsAdmin(params: {
+  supabase: any;
+  targetUserId: string;
+}): Promise<{
+  ok: boolean;
+  statusCode: number;
+  isPropFirm: boolean;
+  snapshot?: any;
+  error?: string;
+}> {
+  const cleanUserId = typeof params.targetUserId === 'string' ? params.targetUserId.trim() : '';
+  if (!cleanUserId) {
+    return { ok: false, statusCode: 400, isPropFirm: false, error: 'Target User ID is required.' };
+  }
+
+  try {
+    const accountConfig = await resolveAuthoritativeAccountConfig({
+      userId: cleanUserId,
+      supabase: params.supabase,
+    });
+
+    if (!accountConfig.valid || accountConfig.accountType !== 'prop') {
+      return {
+        ok: true,
+        statusCode: 200,
+        isPropFirm: false,
+        snapshot: null,
+        error: accountConfig.valid ? undefined : accountConfig.errorMessage,
+      };
+    }
+
+    const snapRes = await getPropFirmRiskDashboardSnapshot({
+      supabase: params.supabase,
+      userId: cleanUserId,
+      propFirmSettings: accountConfig.propFirmSettings,
+      runtimeOverride: {
+        priceQuoteLoader: buildAdminPriceQuoteLoader(),
+      },
+    });
+
+    if (!snapRes.success) {
+      return {
+        ok: false,
+        statusCode: 422,
+        isPropFirm: true,
+        snapshot: null,
+        error: snapRes.error || 'Could not load Prop Firm account risk snapshot.',
+      };
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      isPropFirm: true,
+      snapshot: snapRes.snapshot,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      statusCode: 500,
+      isPropFirm: false,
+      error: sanitizeErrorMessage(err),
+    };
+  }
+}
+
+export async function authorizePropFirmRecoveryAsAdmin(params: {
+  supabase: any;
+  targetUserId: string;
+  adminUserId: string;
+  adminEmail: string | null;
+  confirmAcknowledged: boolean;
+  note?: string | null;
+  runtimeOverride?: any;
+}): Promise<{
+  ok: boolean;
+  statusCode: number;
+  code?: string;
+  message?: string;
+  error?: string;
+  snapshot?: any;
+  receipt?: Record<string, any>;
+}> {
+  const { supabase, targetUserId, adminUserId, adminEmail, confirmAcknowledged, note } = params;
+  const cleanUserId = typeof targetUserId === 'string' ? targetUserId.trim() : '';
+
+  if (!cleanUserId) {
+    return { ok: false, statusCode: 400, code: 'USER_ID_REQUIRED', error: 'Target User ID is required.' };
+  }
+  if (!adminUserId) {
+    return { ok: false, statusCode: 403, code: 'FORBIDDEN', error: 'Verified administrator identity is required.' };
+  }
+  if (confirmAcknowledged !== true) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'RECOVERY_AUTHORIZATION_INCOMPLETE',
+      error: 'Explicit recovery confirmation (confirmAcknowledged=true) is required.',
+    };
+  }
+
+  try {
+    const { data: profile, error: profErr } = await supabase
+      .from('profiles')
+      .select('id, email, full_name')
+      .eq('id', cleanUserId)
+      .maybeSingle();
+
+    if (profErr) {
+      return { ok: false, statusCode: 500, error: sanitizeErrorMessage(profErr) };
+    }
+    if (!profile) {
+      return { ok: false, statusCode: 404, code: 'USER_NOT_FOUND', error: `User not found (${cleanUserId}).` };
+    }
+
+    const accountConfig = await resolveAuthoritativeAccountConfig({
+      userId: cleanUserId,
+      supabase,
+    });
+
+    if (accountConfig.accountType !== 'prop') {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: 'NOT_A_PROP_FIRM_ACCOUNT',
+        error: 'This user account is configured as a Personal account, not a Prop Firm account.',
+      };
+    }
+
+    if (!accountConfig.valid) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: accountConfig.errorCode || 'INVALID_ACCOUNT_CONFIG',
+        error: accountConfig.errorMessage || 'User Prop Firm configuration is incomplete or invalid.',
+      };
+    }
+
+    const cleanNote = typeof note === 'string' ? note.trim().slice(0, 500) : '';
+    const authorizedByLabel = (adminEmail && adminEmail.trim()) || adminUserId;
+
+    const recoveryRes = await authorizePropFirmAccountRecovery({
+      supabase,
+      userId: cleanUserId,
+      authorizedBy: authorizedByLabel,
+      note: cleanNote || undefined,
+      confirmAcknowledged: true,
+      propFirmSettings: accountConfig.propFirmSettings,
+      runtimeOverride: params.runtimeOverride || {
+        priceQuoteLoader: buildAdminPriceQuoteLoader(),
+      },
+    });
+
+    if (!recoveryRes.allowed) {
+      const conflictCodes = new Set([
+        'PERMANENT_DRAWDOWN_LOCK_CANNOT_BE_OVERRIDDEN',
+        'COOLDOWN_STILL_ACTIVE',
+        'ROLLING_FIVE_DAY_CAP_ACTIVE',
+        'DAILY_LIMIT_ACTIVE',
+      ]);
+      const statusCode =
+        recoveryRes.reasonCode === 'RECOVERY_AUTHORIZATION_INCOMPLETE'
+          ? 400
+          : conflictCodes.has(recoveryRes.reasonCode)
+            ? 409
+            : 422;
+
+      return {
+        ok: false,
+        statusCode,
+        code: recoveryRes.reasonCode,
+        error: recoveryRes.reason,
+        snapshot: recoveryRes.snapshot,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const receipt = {
+      userId: cleanUserId,
+      email: profile.email || null,
+      username: profile.full_name || profile.email || cleanUserId,
+      authorizedBy: authorizedByLabel,
+      authorizedByUserId: adminUserId,
+      authorizedAt: recoveryRes.snapshot?.recoveryAuthorizedAt || nowIso,
+      note: cleanNote || null,
+      riskMode: recoveryRes.snapshot?.currentRiskMode || 'NORMAL',
+      adaptiveDailyRiskBudget: recoveryRes.snapshot?.adaptiveDailyRiskBudget ?? null,
+      remainingOverallDrawdown: recoveryRes.snapshot?.remainingOverallDrawdown ?? null,
+      reason: recoveryRes.reason,
+    };
+
+    await writeAdminWatcherAuditLog(supabase, 'ADMIN_PROP_FIRM_RECOVERY', receipt);
+
+    return {
+      ok: true,
+      statusCode: 200,
+      code: recoveryRes.reasonCode,
+      message: recoveryRes.reason,
+      snapshot: recoveryRes.snapshot,
+      receipt,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      statusCode: 500,
+      error: sanitizeErrorMessage(err),
+    };
+  }
+}
+
 export async function enrichAdminUsers(supabase: any): Promise<any[]> {
-  const [{ data: profiles, error: pErr }, { data: watchers }, { data: telegramConns }, { data: apiKeys }] =
-    await Promise.all([
-      supabase.from('profiles').select('*'),
-      supabase.from('watchers').select('*').order('updated_at', { ascending: false }),
-      supabase.from('telegram_connections').select('user_id, connected'),
-      supabase.from('user_api_keys').select('user_id, provider, api_key'),
-    ]);
+  const safeSelect = async (promise: Promise<any>) => {
+    try {
+      const res = await promise;
+      return res?.error ? [] : (res?.data || []);
+    } catch {
+      return [];
+    }
+  };
+
+  const [
+    { data: profiles, error: pErr },
+    watchers,
+    telegramConns,
+    apiKeys,
+    propRiskRows,
+    tradingPrefsRows,
+    propSettingsRows,
+    circuitRows,
+  ] = await Promise.all([
+    supabase.from('profiles').select('*'),
+    safeSelect(supabase.from('watchers').select('*').order('updated_at', { ascending: false })),
+    safeSelect(supabase.from('telegram_connections').select('user_id, connected')),
+    safeSelect(supabase.from('user_api_keys').select('user_id, provider, api_key')),
+    safeSelect(supabase.from('prop_firm_account_risk_states').select('*')),
+    safeSelect(supabase.from('trading_preferences').select('user_id, account_type')),
+    safeSelect(supabase.from('prop_firm_settings').select('user_id, firm_name, account_size, max_overall_drawdown_pct')),
+    safeSelect(supabase.from('prop_firm_watcher_circuit_states').select('user_id, watcher_id, paused, consecutive_losses, pause_reason')),
+  ]);
 
   if (pErr) throw pErr;
 
@@ -592,10 +852,51 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     }
   }
 
+  const riskStateMap = new Map<string, any>();
+  for (const r of propRiskRows || []) {
+    if (r?.user_id) riskStateMap.set(r.user_id, r);
+  }
+
+  const prefsTypeMap = new Map<string, string>();
+  for (const tp of tradingPrefsRows || []) {
+    if (tp?.user_id && tp?.account_type) {
+      prefsTypeMap.set(tp.user_id, String(tp.account_type));
+    }
+  }
+
+  const propSettingsMap = new Map<string, any>();
+  for (const ps of propSettingsRows || []) {
+    if (ps?.user_id) propSettingsMap.set(ps.user_id, ps);
+  }
+
+  const circuitsByUser = new Map<string, any[]>();
+  for (const c of circuitRows || []) {
+    if (!c?.user_id) continue;
+    const list = circuitsByUser.get(c.user_id) || [];
+    list.push(c);
+    circuitsByUser.set(c.user_id, list);
+  }
+
   return (profiles || []).map((u: any) => {
     const userWatchers = watchersByUser.get(u.id) || [];
     const activeWatchers = userWatchers.filter((w: any) => w.status === 'active');
     const primaryWatcher = activeWatchers[0] || userWatchers[0] || null;
+    const riskRow = riskStateMap.get(u.id) || null;
+    const propSetting = propSettingsMap.get(u.id) || null;
+    const userCircuits = (circuitsByUser.get(u.id) || []).filter((c: any) => Boolean(c.paused));
+    const rawAcctType = prefsTypeMap.get(u.id) || primaryWatcher?.account_type || '';
+    const isPropFirm =
+      rawAcctType.toLowerCase().startsWith('prop') || Boolean(riskRow) || Boolean(propSetting);
+
+    const accountStreakPaused = Boolean(riskRow?.account_streak_paused);
+    const drawdownSafetyPaused = Boolean(riskRow?.drawdown_safety_paused);
+    const permanentDrawdownLocked = Boolean(riskRow?.permanent_drawdown_locked);
+    const initialAcctSize = Number(riskRow?.initial_account_size || propSetting?.account_size || 0);
+    const currentDdDollar = Number(riskRow?.current_overall_drawdown || 0);
+    const currentDdPct =
+      initialAcctSize > 0
+        ? Math.round(((currentDdDollar / initialAcctSize) * 100) * 100) / 100
+        : 0;
 
     return {
       ...u,
@@ -608,6 +909,27 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
       last_scan_at: primaryWatcher?.last_scan_at || u.last_scan_at || null,
       stopped_at: primaryWatcher?.stopped_at || null,
       active_watchers_count: activeWatchers.length,
+      prop_firm_risk: {
+        is_prop_firm: isPropFirm,
+        firm_name: propSetting?.firm_name || null,
+        risk_mode: riskRow?.risk_mode || null,
+        account_streak_paused: accountStreakPaused,
+        account_streak_pause_reason: riskRow?.account_streak_pause_reason || null,
+        account_streak_paused_at: riskRow?.account_streak_paused_at || null,
+        account_consecutive_losses: Number(riskRow?.account_consecutive_losses || 0),
+        drawdown_safety_paused: drawdownSafetyPaused,
+        drawdown_safety_pause_reason: riskRow?.drawdown_safety_pause_reason || null,
+        drawdown_safety_paused_at: riskRow?.drawdown_safety_paused_at || null,
+        permanent_drawdown_locked: permanentDrawdownLocked,
+        permanent_lock_reason: riskRow?.permanent_lock_reason || null,
+        rolling_five_day_loss: Number(riskRow?.rolling_five_day_loss || 0),
+        cooldown_until: riskRow?.cooldown_until || null,
+        current_overall_drawdown_pct: currentDdPct,
+        paused_circuits_count: userCircuits.length,
+        recovery_authorized_at: riskRow?.recovery_authorized_at || null,
+        recovery_authorized_by: riskRow?.recovery_authorized_by || null,
+        recovery_required: !permanentDrawdownLocked && (accountStreakPaused || drawdownSafetyPaused),
+      },
       watchers: userWatchers.map((w: any) => ({
         id: w.id,
         pair: w.selected_pair || w.symbol || 'N/A',

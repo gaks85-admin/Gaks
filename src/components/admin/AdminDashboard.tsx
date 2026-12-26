@@ -6,7 +6,7 @@ import {
   LayoutDashboard, Users, Eye, Zap, Activity, Settings as SettingsIcon, 
   Shield, Menu, X, Key, MessageSquare, Clock, Heart, Search, RefreshCw, 
   Play, Pause, Trash2, AlertTriangle, CheckCircle2, Power, Terminal, Sliders, Check, ExternalLink, Send, Plus,
-  ShieldCheck, Sparkles, Crosshair, Layers, ArrowUpRight, ArrowDownRight, Info, ChevronDown, ChevronUp, ChevronRight, FileCode, CheckCircle, Target, TrendingUp, TrendingDown
+  ShieldCheck, RotateCcw, Sparkles, Crosshair, Layers, ArrowUpRight, ArrowDownRight, Info, ChevronDown, ChevronUp, ChevronRight, FileCode, CheckCircle, Target, TrendingUp, TrendingDown
 } from 'lucide-react';
 import { supabase } from '../../supabaseClient';
 import { LearningPerformanceView } from '../LearningPerformanceView';
@@ -1414,7 +1414,116 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
   };
 
   const [stopReceipt, setStopReceipt] = useState<any | null>(null);
+  const [recoveryReceipt, setRecoveryReceipt] = useState<any | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [recoveryStatusLoading, setRecoveryStatusLoading] = useState(false);
+  const [recoveryStatusError, setRecoveryStatusError] = useState<string | null>(null);
+  const [recoveryStatusData, setRecoveryStatusData] = useState<{ isPropFirm: boolean; snapshot: any | null } | null>(null);
+  const [recoveryConfirmOpen, setRecoveryConfirmOpen] = useState(false);
+  const [recoveryNote, setRecoveryNote] = useState('');
+  const [recoverySubmitting, setRecoverySubmitting] = useState(false);
+
+  const loadUserRecoveryStatus = useCallback(async (targetUserId: string) => {
+    setRecoveryStatusLoading(true);
+    setRecoveryStatusError(null);
+    try {
+      const res = await fetchWithAuth(`/api/admin/prop-firm/recovery?userId=${encodeURIComponent(targetUserId)}`);
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setRecoveryStatusData({
+          isPropFirm: Boolean(json.isPropFirm),
+          snapshot: json.snapshot || null,
+        });
+      } else {
+        setRecoveryStatusData(null);
+        setRecoveryStatusError(json.error || `Could not load Prop Firm risk status (HTTP ${res.status}).`);
+      }
+    } catch (err: any) {
+      setRecoveryStatusData(null);
+      setRecoveryStatusError(err.message || 'Network error loading Prop Firm risk status.');
+    } finally {
+      setRecoveryStatusLoading(false);
+    }
+  }, [fetchWithAuth]);
+
+  const openUserInspection = (user: any, openRecoveryConfirm = false) => {
+    setSelectedUser(user);
+    setRecoveryConfirmOpen(openRecoveryConfirm);
+    setRecoveryNote('');
+    setRecoveryStatusError(null);
+    setRecoveryStatusData(null);
+    if (user?.id) {
+      loadUserRecoveryStatus(user.id);
+    }
+  };
+
+  const handleAuthorizeRecovery = async (user: any) => {
+    if (!user?.id) return;
+    setRecoverySubmitting(true);
+    setRecoveryStatusError(null);
+    setActionError(null);
+    try {
+      const res = await fetchWithAuth('/api/admin/prop-firm/recovery', {
+        method: 'POST',
+        body: JSON.stringify({
+          userId: user.id,
+          confirmAcknowledged: true,
+          note: recoveryNote.trim() || undefined,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        const msg = json.message || 'Prop Firm account recovery authorized by administrator.';
+        showToast(msg, 'success');
+        if (json.receipt) {
+          setRecoveryReceipt(json.receipt);
+        }
+        setRecoveryConfirmOpen(false);
+        setRecoveryNote('');
+        if (json.snapshot) {
+          setRecoveryStatusData({ isPropFirm: true, snapshot: json.snapshot });
+        } else {
+          loadUserRecoveryStatus(user.id);
+        }
+        setUsers((prev) =>
+          prev.map((u) =>
+            u.id === user.id
+              ? {
+                  ...u,
+                  prop_firm_risk: {
+                    ...(u.prop_firm_risk || {}),
+                    is_prop_firm: true,
+                    risk_mode: json.snapshot?.currentRiskMode || u.prop_firm_risk?.risk_mode,
+                    account_streak_paused: Boolean(json.snapshot?.accountStreakPaused),
+                    drawdown_safety_paused: Boolean(json.snapshot?.drawdownSafetyPaused),
+                    account_consecutive_losses: Number(json.snapshot?.accountConsecutiveLosses ?? 0),
+                    recovery_authorized_at: json.receipt?.authorizedAt || new Date().toISOString(),
+                    recovery_authorized_by: json.receipt?.authorizedBy || null,
+                    recovery_required: false,
+                  },
+                }
+              : u
+          )
+        );
+        fetchUsers();
+      } else {
+        const errMsg = json.error || `Failed to authorize account recovery (HTTP ${res.status}).`;
+        setRecoveryStatusError(errMsg);
+        setActionError(errMsg);
+        showToast(errMsg, 'error');
+        if (json.snapshot) {
+          setRecoveryStatusData({ isPropFirm: true, snapshot: json.snapshot });
+        }
+      }
+    } catch (err: any) {
+      const errMsg = err.message || 'Account recovery request failed.';
+      setRecoveryStatusError(errMsg);
+      setActionError(errMsg);
+      showToast(errMsg, 'error');
+    } finally {
+      setRecoverySubmitting(false);
+    }
+  };
 
   const handleUserAction = async (
     userId: string,
@@ -1573,6 +1682,27 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
         </div>
       )}
 
+      {recoveryReceipt && (
+        <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-zinc-900 dark:text-zinc-100 space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>Prop Firm account recovery authorized by administrator.</span>
+            </div>
+            <button onClick={() => setRecoveryReceipt(null)} className="text-zinc-400 hover:text-white cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
+            <span>User: <strong className="text-zinc-950 dark:text-white">{recoveryReceipt.username || recoveryReceipt.email || recoveryReceipt.userId}</strong></span>
+            <span>Authorized By: <strong className="text-zinc-950 dark:text-white">{recoveryReceipt.authorizedBy}</strong></span>
+            <span>Risk Mode: <strong className="uppercase text-emerald-600 dark:text-emerald-400">{recoveryReceipt.riskMode}</strong></span>
+            <span>Authorized At: <strong>{new Date(recoveryReceipt.authorizedAt).toLocaleString()}</strong></span>
+            {recoveryReceipt.note && <span className="col-span-2">Note: <strong>{recoveryReceipt.note}</strong></span>}
+          </div>
+        </div>
+      )}
+
       {loading ? (
         <div className="flex flex-col items-center justify-center py-20 text-zinc-400">
           <RefreshCw className="w-8 h-8 animate-spin text-sky-500 mb-3" />
@@ -1647,15 +1777,41 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                       <div className="flex flex-col text-[10px]">
                         <span className="text-zinc-700 dark:text-zinc-300 font-semibold">{user.selected_pair} ({user.selected_timeframe})</span>
                         <span className="text-zinc-500 mt-1">Strategy: {user.selected_strategy}</span>
+                        {user.prop_firm_risk?.is_prop_firm && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                            {user.prop_firm_risk.permanent_drawdown_locked ? (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400 font-bold text-[9px] uppercase">
+                                Max DD Locked
+                              </span>
+                            ) : user.prop_firm_risk.recovery_required ? (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-400 font-bold text-[9px] uppercase">
+                                Recovery Needed ({user.prop_firm_risk.account_consecutive_losses || 0} losses)
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 font-semibold text-[9px] uppercase">
+                                Prop Firm {user.prop_firm_risk.risk_mode ? `• ${user.prop_firm_risk.risk_mode}` : ''}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </td>
                     <td className="py-4 px-5 text-[10px] text-zinc-500 font-mono">
                       {user.created_at ? new Date(user.created_at).toLocaleDateString() : 'N/A'}
                     </td>
                     <td className="py-4 px-5">
-                      <div className="flex items-center justify-end gap-2.5">
+                      <div className="flex items-center justify-end gap-2">
+                        {user.prop_firm_risk?.recovery_required && !user.prop_firm_risk?.permanent_drawdown_locked && (
+                          <button
+                            onClick={() => openUserInspection(user, true)}
+                            className="px-2.5 py-1 text-[10px] font-bold bg-amber-500/15 border border-amber-500/35 text-amber-700 dark:text-amber-300 rounded-lg hover:bg-amber-500/25 transition-colors cursor-pointer flex items-center gap-1"
+                            title="Authorize Prop Firm Account Recovery"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Authorize Recovery
+                          </button>
+                        )}
                         <button 
-                          onClick={() => setSelectedUser(user)}
+                          onClick={() => openUserInspection(user, false)}
                           className="px-2.5 py-1 text-[10px] font-bold bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer"
                         >
                           View
@@ -1725,13 +1881,20 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
       {/* User details Modal overlay */}
       {selectedUser && (
         <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
-          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-5 animate-fade-in text-zinc-950 dark:text-white">
+          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl space-y-5 animate-fade-in text-zinc-950 dark:text-white">
             <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3">
               <div>
                 <h4 className="text-sm font-bold text-zinc-950 dark:text-white">User Inspection details</h4>
                 <p className="text-[10px] text-zinc-500 font-mono mt-0.5">{selectedUser.id}</p>
               </div>
-              <button onClick={() => setSelectedUser(null)} className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer">
+              <button
+                onClick={() => {
+                  setSelectedUser(null);
+                  setRecoveryConfirmOpen(false);
+                  setRecoveryStatusError(null);
+                }}
+                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1782,6 +1945,159 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                 <span>Last Scan execution</span>
                 <span>{selectedUser.last_scan_at ? new Date(selectedUser.last_scan_at).toLocaleString() : 'Never Scanned'}</span>
               </div>
+
+              {/* Prop Firm Risk & Account Recovery Panel */}
+              {(recoveryStatusLoading || recoveryStatusData?.isPropFirm || selectedUser.prop_firm_risk?.is_prop_firm || recoveryStatusError) && (
+                <div className="p-4 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-700 dark:text-zinc-200">
+                        Prop Firm Protection &amp; Account Recovery
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => loadUserRecoveryStatus(selectedUser.id)}
+                      disabled={recoveryStatusLoading}
+                      className="text-[10px] font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white flex items-center gap-1 cursor-pointer"
+                      title="Refresh live Prop Firm risk state"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${recoveryStatusLoading ? 'animate-spin' : ''}`} /> Refresh
+                    </button>
+                  </div>
+
+                  {recoveryStatusLoading && !recoveryStatusData && (
+                    <div className="flex items-center gap-2 text-[11px] text-zinc-500 py-1">
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-500" />
+                      <span>Checking live drawdown, streak &amp; protection locks...</span>
+                    </div>
+                  )}
+
+                  {recoveryStatusError && (
+                    <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] flex items-start gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{recoveryStatusError}</span>
+                    </div>
+                  )}
+
+                  {(() => {
+                    const snap = recoveryStatusData?.snapshot;
+                    const cached = selectedUser.prop_firm_risk;
+                    const streakPaused = snap ? Boolean(snap.accountStreakPaused) : Boolean(cached?.account_streak_paused);
+                    const ddSafetyPaused = snap ? Boolean(snap.drawdownSafetyPaused) : Boolean(cached?.drawdown_safety_paused);
+                    const permanentLocked = snap ? Boolean(snap.permanentDrawdownLocked) : Boolean(cached?.permanent_drawdown_locked);
+                    const cooldownActive = snap ? Boolean(snap.cooldownActive) : Boolean(cached?.cooldown_until && new Date(cached.cooldown_until).getTime() > Date.now());
+                    const rollingPaused = snap ? Boolean(snap.rollingFiveDayPaused) : false;
+                    const streakCount = snap ? Number(snap.accountConsecutiveLosses ?? 0) : Number(cached?.account_consecutive_losses ?? 0);
+                    const streakThreshold = snap ? Number(snap.accountConsecutiveLossThreshold ?? 3) : 3;
+                    const riskMode = snap?.currentRiskMode || cached?.risk_mode || 'NORMAL';
+                    const pauseReason =
+                      snap?.permanentLockReason ||
+                      cached?.permanent_lock_reason ||
+                      snap?.accountStreakPauseReason ||
+                      cached?.account_streak_pause_reason ||
+                      snap?.drawdownSafetyPauseReason ||
+                      cached?.drawdown_safety_pause_reason ||
+                      null;
+                    const lastRecoveryAt = snap?.recoveryAuthorizedAt || cached?.recovery_authorized_at || null;
+                    const lastRecoveryBy = snap?.recoveryAuthorizedBy || cached?.recovery_authorized_by || null;
+                    const needsRecovery = !permanentLocked && (streakPaused || ddSafetyPaused);
+
+                    return (
+                      <div className="space-y-3">
+                        <div className="grid grid-cols-2 gap-2 text-[11px] text-zinc-500">
+                          <span>Risk Mode: <strong className="text-zinc-800 dark:text-zinc-200 uppercase">{riskMode}</strong></span>
+                          <span>Consecutive Losses: <strong className={streakCount >= streakThreshold ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-800 dark:text-zinc-200'}>{streakCount}/{streakThreshold}</strong></span>
+                          {snap ? (
+                            <>
+                              <span>Overall DD: <strong className="text-zinc-800 dark:text-zinc-200">${Number(snap.currentOverallDrawdown || 0).toFixed(2)} / ${Number(snap.maximumOverallDrawdown || 0).toFixed(2)}</strong></span>
+                              <span>Daily Loss: <strong className="text-zinc-800 dark:text-zinc-200">${Number(snap.actualDailyLoss || 0).toFixed(2)} / ${Number(snap.aiHardDailyCeilingAmount || 0).toFixed(2)}</strong></span>
+                            </>
+                          ) : (
+                            <span>Overall DD: <strong className="text-zinc-800 dark:text-zinc-200">{Number(cached?.current_overall_drawdown_pct || 0).toFixed(2)}%</strong></span>
+                          )}
+                        </div>
+
+                        {permanentLocked && (
+                          <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-[11px]">
+                            <strong>Permanent Max Drawdown Lock:</strong> {pauseReason || 'Firm maximum overall drawdown breached. Cannot be overridden.'}
+                          </div>
+                        )}
+
+                        {!permanentLocked && needsRecovery && (
+                          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px]">
+                            <strong>Recovery Required:</strong> {pauseReason || 'Account-wide protection pause is active.'}
+                          </div>
+                        )}
+
+                        {!permanentLocked && !needsRecovery && (cooldownActive || rollingPaused) && (
+                          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px]">
+                            <strong>Time/Cap Guard Active:</strong> {cooldownActive ? `24h cooldown until ${new Date(snap?.cooldownUntil || cached?.cooldown_until).toLocaleString()}.` : 'Rolling 5-day loss cap active.'}
+                          </div>
+                        )}
+
+                        {lastRecoveryAt && (
+                          <div className="text-[10px] font-mono text-zinc-500">
+                            Last Recovery: {new Date(lastRecoveryAt).toLocaleString()} {lastRecoveryBy ? `by ${lastRecoveryBy}` : ''}
+                          </div>
+                        )}
+
+                        {!permanentLocked && (
+                          recoveryConfirmOpen ? (
+                            <div className="p-3 rounded-xl bg-white dark:bg-zinc-900 border border-amber-500/35 space-y-2.5">
+                              <p className="text-[11px] text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                                Authorizing recovery clears the account-wide consecutive-loss pause and/or 7% drawdown pause (resuming in strict 0.25% Survival mode if near drawdown). Hard daily ceiling (1.5%), 24h red-day cooldown, 3.5% 5-day cap, and firm max drawdown locks stay enforced.
+                              </p>
+                              <input
+                                type="text"
+                                value={recoveryNote}
+                                onChange={(e) => setRecoveryNote(e.target.value)}
+                                maxLength={500}
+                                placeholder="Optional admin note (e.g. reviewed losing streak & setup)"
+                                className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-amber-500"
+                              />
+                              <div className="flex gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleAuthorizeRecovery(selectedUser)}
+                                  disabled={recoverySubmitting || cooldownActive || rollingPaused}
+                                  className="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5"
+                                >
+                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                  {recoverySubmitting ? 'Authorizing...' : 'Confirm & Authorize Recovery'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRecoveryConfirmOpen(false)}
+                                  disabled={recoverySubmitting}
+                                  className="py-2 px-3 rounded-lg bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-xs font-bold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setRecoveryConfirmOpen(true)}
+                              disabled={recoverySubmitting || cooldownActive || rollingPaused}
+                              className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 border disabled:opacity-45 ${
+                                needsRecovery
+                                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                                  : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                              }`}
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              Authorize Account Recovery
+                            </button>
+                          )
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
 
             <div className="flex gap-2.5 pt-2">

@@ -33,16 +33,33 @@ export interface GeminiKeysHandlerDeps {
   decryptKey?: typeof decryptGeminiKey;
 }
 
+function isAllowedOrigin(origin: string | undefined, hostHeader?: string): boolean {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  if (
+    origin.endsWith('.vercel.app') ||
+    origin.endsWith('.run.app') ||
+    origin.endsWith('.googleusercontent.com') ||
+    origin.endsWith('.scf.usercontent.goog') ||
+    origin === 'https://aistudio.google.com'
+  ) {
+    return true;
+  }
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+    return true;
+  }
+  if (hostHeader && (origin === `https://${hostHeader}` || origin === `http://${hostHeader}`)) {
+    return true;
+  }
+  return false;
+}
+
 function applyCorsHeaders(req: VercelRequest, res: VercelResponse) {
   const origin = req?.headers?.origin;
+  const hostHeader = typeof req?.headers?.host === 'string' ? req.headers.host : undefined;
   res.setHeader('Vary', 'Origin');
 
-  if (
-    origin &&
-    (ALLOWED_ORIGINS.includes(origin) ||
-      origin.endsWith('.vercel.app') ||
-      origin.endsWith('.run.app'))
-  ) {
+  if (isAllowedOrigin(origin, hostHeader)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
   } else if (!origin) {

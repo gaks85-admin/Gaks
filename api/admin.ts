@@ -11,8 +11,10 @@ import { sendNotificationEmail } from '../src/lib/email-service.js';
 import { verifyAdminAuth } from '../src/lib/auth-admin.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
 import {
+  authorizePropFirmRecoveryAsAdmin,
   enrichAdminUsers,
   enrichAdminWatchers,
+  getPropFirmRecoveryStatusAsAdmin,
   stopMultipleWatchersAsAdmin,
   stopUserWatchersAsAdmin,
   stopWatcherAsAdmin,
@@ -473,7 +475,108 @@ async function users_action_handler(req: any, res: any, supabase: any) {
       return res.status(200).json({ success: true, message: 'Watcher deleted by administrator.' });
     }
 
+    if (normalizedAction === 'authorize_recovery') {
+      const { confirmAcknowledged, note } = req.body || {};
+      const recRes = await authorizePropFirmRecoveryAsAdmin({
+        supabase,
+        targetUserId: typeof userId === 'string' ? userId : '',
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email,
+        confirmAcknowledged: confirmAcknowledged === true,
+        note: typeof note === 'string' ? note : undefined,
+      });
+
+      if (!recRes.ok) {
+        return res.status(recRes.statusCode).json({
+          success: false,
+          code: recRes.code,
+          error: recRes.error || 'Failed to authorize Prop Firm account recovery.',
+          snapshot: recRes.snapshot || null,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        code: recRes.code,
+        message: recRes.message,
+        snapshot: recRes.snapshot,
+        receipt: recRes.receipt,
+      });
+    }
+
     return res.status(400).json({ success: false, error: `Unsupported action: ${normalizedAction}` });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+  }
+}
+
+async function prop_firm_recovery_handler(req: any, res: any, supabase: any) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Content-Type", "application/json");
+  if (req.method === "OPTIONS") return res.status(200).end();
+
+  // Defense-in-depth: re-verify server-side admin auth
+  const adminCheck = await verifyAdminAuth(req, supabase);
+  if (!adminCheck.isAdmin || !adminCheck.userId) {
+    return res.status(adminCheck.statusCode || 403).json({
+      success: false,
+      error: adminCheck.error || "Forbidden",
+    });
+  }
+
+  try {
+    if (req.method === "GET") {
+      const targetUserId = typeof req.query?.userId === 'string' ? req.query.userId.trim() : '';
+      const statusRes = await getPropFirmRecoveryStatusAsAdmin({
+        supabase,
+        targetUserId,
+      });
+
+      if (!statusRes.ok) {
+        return res.status(statusRes.statusCode).json({
+          success: false,
+          isPropFirm: statusRes.isPropFirm,
+          error: statusRes.error || 'Failed to load Prop Firm recovery status.',
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        isPropFirm: statusRes.isPropFirm,
+        snapshot: statusRes.snapshot,
+      });
+    }
+
+    if (req.method === "POST") {
+      const { userId, confirmAcknowledged, note } = req.body || {};
+      const recRes = await authorizePropFirmRecoveryAsAdmin({
+        supabase,
+        targetUserId: typeof userId === 'string' ? userId : '',
+        adminUserId: adminCheck.userId,
+        adminEmail: adminCheck.email,
+        confirmAcknowledged: confirmAcknowledged === true,
+        note: typeof note === 'string' ? note : undefined,
+      });
+
+      if (!recRes.ok) {
+        return res.status(recRes.statusCode).json({
+          success: false,
+          code: recRes.code,
+          error: recRes.error || 'Failed to authorize Prop Firm account recovery.',
+          snapshot: recRes.snapshot || null,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        code: recRes.code,
+        message: recRes.message,
+        snapshot: recRes.snapshot,
+        receipt: recRes.receipt,
+      });
+    }
+
+    return res.status(405).json({ success: false, error: "Method Not Allowed" });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
   }
@@ -1685,6 +1788,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     if (pathname.endsWith('/users/search')) return users_search_handler(req, res);
     if (pathname.endsWith('/notifications/history')) return notifications_history_handler(req, res);
     if (pathname.endsWith('/notifications/send')) return notifications_send_handler(req, res);
+    if (pathname.endsWith('/prop-firm/recovery')) return prop_firm_recovery_handler(req, res, supabase);
     if (pathname.endsWith('/users/action')) return users_action_handler(req, res, supabase);
     if (pathname.endsWith('/users')) return users_handler(req, res, supabase);
     if (pathname.endsWith('/watchers/action')) return watchers_action_handler(req, res, supabase);

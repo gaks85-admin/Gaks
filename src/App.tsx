@@ -804,19 +804,34 @@ export default function App() {
       }
     };
 
+    let activeLoadUserId: string | null = null;
+    let activeLoadPromise: Promise<void> | null = null;
+
     const loadUserData = async (user: any) => {
-      if (!user) return;
-      try {
-        await Promise.all([
-          fetchOrCreateUserProfile(user),
-          loadWatchlistFromSupabase(user.id),
-          loadTelegramConnection(user.id),
-          loadTradingPreferences(user.id),
-          loadWatcherStatus(user.id)
-        ]);
-      } catch (err) {
-        console.error('Error fetching user data:', err);
+      if (!user?.id) return;
+      if (activeLoadPromise && activeLoadUserId === user.id) {
+        return activeLoadPromise;
       }
+      activeLoadUserId = user.id;
+      const run = (async () => {
+        try {
+          await Promise.all([
+            fetchOrCreateUserProfile(user),
+            loadWatchlistFromSupabase(user.id),
+            loadTelegramConnection(user.id),
+            loadTradingPreferences(user.id),
+            loadWatcherStatus(user.id)
+          ]);
+        } catch (err) {
+          console.error('Error fetching user data:', err);
+        } finally {
+          if (activeLoadPromise === run) {
+            activeLoadPromise = null;
+          }
+        }
+      })();
+      activeLoadPromise = run;
+      return run;
     };
 
     const initAuth = async () => {
@@ -841,9 +856,13 @@ export default function App() {
       }
       if (currentSession) {
         setSession(currentSession);
-        // Trigger external async function rather than performing async work directly inside listener
-        loadUserData(currentSession.user);
+        // Trigger external async function only on meaningful session changes (skip redundant token refresh re-fetches)
+        if (event !== 'TOKEN_REFRESHED') {
+          loadUserData(currentSession.user);
+        }
       } else {
+        activeLoadUserId = null;
+        activeLoadPromise = null;
         setSession(null);
         setUserProfile(null);
         setTelegramConnection(null);
@@ -1454,10 +1473,10 @@ export default function App() {
         // Sync profileTelegram state with authoritative DB state
         setProfileTelegram(Boolean(data?.connected));
       } else {
-        console.error('Error fetching connection:', error);
+        console.warn('Could not fetch Telegram connection:', error?.message || error);
       }
     } catch (err) {
-      console.error('Error loading Telegram connection state:', err);
+      console.warn('Transient error loading Telegram connection state:', err);
     } finally {
       if (showLoader) {
         setIsTelegramLoading(false);
@@ -1882,6 +1901,8 @@ export default function App() {
         setGeminiMaskedKey(info.maskedKey);
         setGeminiSavedCredType(info.credentialType);
         setGeminiStatus(info.status || 'connected');
+      } else if (info.status === 'network_error' || info.status === 'temporary_error') {
+        setGeminiStatus(prev => (prev === 'connected' ? prev : info.status));
       } else {
         setGeminiKeyExists(false);
         setGeminiMaskedKey(null);
@@ -1889,8 +1910,8 @@ export default function App() {
         setGeminiStatus('not_connected');
       }
     } catch (err: any) {
-      console.error("Error loading Gemini key:", err?.message ? String(err.message).replace(/AIza[A-Za-z0-9_-]{20,}|\bAQ\.?[A-Za-z0-9_-]{10,}/g, '[REDACTED_GEMINI_KEY]') : 'Failed to load key');
-      setGeminiStatus('not_connected');
+      console.warn("Transient issue loading Gemini key:", err?.message ? String(err.message).replace(/AIza[A-Za-z0-9_-]{20,}|\bAQ\.?[A-Za-z0-9_-]{10,}/g, '[REDACTED_GEMINI_KEY]') : 'Failed to load key');
+      setGeminiStatus(prev => (prev === 'connected' ? prev : 'not_connected'));
     } finally {
       setIsGeminiKeyLoading(false);
     }
@@ -2385,16 +2406,16 @@ export default function App() {
     }
   };
 
-  // Load Gemini API Key when session changes
+  // Load Gemini API Key when authenticated user changes
   useEffect(() => {
-    if (session?.user) {
+    if (session?.user?.id) {
       loadUserGeminiKey();
     } else {
       setGeminiKey('');
       setGeminiKeyExists(false);
       setIsWatcherActive(false);
     }
-  }, [session]);
+  }, [session?.user?.id]);
 
   const persistLocalPreferencesBackup = (
     normalizedSpreadPayload: {

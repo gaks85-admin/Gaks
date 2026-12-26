@@ -99,26 +99,77 @@ function clearPendingLocalToken(userId: string) {
   }
 }
 
+function isTransientNetworkError(error: any): boolean {
+  if (!error) return false;
+  const combined = `${error?.name || ''} ${error?.message || ''} ${error?.details || ''}`.toLowerCase();
+  return (
+    combined.includes('failed to fetch') ||
+    combined.includes('fetch failed') ||
+    combined.includes('networkerror') ||
+    combined.includes('network request failed') ||
+    combined.includes('load failed') ||
+    combined.includes('econnreset') ||
+    combined.includes('econnrefused') ||
+    combined.includes('etimedout') ||
+    combined.includes('aborterror')
+  );
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Fetch connection details from Supabase (only falling back to LocalStorage if table is missing or offline)
  */
 export async function getTelegramConnection(userId: string): Promise<{ data: TelegramConnection | null; isFallback: boolean; error: any }> {
   try {
-    const supabase = await getSupabase();
-    const { data, error } = await supabase
-      .from('telegram_connections')
-      .select('*')
-      .eq('user_id', userId);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const local = getLocalConnection(userId);
+      return { data: local, isFallback: true, error: null };
+    }
 
-    if (error) {
+    const supabase = await getSupabase();
+    const retryDelays = [0, 350, 800];
+    let lastData: any = null;
+    let lastError: any = null;
+
+    for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+      if (retryDelays[attempt] > 0) {
+        await delayMs(retryDelays[attempt]);
+      }
+      const { data, error } = await supabase
+        .from('telegram_connections')
+        .select('*')
+        .eq('user_id', userId);
+
+      lastData = data;
+      lastError = error;
+
+      if (!error) {
+        break;
+      }
+
       if (isMissingTableError(error)) {
         const local = getLocalConnection(userId);
         return { data: local, isFallback: true, error: null };
       }
-      return { data: null, isFallback: false, error };
+
+      if (!isTransientNetworkError(error) || attempt === retryDelays.length - 1) {
+        break;
+      }
     }
 
-    const connection = (data && data.length > 0) ? (data[0] as TelegramConnection) : null;
+    if (lastError) {
+      if (isTransientNetworkError(lastError)) {
+        console.warn('Transient network issue loading Telegram connection; using cached state.');
+        const local = getLocalConnection(userId);
+        return { data: local, isFallback: true, error: null };
+      }
+      return { data: null, isFallback: false, error: lastError };
+    }
+
+    const connection = (lastData && lastData.length > 0) ? (lastData[0] as TelegramConnection) : null;
     if (connection) {
       saveLocalConnection(userId, connection);
     }
