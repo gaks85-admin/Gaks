@@ -1487,25 +1487,34 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
         } else {
           loadUserRecoveryStatus(user.id);
         }
+        const updatedRiskPatch = {
+          ...(user.prop_firm_risk || {}),
+          is_prop_firm: true,
+          risk_mode: json.snapshot?.currentRiskMode || user.prop_firm_risk?.risk_mode,
+          account_streak_paused: Boolean(json.snapshot?.accountStreakPaused),
+          drawdown_safety_paused: Boolean(json.snapshot?.drawdownSafetyPaused),
+          account_consecutive_losses: Number(json.snapshot?.accountConsecutiveLosses ?? 0),
+          recovery_authorized_at: json.receipt?.authorizedAt || new Date().toISOString(),
+          recovery_authorized_by: json.receipt?.authorizedBy || null,
+          recovery_required: false,
+        };
         setUsers((prev) =>
           prev.map((u) =>
             u.id === user.id
               ? {
                   ...u,
-                  prop_firm_risk: {
-                    ...(u.prop_firm_risk || {}),
-                    is_prop_firm: true,
-                    risk_mode: json.snapshot?.currentRiskMode || u.prop_firm_risk?.risk_mode,
-                    account_streak_paused: Boolean(json.snapshot?.accountStreakPaused),
-                    drawdown_safety_paused: Boolean(json.snapshot?.drawdownSafetyPaused),
-                    account_consecutive_losses: Number(json.snapshot?.accountConsecutiveLosses ?? 0),
-                    recovery_authorized_at: json.receipt?.authorizedAt || new Date().toISOString(),
-                    recovery_authorized_by: json.receipt?.authorizedBy || null,
-                    recovery_required: false,
-                  },
+                  prop_firm_risk: updatedRiskPatch,
                 }
               : u
           )
+        );
+        setSelectedUser((prev: any) =>
+          prev && prev.id === user.id
+            ? {
+                ...prev,
+                prop_firm_risk: updatedRiskPatch,
+              }
+            : prev
         );
         fetchUsers();
       } else {
@@ -2175,6 +2184,18 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                           </div>
                         )}
 
+                        {!permanentLocked && !needsRecovery && !cooldownActive && !rollingPaused && (
+                          <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-[11px] flex items-center gap-2">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>
+                              <strong>Active — No Pause Blocking Account:</strong>{' '}
+                              {lastRecoveryAt
+                                ? 'Recovery is authorized and the next scheduled or manual scan can place trades within daily & drawdown limits.'
+                                : 'Account is clear to trade within daily & drawdown limits.'}
+                            </span>
+                          </div>
+                        )}
+
                         {lastRecoveryAt && (
                           <div className="text-[10px] font-mono text-zinc-500">
                             Last Recovery: {new Date(lastRecoveryAt).toLocaleString()} {lastRecoveryBy ? `by ${lastRecoveryBy}` : ''}
@@ -2223,11 +2244,11 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                               className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 border disabled:opacity-45 ${
                                 needsRecovery
                                   ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
-                                  : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                                  : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                               }`}
                             >
                               <RotateCcw className="w-3.5 h-3.5" />
-                              Authorize Account Recovery
+                              {needsRecovery ? 'Authorize Account Recovery' : 'Re-check / Authorize Recovery'}
                             </button>
                           )
                         )}

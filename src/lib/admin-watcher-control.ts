@@ -767,13 +767,15 @@ export async function authorizePropFirmRecoveryAsAdmin(params: {
     }
 
     const nowIso = new Date().toISOString();
+    const effectiveAuthorizedAt = recoveryRes.snapshot?.recoveryAuthorizedAt || nowIso;
     const receipt = {
       userId: cleanUserId,
       email: profile.email || null,
       username: profile.full_name || profile.email || cleanUserId,
       authorizedBy: authorizedByLabel,
       authorizedByUserId: adminUserId,
-      authorizedAt: recoveryRes.snapshot?.recoveryAuthorizedAt || nowIso,
+      authorizedAt: effectiveAuthorizedAt,
+      accountRecoveryResetAt: effectiveAuthorizedAt,
       note: cleanNote || null,
       riskMode: recoveryRes.snapshot?.currentRiskMode || 'NORMAL',
       adaptiveDailyRiskBudget: recoveryRes.snapshot?.adaptiveDailyRiskBudget ?? null,
@@ -820,6 +822,7 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     propSettingsRows,
     circuitRows,
     tradeLearningRows,
+    recoveryLogRows,
   ] = await Promise.all([
     supabase.from('profiles').select('*'),
     safeSelect(supabase.from('watchers').select('*').order('updated_at', { ascending: false })),
@@ -830,6 +833,14 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     safeSelect(supabase.from('prop_firm_settings').select('*')),
     safeSelect(supabase.from('prop_firm_watcher_circuit_states').select('*')),
     safeSelect(supabase.from('trade_learning').select('*')),
+    safeSelect(
+      supabase
+        .from('system_health_logs')
+        .select('*')
+        .in('status', ['ADMIN_PROP_FIRM_RECOVERY', 'PROP_FIRM_RECOVERY_STATE'])
+        .order('created_at', { ascending: false })
+        .limit(100)
+    ),
   ]);
 
   if (pErr) throw pErr;
@@ -887,6 +898,30 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     tradesByUser.set(tl.user_id, list);
   }
 
+  const recoveryLogByUser = new Map<string, { resetMs: number; resetIso: string; authorizedAt: string; authorizedBy: string | null }>();
+  for (const log of recoveryLogRows || []) {
+    if (typeof log?.message !== 'string') continue;
+    let parsed: any = null;
+    try {
+      parsed = JSON.parse(log.message);
+    } catch {
+      continue;
+    }
+    if (!parsed?.userId) continue;
+    const resetIso = String(parsed.accountRecoveryResetAt || parsed.authorizedAt || log.created_at || '').trim();
+    const ms = resetIso ? Date.parse(resetIso) : NaN;
+    if (!Number.isFinite(ms)) continue;
+    const prev = recoveryLogByUser.get(parsed.userId);
+    if (!prev || ms > prev.resetMs) {
+      recoveryLogByUser.set(parsed.userId, {
+        resetMs: ms,
+        resetIso,
+        authorizedAt: String(parsed.authorizedAt || resetIso),
+        authorizedBy: typeof parsed.authorizedBy === 'string' ? parsed.authorizedBy : null,
+      });
+    }
+  }
+
   return (profiles || []).map((u: any) => {
     const userWatchers = watchersByUser.get(u.id) || [];
     const activeWatchers = userWatchers.filter((w: any) => w.status === 'active');
@@ -895,14 +930,24 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     const propSetting = propSettingsMap.get(u.id) || null;
     const userCircuits = (circuitsByUser.get(u.id) || []).filter((c: any) => Boolean(c.paused));
     const userTrades = tradesByUser.get(u.id) || [];
+    const recoveryLog = recoveryLogByUser.get(u.id) || null;
     const rawAcctType = prefsTypeMap.get(u.id) || primaryWatcher?.account_type || '';
     const isPropFirm =
       rawAcctType.toLowerCase().startsWith('prop') || Boolean(riskRow) || Boolean(propSetting);
 
-    // Derive live account consecutive losses since last recovery reset so UI stays accurate even before DB migration
-    const resetMs = riskRow?.account_recovery_reset_at
+    // Derive live account consecutive losses since latest recovery reset (DB row OR audit fallback)
+    const rowResetMs = riskRow?.account_recovery_reset_at
       ? Date.parse(String(riskRow.account_recovery_reset_at))
       : NaN;
+    const resetMs =
+      Number.isFinite(rowResetMs) && recoveryLog
+        ? Math.max(rowResetMs, recoveryLog.resetMs)
+        : Number.isFinite(rowResetMs)
+          ? rowResetMs
+          : recoveryLog
+            ? recoveryLog.resetMs
+            : NaN;
+
     const sortedTradesAsc = [...userTrades].sort((a, b) => {
       const tA = new Date(a.closed_at || a.created_at || a.opened_at || 0).getTime() || 0;
       const tB = new Date(b.closed_at || b.created_at || b.opened_at || 0).getTime() || 0;
@@ -919,10 +964,18 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
     }
 
     const streakThreshold = 3;
-    const persistedConsecutiveLosses = Number(riskRow?.account_consecutive_losses || 0);
+    const pausedAtMs = riskRow?.account_streak_paused_at
+      ? Date.parse(String(riskRow.account_streak_paused_at))
+      : NaN;
+    const recoveredAfterDbStreakFlag =
+      Number.isFinite(resetMs) && (!Number.isFinite(pausedAtMs) || resetMs >= pausedAtMs);
+    const persistedStreakPaused = recoveredAfterDbStreakFlag ? false : Boolean(riskRow?.account_streak_paused);
+    const persistedConsecutiveLosses = recoveredAfterDbStreakFlag
+      ? 0
+      : Number(riskRow?.account_consecutive_losses || 0);
     const effectiveConsecutiveLosses = Math.max(persistedConsecutiveLosses, computedConsecutiveLosses);
     const accountStreakPaused =
-      Boolean(riskRow?.account_streak_paused) ||
+      persistedStreakPaused ||
       (isPropFirm && effectiveConsecutiveLosses >= streakThreshold);
     const drawdownSafetyPaused = Boolean(riskRow?.drawdown_safety_paused);
     const permanentDrawdownLocked = Boolean(riskRow?.permanent_drawdown_locked);
@@ -932,6 +985,9 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
       initialAcctSize > 0
         ? Math.round(((currentDdDollar / initialAcctSize) * 100) * 100) / 100
         : 0;
+
+    const effectiveRecoveryAt = riskRow?.recovery_authorized_at || recoveryLog?.authorizedAt || null;
+    const effectiveRecoveryBy = riskRow?.recovery_authorized_by || recoveryLog?.authorizedBy || null;
 
     return {
       ...u,
@@ -950,10 +1006,10 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
         risk_mode: riskRow?.risk_mode || null,
         account_streak_paused: accountStreakPaused,
         account_streak_pause_reason:
-          riskRow?.account_streak_pause_reason ||
-          (accountStreakPaused
-            ? `Account-wide pause: ${effectiveConsecutiveLosses}/${streakThreshold} consecutive losses across account watchers.`
-            : null),
+          accountStreakPaused
+            ? (riskRow?.account_streak_pause_reason ||
+              `Account-wide pause: ${effectiveConsecutiveLosses}/${streakThreshold} consecutive losses across account watchers.`)
+            : null,
         account_streak_paused_at: riskRow?.account_streak_paused_at || null,
         account_consecutive_losses: effectiveConsecutiveLosses,
         drawdown_safety_paused: drawdownSafetyPaused,
@@ -965,11 +1021,11 @@ export async function enrichAdminUsers(supabase: any): Promise<any[]> {
         cooldown_until: riskRow?.cooldown_until || null,
         current_overall_drawdown_pct: currentDdPct,
         paused_circuits_count: userCircuits.length,
-        recovery_authorized_at: riskRow?.recovery_authorized_at || null,
-        recovery_authorized_by: riskRow?.recovery_authorized_by || null,
+        recovery_authorized_at: effectiveRecoveryAt,
+        recovery_authorized_by: effectiveRecoveryBy,
         recovery_required:
           !permanentDrawdownLocked &&
-          (accountStreakPaused || drawdownSafetyPaused || userCircuits.length > 0),
+          (accountStreakPaused || drawdownSafetyPaused || (userCircuits.length > 0 && !recoveredAfterDbStreakFlag)),
       },
       watchers: userWatchers.map((w: any) => ({
         id: w.id,

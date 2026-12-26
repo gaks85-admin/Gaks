@@ -95,7 +95,11 @@ function createStatefulMockSupabase(seed: {
         if (state.op === 'insert') {
           const items = Array.isArray(state.payload) ? state.payload : [state.payload];
           const inserted = items.map((item) => {
-            const copy = { id: item.id || `${table}-${rows.length + 1}`, ...item };
+            const copy = {
+              id: item.id || `${table}-${rows.length + 1}`,
+              created_at: item.created_at || new Date().toISOString(),
+              ...item,
+            };
             rows.push(copy);
             return { ...copy };
           });
@@ -681,6 +685,129 @@ test('7. enrichAdminUsers detects 4/3 consecutive losses from trade_learning eve
   assert.equal(traderA.prop_firm_risk.account_consecutive_losses, 4);
   assert.equal(traderA.prop_firm_risk.account_streak_paused, true);
   assert.equal(traderA.prop_firm_risk.recovery_required, true);
+});
+
+test('8. Recovery persists across restart/reload even when extended DB columns are missing and clears paused watcher circuits', async () => {
+  clearPropFirmAdaptiveRiskMemory();
+  const mock = createStatefulMockSupabase({
+    users: [PRIMARY_ADMIN, TRADER_A],
+    prop_firm_settings: [makePropFirmSettings(TRADER_A.id)],
+    trading_preferences: [{ user_id: TRADER_A.id, account_type: 'PROP_FIRM' }],
+    prop_firm_watcher_circuit_states: [
+      {
+        watcher_id: 'watcher-sol-1',
+        user_id: TRADER_A.id,
+        pair: 'SOLUSD',
+        consecutive_losses: 4,
+        pause_threshold: 3,
+        paused: true,
+        pause_reason: '4/3 consecutive losses',
+        paused_at: daysAgoIso(5, 13),
+        version: 1,
+      },
+    ],
+    trade_learning: [
+      { id: 'tl-1', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 10) },
+      { id: 'tl-2', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 11) },
+      { id: 'tl-3', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 12) },
+      { id: 'tl-4', user_id: TRADER_A.id, pair: 'SOLUSD', outcome: 'LOSS', net_pnl: -25, closed_at: daysAgoIso(5, 13) },
+    ],
+  });
+
+  // Wrap mock.client.from so prop_firm_account_risk_states rejects extended columns (simulating unmigrated DB)
+  const originalFrom = mock.client.from;
+  const unmigratedClient = {
+    auth: mock.client.auth,
+    from(table: string) {
+      const builder = originalFrom(table);
+      if (table !== 'prop_firm_account_risk_states') return builder;
+      const origInsert = builder.insert.bind(builder);
+      const origUpdate = builder.update.bind(builder);
+      let rejectedExtended = false;
+      builder.insert = (payload: any) => {
+        if (payload && 'account_recovery_reset_at' in payload) rejectedExtended = true;
+        return origInsert(payload);
+      };
+      builder.update = (payload: any) => {
+        if (payload && 'account_recovery_reset_at' in payload) rejectedExtended = true;
+        return origUpdate(payload);
+      };
+      const origMaybeSingle = builder.maybeSingle.bind(builder);
+      builder.maybeSingle = async () => {
+        if (rejectedExtended) {
+          rejectedExtended = false;
+          return {
+            data: null,
+            error: {
+              code: '42703',
+              message: 'column "account_recovery_reset_at" of relation "prop_firm_account_risk_states" does not exist',
+            },
+          };
+        }
+        return origMaybeSingle();
+      };
+      return builder;
+    },
+  };
+
+  // Authorize recovery via admin endpoint
+  {
+    const { res, result } = createMockRes();
+    await adminHandler(
+      {
+        method: 'POST',
+        url: '/api/admin/prop-firm/recovery',
+        headers: { authorization: `Bearer ${PRIMARY_ADMIN.token}` },
+        body: { userId: TRADER_A.id, confirmAcknowledged: true, note: 'Unmigrated DB recovery test' },
+      },
+      res,
+      unmigratedClient
+    );
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body?.success, true);
+  }
+
+  // Simulate full server restart / cold Vercel worker / page refresh
+  clearPropFirmAdaptiveRiskMemory();
+
+  // 1) GET status remains recovered
+  {
+    const { res, result } = createMockRes();
+    await adminHandler(
+      {
+        method: 'GET',
+        url: `/api/admin/prop-firm/recovery?userId=${TRADER_A.id}`,
+        headers: { authorization: `Bearer ${PRIMARY_ADMIN.token}` },
+      },
+      res,
+      unmigratedClient
+    );
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.body?.snapshot?.accountStreakPaused, false);
+    assert.equal(result.body?.snapshot?.accountConsecutiveLosses, 0);
+    assert.ok(result.body?.snapshot?.recoveryAuthorizedAt);
+  }
+
+  // 2) enrichAdminUsers stays recovered (does NOT revert to "Recovery Needed (4 losses)")
+  const enriched = await enrichAdminUsers(unmigratedClient);
+  const traderRow = enriched.find((u) => u.id === TRADER_A.id);
+  assert.ok(traderRow);
+  assert.equal(traderRow.prop_firm_risk.recovery_required, false);
+  assert.equal(traderRow.prop_firm_risk.account_consecutive_losses, 0);
+  assert.ok(traderRow.prop_firm_risk.recovery_authorized_at);
+
+  // 3) Paused watcher circuit cleared & trade execution allowed
+  assert.equal(mock.store.prop_firm_watcher_circuit_states[0].paused, false);
+  assert.equal(mock.store.prop_firm_watcher_circuit_states[0].consecutive_losses, 0);
+  const tradeAuth = await authorizePropFirmTradeRisk({
+    supabase: unmigratedClient,
+    userId: TRADER_A.id,
+    rawAccountType: 'PROP_FIRM',
+    watcherId: 'watcher-sol-1',
+    symbol: 'SOLUSD',
+    proposedTradeRisk: 25,
+  });
+  assert.equal(tradeAuth.allowed, true);
 });
 
 async function run() {

@@ -556,6 +556,68 @@ export function computePropFirmOpenExposureWithoutDoubleCounting(params: {
   };
 }
 
+interface RecoveryAuditFallbackRecord {
+  accountRecoveryResetAt: string;
+  authorizedAt: string;
+  authorizedBy: string | null;
+  note: string | null;
+  drawdownPauseAuthorizedDdPct: number | null;
+}
+
+async function fetchRecoveryAuditFallback(
+  supabase: any,
+  userId: string
+): Promise<RecoveryAuditFallbackRecord | null> {
+  if (!supabase || !userId) return null;
+  try {
+    const { data, error } = await supabase
+      .from('system_health_logs')
+      .select('status, message, created_at')
+      .in('status', ['ADMIN_PROP_FIRM_RECOVERY', 'PROP_FIRM_RECOVERY_STATE'])
+      .order('created_at', { ascending: false })
+      .limit(50);
+
+    if (error || !Array.isArray(data)) return null;
+
+    let newest: RecoveryAuditFallbackRecord | null = null;
+    let newestMs = -1;
+
+    for (const row of data) {
+      if (typeof row?.message !== 'string') continue;
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(row.message);
+      } catch {
+        continue;
+      }
+      if (!parsed || parsed.userId !== userId) continue;
+      const resetTs = String(
+        parsed.accountRecoveryResetAt || parsed.authorizedAt || row.created_at || ''
+      ).trim();
+      const ms = resetTs ? Date.parse(resetTs) : NaN;
+      if (!Number.isFinite(ms)) continue;
+      if (ms > newestMs) {
+        newestMs = ms;
+        newest = {
+          accountRecoveryResetAt: resetTs,
+          authorizedAt: String(parsed.authorizedAt || resetTs),
+          authorizedBy: typeof parsed.authorizedBy === 'string' ? parsed.authorizedBy : null,
+          note: typeof parsed.note === 'string' ? parsed.note : null,
+          drawdownPauseAuthorizedDdPct:
+            typeof parsed.drawdownPauseAuthorizedDdPct === 'number' &&
+            Number.isFinite(parsed.drawdownPauseAuthorizedDdPct)
+              ? parsed.drawdownPauseAuthorizedDdPct
+              : null,
+        };
+      }
+    }
+
+    return newest;
+  } catch {
+    return null;
+  }
+}
+
 async function fetchAccountRiskRow(supabase: any, userId: string): Promise<{ row: PersistedAccountRiskRow | null; tableMissing: boolean; error: string | null }> {
   const mem = getAccountMemoryStore().get(userId) || null;
   if (!supabase) {
@@ -569,13 +631,73 @@ async function fetchAccountRiskRow(supabase: any, userId: string): Promise<{ row
       .maybeSingle();
     if (error) {
       if (isMissingTableError(error)) {
+        const auditFallback = await fetchRecoveryAuditFallback(supabase, userId);
+        if (auditFallback && (!mem?.account_recovery_reset_at || Date.parse(auditFallback.accountRecoveryResetAt) > Date.parse(mem.account_recovery_reset_at))) {
+          const hydratedMem = {
+            ...(mem || ({ user_id: userId } as any)),
+            account_recovery_reset_at: auditFallback.accountRecoveryResetAt,
+            recovery_authorized_at: auditFallback.authorizedAt,
+            recovery_authorized_by: auditFallback.authorizedBy,
+            recovery_authorization_note: auditFallback.note,
+          } as PersistedAccountRiskRow;
+          getAccountMemoryStore().set(userId, hydratedMem);
+          return { row: hydratedMem, tableMissing: true, error: null };
+        }
         return { row: mem, tableMissing: true, error: null };
       }
       return { row: mem, tableMissing: false, error: error.message || String(error) };
     }
     if (data) {
-      getAccountMemoryStore().set(userId, data as PersistedAccountRiskRow);
-      return { row: data as PersistedAccountRiskRow, tableMissing: false, error: null };
+      // Preserve in-memory extended fields only when the DB schema omits those extended columns
+      const merged: PersistedAccountRiskRow = {
+        ...(mem || ({} as any)),
+        ...(data as PersistedAccountRiskRow),
+      };
+      for (const col of EXTENDED_ACCOUNT_RISK_COLUMNS) {
+        if ((data as any)[col] !== undefined) {
+          (merged as any)[col] = (data as any)[col];
+        } else if (mem && (mem as any)[col] !== undefined) {
+          (merged as any)[col] = (mem as any)[col];
+        }
+      }
+
+      const hasExtendedRecoveryCol = (data as any).account_recovery_reset_at !== undefined;
+      if (!hasExtendedRecoveryCol || !merged.account_recovery_reset_at) {
+        const auditFallback = await fetchRecoveryAuditFallback(supabase, userId);
+        if (auditFallback) {
+          const currentResetMs = merged.account_recovery_reset_at ? Date.parse(merged.account_recovery_reset_at) : NaN;
+          const fallbackMs = Date.parse(auditFallback.accountRecoveryResetAt);
+          if (!Number.isFinite(currentResetMs) || fallbackMs > currentResetMs) {
+            merged.account_recovery_reset_at = auditFallback.accountRecoveryResetAt;
+            merged.recovery_authorized_at = auditFallback.authorizedAt;
+            merged.recovery_authorized_by = auditFallback.authorizedBy;
+            merged.recovery_authorization_note = auditFallback.note;
+            if (!hasExtendedRecoveryCol && auditFallback.drawdownPauseAuthorizedDdPct !== null) {
+              merged.drawdown_pause_authorized_dd_pct = auditFallback.drawdownPauseAuthorizedDdPct;
+            }
+          }
+        }
+      }
+
+      getAccountMemoryStore().set(userId, merged);
+      return { row: merged, tableMissing: false, error: null };
+    }
+
+    const auditFallback = await fetchRecoveryAuditFallback(supabase, userId);
+    if (auditFallback) {
+      const currentResetMs = mem?.account_recovery_reset_at ? Date.parse(mem.account_recovery_reset_at) : NaN;
+      const fallbackMs = Date.parse(auditFallback.accountRecoveryResetAt);
+      if (!Number.isFinite(currentResetMs) || fallbackMs > currentResetMs) {
+        const hydrated = {
+          ...(mem || ({ user_id: userId } as any)),
+          account_recovery_reset_at: auditFallback.accountRecoveryResetAt,
+          recovery_authorized_at: auditFallback.authorizedAt,
+          recovery_authorized_by: auditFallback.authorizedBy,
+          recovery_authorization_note: auditFallback.note,
+        } as PersistedAccountRiskRow;
+        getAccountMemoryStore().set(userId, hydrated);
+        return { row: hydrated, tableMissing: false, error: null };
+      }
     }
     return { row: mem, tableMissing: false, error: null };
   } catch (err: any) {
@@ -591,10 +713,10 @@ async function persistAccountRiskRowCAS(
   row: PersistedAccountRiskRow,
   expectedVersion: number | null,
   tableMissingKnown: boolean
-): Promise<{ success: boolean; conflict?: boolean; error?: string; dataSource: 'supabase' | 'memory_fallback' }> {
+): Promise<{ success: boolean; conflict?: boolean; error?: string; dataSource: 'supabase' | 'memory_fallback'; extendedColumnsStripped?: boolean }> {
   getAccountMemoryStore().set(row.user_id, row);
   if (!supabase || tableMissingKnown) {
-    return { success: true, dataSource: 'memory_fallback' };
+    return { success: true, dataSource: 'memory_fallback', extendedColumnsStripped: true };
   }
 
   const executeWrite = async (payloadToWrite: Record<string, any>) => {
@@ -616,17 +738,19 @@ async function persistAccountRiskRowCAS(
   };
 
   try {
+    let extendedColumnsStripped = false;
     let writeRes = await executeWrite(row);
     if (writeRes.error && isMissingExtendedColumnError(writeRes.error)) {
       // Migration for extended columns not applied yet: persist core row cleanly
-      // while preserving full extended fields in memory.
+      // while preserving full extended fields in memory + recovery audit fallback.
+      extendedColumnsStripped = true;
       writeRes = await executeWrite(stripExtendedAccountRiskColumns(row));
     }
 
     const { data, error } = writeRes;
     if (error) {
       if (isMissingTableError(error)) {
-        return { success: true, dataSource: 'memory_fallback' };
+        return { success: true, dataSource: 'memory_fallback', extendedColumnsStripped: true };
       }
       if (expectedVersion === null && String(error.code) === '23505') {
         return { success: false, conflict: true, error: 'Concurrent state initialization conflict', dataSource: 'supabase' };
@@ -710,7 +834,7 @@ async function persistAccountRiskRowCAS(
       };
       getAccountMemoryStore().set(row.user_id, merged);
     }
-    return { success: true, dataSource: 'supabase' };
+    return { success: true, dataSource: 'supabase', extendedColumnsStripped };
   } catch (err: any) {
     if (isMissingTableError(err)) {
       return { success: true, dataSource: 'memory_fallback' };
@@ -2939,7 +3063,36 @@ export async function authorizePropFirmAccountRecovery(params: {
       yesterdayClosedNegative: hadPriorLossesOnLastActiveDay(loadedRecovered.trades, loadedRecovered.resetMs)
     });
 
-    const pausedCircuits = await fetchUserPausedCircuits(params.supabase, params.userId);
+    const existingCircuits = await fetchUserPausedCircuits(params.supabase, params.userId);
+    for (const circuit of existingCircuits) {
+      const resetCircuit: PropFirmWatcherCircuitState = {
+        ...circuit,
+        consecutive_losses: 0,
+        paused: false,
+        pause_reason: null,
+        paused_at: null,
+        updated_at: nowIso,
+      };
+      getCircuitMemoryStore().set(circuit.watcher_id, resetCircuit);
+    }
+    if (params.supabase && existingCircuits.length > 0) {
+      try {
+        await params.supabase
+          .from('prop_firm_watcher_circuit_states')
+          .update({
+            consecutive_losses: 0,
+            paused: false,
+            pause_reason: null,
+            paused_at: null,
+            updated_at: nowIso,
+          })
+          .eq('user_id', params.userId)
+          .eq('paused', true);
+      } catch {
+        // non-fatal if circuit table absent
+      }
+    }
+
     const snapshot = buildSnapshotFromLoaded({
       loaded: loadedRecovered,
       nominalMode: budgetSelection.nominalMode,
@@ -2948,7 +3101,7 @@ export async function authorizePropFirmAccountRecovery(params: {
       modeReason: budgetSelection.modeReason,
       reservedRiskAmount: activeMemoryReservedAmount(params.userId, loaded.now.getTime()),
       dailyLossLocked: false,
-      pausedCircuits,
+      pausedCircuits: [],
       dataSource: loaded.accountTableMissing ? 'memory_fallback' : 'supabase'
     });
 
@@ -2977,6 +3130,27 @@ export async function authorizePropFirmAccountRecovery(params: {
         reason: persistRes.error || 'Failed to persist recovery authorization.',
         snapshot
       };
+    }
+
+    if (persistRes.extendedColumnsStripped && params.supabase) {
+      try {
+        await params.supabase.from('system_health_logs').insert({
+          service: 'prop-firm-adaptive-risk',
+          status: 'PROP_FIRM_RECOVERY_STATE',
+          response_time_ms: 0,
+          message: JSON.stringify({
+            userId: params.userId,
+            accountRecoveryResetAt: nowIso,
+            authorizedAt: nowIso,
+            authorizedBy: params.authorizedBy.trim(),
+            note: params.note?.trim() || null,
+            drawdownPauseAuthorizedDdPct: nextAuthorizedDdPct,
+          }),
+          error: null,
+        });
+      } catch {
+        // non-fatal audit log fallback
+      }
     }
 
     return {
