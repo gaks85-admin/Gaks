@@ -218,6 +218,7 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
+    root.style.colorScheme = theme;
     localStorage.setItem('gaks_theme', theme);
   }, [theme]);
 
@@ -3054,9 +3055,9 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-white dark:bg-[#030303] text-zinc-950 dark:text-zinc-100 flex justify-center items-start font-sans antialiased overflow-x-hidden selection:bg-zinc-200 dark:selection:bg-zinc-800 selection:text-zinc-900 dark:selection:text-white transition-colors duration-300">
-      {/* Maximum-width wrapper modeled for an incredible mobile aspect layout & gorgeous desktop presentation */}
-      <div className={`w-full ${activeTab === 'admin' || activeTab === 'backtest' ? 'max-w-6xl' : 'max-w-md'} bg-white dark:bg-[#080808] min-h-screen pb-36 border-x border-zinc-100 dark:border-zinc-900 shadow-sm relative flex flex-col transition-all duration-300`}>
+    <div className="min-h-svh bg-white dark:bg-[#030303] text-zinc-950 dark:text-zinc-100 flex justify-center items-start font-sans antialiased overflow-x-clip selection:bg-sky-500/20 dark:selection:bg-sky-400/20 selection:text-zinc-900 dark:selection:text-white transition-colors duration-300">
+      {/* Maximum-width wrapper modeled for clean mobile layout & desktop expansion */}
+      <div className={`w-full ${activeTab === 'admin' || activeTab === 'backtest' ? 'max-w-6xl' : 'max-w-md'} bg-white dark:bg-[#080808] min-h-svh pb-36 sm:border-x border-zinc-100 dark:border-zinc-900 shadow-sm relative flex flex-col transition-[max-width,background-color] duration-300`}>
         <OfflineIndicator />
         
         {/* Minimalist Header - Matches reference UI */}
@@ -3109,13 +3110,22 @@ export default function App() {
 
         {/* Global Floating Toast Notification */}
         {showNotification && (
-          <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-sm px-4 py-3 rounded-xl bg-zinc-900 border border-zinc-800 flex items-center gap-2.5 shadow-xl animate-bounce">
-            <div className={`p-1 rounded-full ${
+          <div
+            role={showNotification.type === 'error' ? 'alert' : 'status'}
+            className={`fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[90%] max-w-sm px-4 py-3 rounded-xl bg-zinc-900 border flex items-center gap-2.5 animate-toast-enter fade-group ${
+              showNotification.type === 'error'
+                ? 'border-rose-500/35 shadow-tint-risk'
+                : showNotification.type === 'success'
+                ? 'border-emerald-500/35 shadow-tint-profit'
+                : 'border-sky-500/30 shadow-tint-accent'
+            }`}
+          >
+            <div className={`p-1 rounded-full shrink-0 ${
               showNotification.type === 'success'
                 ? 'bg-emerald-500/20 text-emerald-400'
                 : showNotification.type === 'error'
-                ? 'bg-red-500/20 text-red-400'
-                : 'bg-blue-500/10 text-blue-400'
+                ? 'bg-rose-500/20 text-rose-400'
+                : 'bg-sky-500/15 text-sky-400'
             }`}>
               {showNotification.type === 'error' ? (
                 <AlertTriangle className="w-4 h-4 stroke-[2.5]" />
@@ -3123,13 +3133,18 @@ export default function App() {
                 <Check className="w-4 h-4 stroke-[2.5]" />
               )}
             </div>
-            <span className="text-xs font-normal text-zinc-200">{showNotification.message}</span>
+            <span className="text-xs font-normal text-zinc-200 leading-snug">
+              <strong className="font-semibold text-white mr-1">
+                {showNotification.type === 'error' ? 'Error:' : showNotification.type === 'success' ? 'Confirmed:' : 'Notice:'}
+              </strong>
+              {showNotification.message}
+            </span>
           </div>
         )}
 
         {/* Dynamic scanning indicator */}
         {isAnalyzing && (
-          <div className="fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-6 backdrop-blur-sm">
+          <div className="fixed inset-0 bg-black/80 z-50 flex flex-col items-center justify-center p-6 backdrop-blur-sm fade-group animate-fade-in">
             <div className="w-16 h-16 rounded-full border-4 border-zinc-800 border-t-white animate-spin mb-6"></div>
             <h3 className="text-lg font-semibold tracking-tight text-white mb-2">Analyzing Markets...</h3>
             <p className="text-xs font-normal text-zinc-400 text-center max-w-xs leading-relaxed">
@@ -3166,22 +3181,22 @@ export default function App() {
                 </p>
               </div>
 
-              {/* Action Buttons - matched proportions and typography */}
-              <div className="flex gap-3.5">
+              {/* Action Buttons - matched proportions and single-line safe */}
+              <div className="flex gap-3">
                 <button
                   onClick={handleRefresh}
                   disabled={isRefreshing}
-                  className="h-11 sm:h-12 flex-1 flex items-center justify-center gap-2 px-5 rounded-full border border-zinc-200 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#141416] text-[14px] sm:text-[15px] font-medium tracking-[-0.01em] text-zinc-950 dark:text-white hover:bg-zinc-100 dark:hover:bg-[#1f1f22] hover:border-zinc-300 dark:hover:border-zinc-700 transition-all cursor-pointer shadow-sm"
+                  className="h-11 sm:h-12 flex-1 min-w-0 flex items-center justify-center gap-2 px-4 sm:px-5 rounded-full border border-zinc-200 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#141416] text-[13px] sm:text-[15px] font-medium tracking-[-0.01em] text-zinc-950 dark:text-white hover:bg-zinc-100 dark:hover:bg-[#1f1f22] hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors cursor-pointer shadow-sm whitespace-nowrap"
                 >
-                  <RefreshCw className={`w-4 h-4 stroke-[1.8] ${isRefreshing ? 'animate-spin' : ''}`} />
+                  <RefreshCw className={`w-4 h-4 stroke-[1.8] shrink-0 ${isRefreshing ? 'animate-spin' : ''}`} />
                   <span>Refresh</span>
                 </button>
                 {isAdmin && (
                   <button
                     onClick={handleQuickAnalyze}
-                    className="h-11 sm:h-12 flex-1 flex items-center justify-center gap-2 px-5 rounded-full bg-zinc-950 dark:bg-white text-[14px] sm:text-[15px] font-semibold tracking-[-0.01em] text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-100 transition-all cursor-pointer shadow-md"
+                    className="h-11 sm:h-12 flex-1 min-w-0 flex items-center justify-center gap-2 px-4 sm:px-5 rounded-full bg-zinc-950 dark:bg-white text-[13px] sm:text-[15px] font-semibold tracking-[-0.01em] text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-100 transition-colors cursor-pointer shadow-md whitespace-nowrap"
                   >
-                    <Zap className="w-4 h-4 stroke-[2] fill-current opacity-10 dark:fill-black/10" />
+                    <Zap className="w-4 h-4 stroke-[2] shrink-0 fill-current opacity-15 dark:fill-black/15" />
                     <span>Quick Analyze</span>
                   </button>
                 )}
@@ -3262,20 +3277,20 @@ export default function App() {
                       return (
                         <div
                           key={pair.symbol}
-                          className="p-6 rounded-3xl border border-zinc-200 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#111113]/90 relative overflow-hidden flex flex-col justify-between hover:border-zinc-300 dark:hover:border-zinc-700 transition-all shadow-lg"
+                          className="p-6 rounded-3xl border border-zinc-200 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#111113]/90 relative overflow-hidden flex flex-col justify-between hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors shadow-lg"
                         >
                           {/* Top Info Row */}
-                          <div className="flex justify-between items-start z-10">
-                            <div className="space-y-0.5">
+                          <div className="flex justify-between items-start gap-2 z-10">
+                            <div className="space-y-0.5 min-w-0">
                               <h3 className="text-[17px] sm:text-[18px] font-semibold text-zinc-950 dark:text-white tracking-[-0.02em] font-sans">{pair.symbol}</h3>
-                              <p className="text-[13px] text-zinc-500 font-normal tracking-normal">{pair.name}</p>
+                              <p className="text-[13px] text-zinc-500 font-normal tracking-normal truncate">{pair.name}</p>
                             </div>
-                            <span className={`px-3 py-1 rounded-full text-[12px] font-medium tracking-normal border flex items-center gap-1.5 ${
+                            <span className={`px-3 py-1 rounded-full text-[12px] font-medium tracking-normal border flex items-center gap-1.5 shrink-0 ${
                               pair.sentiment === 'Bullish'
-                                ? 'bg-emerald-50 dark:bg-[#0c1c0c] text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-950/80'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
                                 : pair.sentiment === 'Bearish'
-                                ? 'bg-red-50 dark:bg-[#200c0c] text-red-600 dark:text-[#ef4444] border-red-100 dark:border-[#3f1616]'
-                                : 'bg-zinc-50 dark:bg-[#1a1a1e] text-zinc-500 dark:text-[#a1a1aa] border-zinc-200 dark:border-[#27272a]'
+                                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400 border-rose-200 dark:border-rose-900/70'
+                                : 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-600 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800'
                             }`}>
                               {pair.sentiment === 'Bullish' && <TrendingUpIcon className="w-3.5 h-3.5 shrink-0" />}
                               {pair.sentiment === 'Bearish' && <TrendingDown className="w-3.5 h-3.5 shrink-0" />}
@@ -3284,15 +3299,18 @@ export default function App() {
                             </span>
                           </div>
 
-                          {/* Bottom Row: Thinner Chart & Rate Display */}
+                          {/* Bottom Row: Eased Chart Area & Tabular Rate Display */}
                           <div className="mt-6 flex items-end justify-between gap-4">
-                            {/* Left Curve Plot (Visual Sparkline) */}
+                            {/* Left Curve Plot (Visual Sparkline with cubic eased fade) */}
                             <div className="w-1/2 max-w-[180px] h-12 opacity-90">
                               <svg className="w-full h-full overflow-visible" viewBox="0 0 110 28" preserveAspectRatio="none">
                                 <defs>
                                   <linearGradient id={`grad-${pair.symbol}`} x1="0" y1="0" x2="0" y2="1">
-                                    <stop offset="0%" stopColor={chartColor} stopOpacity="0.25"/>
-                                    <stop offset="100%" stopColor={chartColor} stopOpacity="0.0"/>
+                                    <stop offset="0%" stopColor={chartColor} stopOpacity="0.28"/>
+                                    <stop offset="28%" stopColor={chartColor} stopOpacity="0.16"/>
+                                    <stop offset="58%" stopColor={chartColor} stopOpacity="0.06"/>
+                                    <stop offset="84%" stopColor={chartColor} stopOpacity="0.015"/>
+                                    <stop offset="100%" stopColor={chartColor} stopOpacity="0"/>
                                   </linearGradient>
                                 </defs>
                                 <path d={fillD} fill={`url(#grad-${pair.symbol})`} />
@@ -3303,11 +3321,11 @@ export default function App() {
                             {/* Right Rate / Badge Column */}
                             <div className="text-right space-y-1 z-10">
                               {pair.status === 'unavailable' ? (
-                                <div className="text-[12px] font-medium text-zinc-400 dark:text-zinc-500 uppercase tracking-wider">Data unavailable</div>
+                                <div className="text-[12px] font-medium text-zinc-500 uppercase tracking-wider">Data unavailable</div>
                               ) : (
                                 <>
-                                  <div className="text-[24px] sm:text-[26px] font-semibold text-zinc-950 dark:text-white tracking-[-0.03em] font-sans tabular-nums">{pair.price.toLocaleString(undefined, { minimumFractionDigits: pair.price > 10 ? 2 : 4 })}</div>
-                                  <div className={`text-[13px] sm:text-[14px] font-medium tracking-normal flex items-center justify-end gap-1 ${isNegativeChange ? 'text-red-500' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                                  <div className="text-[24px] sm:text-[26px] font-semibold text-zinc-950 dark:text-white tracking-[-0.03em] font-mono">{pair.price.toLocaleString(undefined, { minimumFractionDigits: pair.price > 10 ? 2 : 4 })}</div>
+                                  <div className={`text-[13px] sm:text-[14px] font-medium tracking-normal font-mono flex items-center justify-end gap-1 ${isNegativeChange ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
                                     {isNegativeChange ? <ArrowDownRight className="w-4 h-4 stroke-[2]" /> : <ArrowUpRight className="w-4 h-4 stroke-[2]" />}
                                     <span>{isNegativeChange ? '' : '+'}{pair.change.toFixed(2)}%</span>
                                   </div>
@@ -3357,7 +3375,7 @@ export default function App() {
                           </div>
                           <div className="text-right">
                             <div className="text-[14px] sm:text-[15px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-white tabular-nums">{mover.price.toLocaleString(undefined, { minimumFractionDigits: mover.price > 10 ? 2 : 4 })}</div>
-                            <div className={`text-[13px] font-medium tracking-normal ${mover.change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-[#ef4444]'}`}>
+                            <div className={`text-[13px] font-medium tracking-normal tabular-nums ${mover.change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                               {mover.change >= 0 ? '+' : ''}{mover.change.toFixed(2)}%
                             </div>
                           </div>
@@ -3397,22 +3415,25 @@ export default function App() {
                         <div key={idx} className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800/80 bg-zinc-50 dark:bg-[#161618] relative overflow-hidden flex flex-col justify-between h-24 sm:h-28 hover:border-zinc-300 dark:hover:border-zinc-700 transition-all shadow-sm">
                           <div className="flex justify-between items-center z-10">
                             <span className="text-[14px] sm:text-[15px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-white">{trend.symbol}</span>
-                            <span className={`text-[13px] font-medium tracking-normal ${isBearish ? 'text-red-600 dark:text-[#ef4444]' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                            <span className={`text-[13px] font-medium font-mono tracking-normal ${isBearish ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
                               {trend.change >= 0 ? '+' : ''}{trend.change.toFixed(2)}%
                             </span>
                           </div>
-                          {/* Mini Sparkline in trend cards - thinner stroke */}
+                          {/* Mini Sparkline in trend cards - eased gradient fade */}
                           <div className="h-8 sm:h-10 w-full opacity-90 z-0 mt-2">
                             {trend.history.length > 0 && (
                               <svg className="w-full h-full overflow-visible" viewBox="0 0 80 18" preserveAspectRatio="none">
                                 <defs>
                                   <linearGradient id={`trend-grad-${idx}`} x1="0" y1="0" x2="0" y2="1">
-                                    <stop offset="0%" stopColor={isBearish ? "#ef4444" : "#10b981"} stopOpacity="0.25"/>
-                                    <stop offset="100%" stopColor={isBearish ? "#ef4444" : "#10b981"} stopOpacity="0.0"/>
+                                    <stop offset="0%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.28"/>
+                                    <stop offset="30%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.15"/>
+                                    <stop offset="62%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.05"/>
+                                    <stop offset="86%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.01"/>
+                                    <stop offset="100%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0"/>
                                   </linearGradient>
                                 </defs>
                                 <path d={fillD} fill={`url(#trend-grad-${idx})`} />
-                                <path d={lineD} fill="none" stroke={isBearish ? "#ef4444" : "#10b981"} strokeWidth="1.2" />
+                                <path d={lineD} fill="none" stroke={isBearish ? "#f43f5e" : "#10b981"} strokeWidth="1.2" />
                               </svg>
                             )}
                           </div>
@@ -3444,24 +3465,20 @@ export default function App() {
                     liveRates.filter(r => r.status !== 'unavailable' && r.price > 0).slice(0, 18).map((pair, idx) => {
                       const isBearish = pair.change < 0;
                       const absChange = Math.abs(pair.change);
-                      
-                      // Intensity: Very Light, Medium, Strong, Vivid
-                      const intensity = absChange < 0.25 ? 'opacity-30' : absChange < 0.75 ? 'opacity-50' : absChange < 1.5 ? 'opacity-70' : 'opacity-100';
-                      
-                      const bgColor = isBearish 
-                        ? `bg-rose-600 ${intensity}` 
-                        : `bg-emerald-600 ${intensity}`;
+                      const shadeStyle = isBearish
+                        ? absChange < 0.25 ? 'bg-rose-600/35 shadow-tint-risk' : absChange < 0.75 ? 'bg-rose-600/55 shadow-tint-risk' : absChange < 1.5 ? 'bg-rose-600/75 shadow-tint-risk' : 'bg-rose-600 shadow-tint-risk'
+                        : absChange < 0.25 ? 'bg-emerald-600/35 shadow-tint-profit' : absChange < 0.75 ? 'bg-emerald-600/55 shadow-tint-profit' : absChange < 1.5 ? 'bg-emerald-600/75 shadow-tint-profit' : 'bg-emerald-600 shadow-tint-profit';
 
                       return (
                         <div
                           key={idx}
-                          className={`aspect-[4/3] rounded-2xl p-3 flex flex-col justify-between transition-all hover:scale-[1.05] cursor-pointer ${bgColor} shadow-sm`}
+                          className={`aspect-[4/3] rounded-2xl p-3 flex flex-col justify-between transition-transform duration-200 ease-out hover:scale-[1.03] cursor-pointer ${shadeStyle}`}
                         >
                           <div className="flex justify-between items-start">
                             <span className="text-[10px] sm:text-[11px] font-bold text-white tracking-wide">{pair.symbol}</span>
                             {isBearish ? <TrendingDown className="w-3 h-3 text-white/90" /> : <TrendingUpIcon className="w-3 h-3 text-white/90" />}
                           </div>
-                          <div className="text-[12px] sm:text-[13px] font-bold text-white text-right">
+                          <div className="text-[12px] sm:text-[13px] font-bold font-mono text-white text-right">
                              {pair.change >= 0 ? '+' : ''}{pair.change.toFixed(2)}%
                           </div>
                         </div>
@@ -3741,14 +3758,14 @@ export default function App() {
             className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${
               activeTab === 'home'
                 ? 'text-zinc-950 dark:text-white'
-                : 'text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300'
+                : 'text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200'
             }`}
           >
             <div className={`py-1 sm:py-1.5 px-1 sm:px-2.5 rounded-xl sm:rounded-2xl flex flex-col items-center gap-0.5 sm:gap-1 transition-colors w-full ${
-              activeTab === 'home' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs font-medium' : ''
+              activeTab === 'home' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs' : ''
             }`}>
               <HomeIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.8] shrink-0" />
-              <span className="text-[9px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">Home</span>
+              <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">Home</span>
             </div>
           </button>
 
@@ -3757,14 +3774,14 @@ export default function App() {
             className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${
               activeTab === 'strategy'
                 ? 'text-zinc-950 dark:text-white'
-                : 'text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300'
+                : 'text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200'
             }`}
           >
             <div className={`py-1 sm:py-1.5 px-1 sm:px-2.5 rounded-xl sm:rounded-2xl flex flex-col items-center gap-0.5 sm:gap-1 transition-colors w-full ${
-              activeTab === 'strategy' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs font-medium' : ''
+              activeTab === 'strategy' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs' : ''
             }`}>
               <TrendingUpIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.8] shrink-0" />
-              <span className="text-[9px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">Strategy</span>
+              <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">Strategy</span>
             </div>
           </button>
 
@@ -3773,14 +3790,14 @@ export default function App() {
             className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${
               activeTab === 'watcher'
                 ? 'text-zinc-950 dark:text-white'
-                : 'text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300'
+                : 'text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200'
             }`}
           >
             <div className={`py-1 sm:py-1.5 px-1 sm:px-2.5 rounded-xl sm:rounded-2xl flex flex-col items-center gap-0.5 sm:gap-1 transition-colors w-full ${
-              activeTab === 'watcher' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs font-medium' : ''
+              activeTab === 'watcher' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs' : ''
             }`}>
               <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.8] shrink-0" />
-              <span className="text-[9px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">Watcher</span>
+              <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">Watcher</span>
             </div>
           </button>
 
@@ -3790,14 +3807,14 @@ export default function App() {
             className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${
               activeTab === 'settings'
                 ? 'text-zinc-950 dark:text-white'
-                : 'text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300'
+                : 'text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200'
             }`}
           >
             <div className={`py-1 sm:py-1.5 px-1 sm:px-2.5 rounded-xl sm:rounded-2xl flex flex-col items-center gap-0.5 sm:gap-1 transition-colors w-full ${
-              activeTab === 'settings' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs font-medium' : ''
+              activeTab === 'settings' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs' : ''
             }`}>
               <SettingsIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.8] shrink-0" />
-              <span className="text-[9px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">Settings</span>
+              <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">Settings</span>
             </div>
           </button>
 
@@ -3808,14 +3825,14 @@ export default function App() {
               className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${
                 activeTab === 'backtest'
                   ? 'text-zinc-950 dark:text-white'
-                  : 'text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300'
+                  : 'text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
               <div className={`py-1 sm:py-1.5 px-1 sm:px-2.5 rounded-xl sm:rounded-2xl flex flex-col items-center gap-0.5 sm:gap-1 transition-colors w-full ${
-                activeTab === 'backtest' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs font-medium' : ''
+                activeTab === 'backtest' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs' : ''
               }`}>
                 <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.8] shrink-0" />
-                <span className="text-[9px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">Backtest</span>
+                <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">Backtest</span>
               </div>
             </button>
           )}
@@ -3827,14 +3844,14 @@ export default function App() {
               className={`flex-1 min-w-0 flex flex-col items-center cursor-pointer transition-colors ${
                 activeTab === 'admin'
                   ? 'text-zinc-950 dark:text-white'
-                  : 'text-zinc-400 hover:text-zinc-600 dark:text-zinc-500 dark:hover:text-zinc-300'
+                  : 'text-zinc-500 hover:text-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200'
               }`}
             >
               <div className={`py-1 sm:py-1.5 px-1 sm:px-2.5 rounded-xl sm:rounded-2xl flex flex-col items-center gap-0.5 sm:gap-1 transition-colors w-full ${
-                activeTab === 'admin' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs font-medium' : ''
+                activeTab === 'admin' ? 'bg-zinc-100 dark:bg-[#1a1a1e] text-zinc-950 dark:text-white shadow-xs' : ''
               }`}>
                 <Shield className="w-3.5 h-3.5 sm:w-4 sm:h-4 stroke-[1.8] shrink-0" />
-                <span className="text-[9px] sm:text-[10px] font-medium tracking-tight truncate max-w-full">Admin</span>
+                <span className="text-[10px] font-medium tracking-tight whitespace-nowrap">Admin</span>
               </div>
             </button>
           )}

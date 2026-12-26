@@ -306,15 +306,15 @@ export const SignalBacktestSection: React.FC<SignalBacktestSectionProps> = ({
 
       {/* Error State */}
       {error && (
-        <div className="p-4 rounded-xl border border-red-500/30 bg-red-500/5 text-red-600 dark:text-red-400 text-xs flex items-center justify-between gap-3">
+        <div className="p-4 rounded-xl border border-rose-500/30 bg-rose-500/5 text-rose-600 dark:text-rose-400 text-xs flex items-center justify-between gap-3 shadow-tint-risk">
           <div className="flex items-center gap-2">
             <ShieldAlert className="w-4 h-4 shrink-0" />
-            <span>{error}</span>
+            <span><strong>Error:</strong> {error}</span>
           </div>
           <button
             type="button"
             onClick={() => loadSignalData(serverIsAdmin ? accountFilter : undefined)}
-            className="px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 font-semibold whitespace-nowrap shrink-0 cursor-pointer"
           >
             Retry
           </button>
@@ -475,9 +475,9 @@ export const SignalBacktestSection: React.FC<SignalBacktestSectionProps> = ({
                     type="button"
                     disabled={riskMode === 'RECORDED'}
                     onClick={() => setStartingBalance(bal)}
-                    className={`px-2 py-1 rounded-md text-[11px] font-mono tabular-nums transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                    className={`px-2 py-1 rounded-md text-[11px] font-mono font-semibold tabular-nums transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0 ${
                       startingBalance === bal && riskMode !== 'RECORDED'
-                        ? 'bg-sky-600 text-white font-semibold'
+                        ? 'bg-sky-600 text-white'
                         : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-300 dark:hover:bg-zinc-700'
                     }`}
                   >
@@ -538,9 +538,9 @@ export const SignalBacktestSection: React.FC<SignalBacktestSectionProps> = ({
                       key={amt}
                       type="button"
                       onClick={() => setFixedRiskAmount(amt)}
-                      className={`px-2 py-1 rounded-md text-[11px] font-mono tabular-nums transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      className={`px-2 py-1 rounded-md text-[11px] font-mono font-semibold tabular-nums transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                         fixedRiskAmount === amt
-                          ? 'bg-sky-600 text-white font-semibold'
+                          ? 'bg-sky-600 text-white'
                           : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
                       }`}
                     >
@@ -573,9 +573,9 @@ export const SignalBacktestSection: React.FC<SignalBacktestSectionProps> = ({
                       key={pct}
                       type="button"
                       onClick={() => setRiskPercent(pct)}
-                      className={`px-2 py-1 rounded-md text-[11px] font-mono tabular-nums transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      className={`px-2 py-1 rounded-md text-[11px] font-mono font-semibold tabular-nums transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                         riskPercent === pct
-                          ? 'bg-sky-600 text-white font-semibold'
+                          ? 'bg-sky-600 text-white'
                           : 'bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
                       }`}
                     >
@@ -790,8 +790,11 @@ export const SignalBacktestSection: React.FC<SignalBacktestSectionProps> = ({
                   <AreaChart data={equityCurve} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
                     <defs>
                       <linearGradient id="signalEquityFill" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#0ea5e9" stopOpacity={0.28} />
-                        <stop offset="95%" stopColor="#0ea5e9" stopOpacity={0.0} />
+                        <stop offset="0%" stopColor="#0ea5e9" stopOpacity={0.28} />
+                        <stop offset="28%" stopColor="#0ea5e9" stopOpacity={0.18} />
+                        <stop offset="56%" stopColor="#0ea5e9" stopOpacity={0.09} />
+                        <stop offset="82%" stopColor="#0ea5e9" stopOpacity={0.02} />
+                        <stop offset="100%" stopColor="#0ea5e9" stopOpacity={0} />
                       </linearGradient>
                     </defs>
                     <CartesianGrid strokeDasharray="3 3" stroke="#27272a" opacity={0.35} />

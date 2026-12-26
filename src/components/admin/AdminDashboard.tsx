@@ -24,12 +24,12 @@ const Toast = ({ message, type, onClose }: { message: string; type: 'success' | 
   }, [onClose]);
 
   return (
-    <div className="fixed bottom-6 right-6 z-50 max-w-sm px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center gap-2.5 shadow-2xl animate-fade-in">
-      <div className={`p-1 rounded-full ${type === 'success' ? 'bg-zinc-800 text-zinc-200' : 'bg-red-500/10 text-red-600 dark:text-red-400'}`}>
+    <div className="fixed bottom-6 right-6 z-50 max-w-sm px-4 py-3 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center gap-2.5 fade-group animate-toast-enter shadow-2xl">
+      <div className={`p-1 rounded-full ${type === 'success' ? 'bg-zinc-800 text-zinc-200' : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'}`}>
         {type === 'success' ? <Check className="w-4 h-4 stroke-[2.5]" /> : <AlertTriangle className="w-4 h-4" />}
       </div>
       <span className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">{message}</span>
-      <button onClick={onClose} className="ml-2 text-zinc-400 dark:text-zinc-500 hover:text-zinc-950 dark:hover:text-white transition-colors">
+      <button onClick={onClose} className="ml-2 text-zinc-400 dark:text-zinc-500 hover:text-zinc-950 dark:hover:text-white transition-colors shrink-0">
         <X className="w-3.5 h-3.5" />
       </button>
     </div>
@@ -198,9 +198,9 @@ const DashboardPage = ({ fetchWithAuth, onNavigateToTab }: { fetchWithAuth: any;
       </div>
 
       {error && (
-        <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center gap-3">
-          <AlertTriangle className="w-5 h-5" />
-          <span className="text-sm font-semibold">{error}</span>
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center gap-3 shadow-tint-risk">
+          <AlertTriangle className="w-5 h-5 shrink-0" />
+          <span className="text-sm font-semibold">Error: {error}</span>
         </div>
       )}
 
@@ -452,26 +452,26 @@ const InstantTradeBroadcaster = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
         </div>
 
         {result && (
-          <div className={`p-3 rounded-xl text-xs flex items-center gap-2 border ${result.success ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400' : 'bg-red-500/10 border-red-500/20 text-red-600 dark:text-red-400'}`}>
+          <div className={`p-3 rounded-xl text-xs flex items-center gap-2 border ${result.success ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400 shadow-tint-profit' : 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400 shadow-tint-risk'}`}>
             {result.success ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
-            <span>{result.message}</span>
+            <span><strong>{result.success ? 'Confirmed:' : 'Error:'}</strong> {result.message}</span>
           </div>
         )}
 
         <button
           type="submit"
           disabled={broadcasting}
-          className="w-full bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-extrabold text-xs uppercase tracking-wider py-3 rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-sky-500/20"
+          className="w-full bg-eased-accent text-white font-bold text-xs uppercase tracking-wider py-3 px-4 rounded-xl transition-opacity hover:opacity-95 cursor-pointer flex items-center justify-center gap-2 shadow-tint-accent whitespace-nowrap"
         >
           {broadcasting ? (
             <>
-              <RefreshCw className="w-4 h-4 animate-spin" />
-              Broadcasting Trade Signal...
+              <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
+              Broadcasting Signal...
             </>
           ) : (
             <>
-              <Send className="w-4 h-4" />
-              🚀 Broadcast Trade Signal to All Users & Telegram Channels Now
+              <Send className="w-4 h-4 shrink-0" />
+              Broadcast Signal Now
             </>
           )}
         </button>
@@ -699,14 +699,14 @@ const SendTestNotificationCard = ({ fetchWithAuth }: { fetchWithAuth: any }) => 
           <div className={`p-3 rounded-xl text-xs flex items-start gap-2.5 border ${
             status.type === 'success' 
               ? 'bg-zinc-800 border-zinc-700 text-zinc-200' 
-              : 'bg-red-500/10 border-red-500/20 text-red-600 dark:text-red-400'
+              : 'bg-rose-500/10 border-rose-500/20 text-rose-600 dark:text-rose-400 shadow-tint-risk'
           }`}>
             {status.type === 'success' ? (
               <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
             ) : (
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             )}
-            <span>{status.message}</span>
+            <span><strong>{status.type === 'success' ? 'Confirmed:' : 'Error:'}</strong> {status.message}</span>
           </div>
         )}
 
@@ -982,9 +982,9 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
           <span className="text-xs font-semibold">Fetching zone records from watchers table...</span>
         </div>
       ) : error ? (
-        <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 flex items-center gap-3 text-xs">
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 flex items-center gap-3 text-xs shadow-tint-risk">
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>{error}</span>
+          <span><strong>Error:</strong> {error}</span>
         </div>
       ) : displayZones.length === 0 ? (
         <div className="py-12 text-center text-zinc-500 border border-dashed border-zinc-200 dark:border-zinc-900 rounded-2xl">
@@ -1145,8 +1145,8 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
 
       {/* Deep Inspection Modal */}
       {selectedZone && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in">
-          <div className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 w-full max-w-2xl rounded-3xl p-6 shadow-2xl max-h-[90vh] overflow-y-auto space-y-5">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 fade-group animate-fade-in">
+          <div className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 w-full max-w-2xl rounded-3xl p-6 shadow-2xl max-h-[90svh] overflow-y-auto space-y-5">
             {/* Modal Header */}
             <div className="flex items-start justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800">
               <div>
@@ -1654,17 +1654,17 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
           <button
             type="button"
             onClick={handleOpenTopRecoveryAction}
-            className={`px-3 py-2 text-xs font-bold rounded-xl border transition-colors cursor-pointer flex items-center gap-1.5 ${
+            className={`px-3 py-2 text-xs font-bold rounded-xl border transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               recoveryPendingUsers.length > 0
-                ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 shadow-tint-caution'
                 : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800'
             }`}
             title="Inspect and authorize Prop Firm account recovery"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Authorize Account Recovery
+            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+            <span>Authorize Recovery</span>
             {recoveryPendingUsers.length > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-[10px]">
+              <span className="ml-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-[10px] font-mono">
                 {recoveryPendingUsers.length}
               </span>
             )}
@@ -1691,26 +1691,26 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
               className="bg-white dark:bg-zinc-950 text-xs text-zinc-800 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-900 rounded-xl pl-9 pr-4 py-2 w-48 sm:w-64 focus:outline-none focus:border-zinc-400 dark:focus:border-zinc-800"
             />
           </div>
-          <button onClick={fetchUsers} className="p-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer" title="Refresh Users">
+          <button onClick={fetchUsers} className="p-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer shrink-0" title="Refresh Users">
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
 
       {recoveryPendingUsers.length > 0 && (
-        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2.5">
+        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 shadow-tint-caution space-y-2.5">
           <div className="flex items-center gap-2 text-xs font-bold text-amber-700 dark:text-amber-300">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              {recoveryPendingUsers.length} Prop Firm {recoveryPendingUsers.length === 1 ? 'account is' : 'accounts are'} paused and waiting for recovery authorization
+              Action Required: {recoveryPendingUsers.length} Prop Firm {recoveryPendingUsers.length === 1 ? 'account is' : 'accounts are'} paused and waiting for recovery authorization.
             </span>
           </div>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 border-t border-amber-500/20">
+          <div className="divide-y divide-amber-500/20 pt-1 border-t border-amber-500/20">
             {recoveryPendingUsers.map((pu) => (
-              <div key={pu.id} className="flex items-center justify-between gap-3 w-full">
-                <div className="text-[11px] text-zinc-700 dark:text-zinc-300">
-                  <strong className="text-zinc-950 dark:text-white">{pu.email}</strong>
-                  <span className="text-zinc-500 ml-2">
+              <div key={pu.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 py-2 first:pt-1 last:pb-0 w-full min-w-0">
+                <div className="text-[11px] text-zinc-700 dark:text-zinc-300 min-w-0">
+                  <strong className="text-zinc-950 dark:text-white break-all">{pu.email}</strong>
+                  <span className="text-zinc-500 block sm:inline sm:ml-2">
                     {pu.prop_firm_risk?.account_streak_pause_reason ||
                       pu.prop_firm_risk?.drawdown_safety_pause_reason ||
                       `${pu.prop_firm_risk?.account_consecutive_losses || 0} consecutive losses`}
@@ -1719,9 +1719,9 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                 <button
                   type="button"
                   onClick={() => openUserInspection(pu, true)}
-                  className="px-3 py-1.5 text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-zinc-950 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shrink-0"
+                  className="self-start sm:self-auto px-3 py-1.5 text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-zinc-950 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 shrink-0 whitespace-nowrap shadow-tint-caution"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" /> Authorize Account Recovery
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" /> Authorize Recovery
                 </button>
               </div>
             ))}
@@ -1790,9 +1790,9 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
           <span className="text-xs font-semibold">Fetching Gaks AI registered user profiles...</span>
         </div>
       ) : error ? (
-        <div className="p-6 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center gap-3">
-          <AlertTriangle className="w-5 h-5" />
-          <span className="text-sm font-semibold">{error}</span>
+        <div className="p-6 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center gap-3 shadow-tint-risk">
+          <AlertTriangle className="w-5 h-5 shrink-0" />
+          <span className="text-sm font-semibold">Error: {error}</span>
         </div>
       ) : filteredUsers.length === 0 ? (
         <div className="p-12 text-center text-zinc-400 dark:text-zinc-500 border border-dashed border-zinc-200 dark:border-zinc-900 rounded-2xl bg-zinc-50 dark:bg-zinc-950/20">
@@ -1835,14 +1835,20 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                       </div>
                     </td>
                     <td className="py-4 px-5 text-center">
-                      <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${
+                      <span className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border whitespace-nowrap ${
                         (!user.gemini_status || user.gemini_status === 'READY') ? 'bg-zinc-800 text-zinc-200 border-zinc-700' :
-                        user.gemini_status === 'QUOTA_EXHAUSTED' ? 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20' :
-                        user.gemini_status === 'INVALID_KEY' ? 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/20' :
-                        user.gemini_status === 'BILLING_REQUIRED' ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/20' :
+                        user.gemini_status === 'QUOTA_EXHAUSTED' ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20' :
+                        user.gemini_status === 'INVALID_KEY' ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20' :
+                        user.gemini_status === 'BILLING_REQUIRED' ? 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20' :
                         'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20'
                       }`}>
-                        {user.gemini_status || 'READY'}
+                        {user.gemini_status === 'INVALID_KEY'
+                          ? 'Error: Invalid Key'
+                          : user.gemini_status === 'QUOTA_EXHAUSTED'
+                          ? 'Warning: Quota'
+                          : user.gemini_status === 'BILLING_REQUIRED'
+                          ? 'Notice: Billing'
+                          : user.gemini_status || 'READY'}
                       </span>
                     </td>
                     <td className="py-4 px-5 text-center">
@@ -1965,8 +1971,8 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
 
       {/* Account Picker Modal for Header Authorize Account Recovery */}
       {recoveryPickerOpen && (
-        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
-          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4 animate-fade-in text-zinc-950 dark:text-white">
+        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs fade-group animate-fade-in">
+          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-4 text-zinc-950 dark:text-white">
             <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3">
               <div>
                 <h4 className="text-sm font-bold text-zinc-950 dark:text-white">Authorize Account Recovery</h4>
@@ -1974,7 +1980,7 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
               </div>
               <button
                 onClick={() => setRecoveryPickerOpen(false)}
-                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2009,14 +2015,14 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                     openUserInspection(chosen, true);
                   }
                 }}
-                className="flex-1 py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5 whitespace-nowrap shadow-tint-caution"
               >
-                <RotateCcw className="w-3.5 h-3.5" /> Check Status &amp; Authorize Recovery
+                <RotateCcw className="w-3.5 h-3.5 shrink-0" /> Check &amp; Authorize
               </button>
               <button
                 type="button"
                 onClick={() => setRecoveryPickerOpen(false)}
-                className="py-2.5 px-3 rounded-xl bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-xs font-bold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors cursor-pointer"
+                className="py-2.5 px-3 rounded-xl bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-xs font-bold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 Cancel
               </button>
@@ -2027,12 +2033,12 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
 
       {/* User details Modal overlay */}
       {selectedUser && (
-        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs">
-          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl space-y-5 animate-fade-in text-zinc-950 dark:text-white">
-            <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3">
-              <div>
-                <h4 className="text-sm font-bold text-zinc-950 dark:text-white">User Inspection details</h4>
-                <p className="text-[10px] text-zinc-500 font-mono mt-0.5">{selectedUser.id}</p>
+        <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-xs fade-group animate-fade-in">
+          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-5 sm:p-6 w-full max-w-lg max-h-[90svh] overflow-y-auto shadow-2xl space-y-4 text-zinc-950 dark:text-white">
+            <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3 gap-3">
+              <div className="min-w-0">
+                <h4 className="text-sm font-bold text-zinc-950 dark:text-white">User Inspection Details</h4>
+                <p className="text-[10px] text-zinc-500 font-mono mt-0.5 break-all">{selectedUser.id}</p>
               </div>
               <button
                 onClick={() => {
@@ -2040,91 +2046,96 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                   setRecoveryConfirmOpen(false);
                   setRecoveryStatusError(null);
                 }}
-                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer"
+                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white cursor-pointer shrink-0 p-1"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-4">
-                <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40">
-                  <span className="text-[9px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Email Address</span>
-                  <span className="font-bold text-zinc-800 dark:text-zinc-200">{selectedUser.email}</span>
-                </div>
-                <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40">
-                  <span className="text-[9px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Registration Date</span>
-                  <span className="font-bold text-zinc-800 dark:text-zinc-200">{new Date(selectedUser.created_at).toLocaleDateString()}</span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-4">
-                <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40">
-                  <span className="text-[9px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Telegram Connected</span>
-                  <span className={`font-bold ${selectedUser.telegram_connected ? 'text-sky-600 dark:text-sky-400' : 'text-zinc-400'}`}>
-                    {selectedUser.telegram_connected ? 'Connected' : 'Disconnected'}
-                  </span>
-                </div>
-                <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40">
-                  <span className="text-[9px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Gemini Configured</span>
-                  <span className={`font-bold ${selectedUser.gemini_configured ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-400'}`}>
-                    {selectedUser.gemini_configured ? 'Key Set' : 'Missing'}
-                  </span>
-                </div>
-              </div>
-
-              <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40 space-y-2">
-                <span className="text-[9px] font-bold text-zinc-500 uppercase tracking-wider block">Watcher Information</span>
-                <div className="grid grid-cols-2 gap-2 text-[11px] text-zinc-500">
-                  <span>Status: <strong className="text-zinc-800 dark:text-zinc-200 uppercase">{selectedUser.watcher_status}</strong></span>
-                  <span>Trading Pair: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_pair}</strong></span>
-                  <span>Timeframe: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_timeframe}</strong></span>
-                  <span>Strategy: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_strategy || 'Default'}</strong></span>
-                </div>
-                {selectedUser.watcher_id && (
-                  <div className="text-[10px] font-mono text-zinc-400 pt-1 border-t border-zinc-200 dark:border-zinc-900">
-                    Watcher ID: {selectedUser.watcher_id}
+              {/* Unified Inspection Sheet — zero nested boxes, shared hairline grid */}
+              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-zinc-50 dark:bg-zinc-950 divide-y divide-zinc-200 dark:divide-zinc-800/80 overflow-hidden">
+                <div className="grid grid-cols-2 divide-x divide-zinc-200 dark:divide-zinc-800/80">
+                  <div className="p-3 min-w-0">
+                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Email Address</span>
+                    <span className="font-bold text-zinc-800 dark:text-zinc-200 break-all block leading-snug">{selectedUser.email}</span>
                   </div>
-                )}
-              </div>
+                  <div className="p-3 min-w-0">
+                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Joined</span>
+                    <span className="font-bold font-mono text-zinc-800 dark:text-zinc-200">{new Date(selectedUser.created_at).toLocaleDateString()}</span>
+                  </div>
+                </div>
 
-              <div className="p-3 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-100 dark:border-zinc-900/40 text-[10px] font-mono flex justify-between items-center text-zinc-500">
-                <span>Last Scan execution</span>
-                <span>{selectedUser.last_scan_at ? new Date(selectedUser.last_scan_at).toLocaleString() : 'Never Scanned'}</span>
+                <div className="grid grid-cols-2 divide-x divide-zinc-200 dark:divide-zinc-800/80">
+                  <div className="p-3 min-w-0">
+                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Telegram</span>
+                    <span className={`font-bold ${selectedUser.telegram_connected ? 'text-sky-600 dark:text-sky-400' : 'text-zinc-500'}`}>
+                      {selectedUser.telegram_connected ? 'Confirmed: Connected' : 'Inactive: Disconnected'}
+                    </span>
+                  </div>
+                  <div className="p-3 min-w-0">
+                    <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block mb-1">Gemini AI</span>
+                    <span className={`font-bold ${selectedUser.gemini_configured ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500 dark:text-rose-400'}`}>
+                      {selectedUser.gemini_configured ? 'Confirmed: Key Set' : 'Action Needed: Missing'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3 space-y-2">
+                  <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider block">Watcher Configuration</span>
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px] text-zinc-500">
+                    <span>Status: <strong className="text-zinc-800 dark:text-zinc-200 uppercase">{selectedUser.watcher_status}</strong></span>
+                    <span>Pair: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_pair}</strong></span>
+                    <span>Timeframe: <strong className="text-zinc-800 dark:text-zinc-200 font-mono">{selectedUser.selected_timeframe}</strong></span>
+                    <span>Strategy: <strong className="text-zinc-800 dark:text-zinc-200">{selectedUser.selected_strategy || 'Default'}</strong></span>
+                  </div>
+                  {selectedUser.watcher_id && (
+                    <div className="text-[10px] font-mono text-zinc-400 pt-1.5 border-t border-zinc-200/70 dark:border-zinc-800/70 break-all">
+                      Watcher ID: {selectedUser.watcher_id}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3 text-[11px] font-mono flex flex-wrap justify-between items-center gap-2 text-zinc-500">
+                  <span>Last Scan</span>
+                  <span className="text-zinc-700 dark:text-zinc-300">
+                    {selectedUser.last_scan_at ? new Date(selectedUser.last_scan_at).toLocaleString() : 'Never Scanned'}
+                  </span>
+                </div>
               </div>
 
               {/* Prop Firm Risk & Account Recovery Panel */}
               {(recoveryStatusLoading || recoveryStatusData?.isPropFirm || selectedUser.prop_firm_risk?.is_prop_firm || recoveryStatusError) && (
                 <div className="p-4 bg-zinc-50 dark:bg-zinc-950 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
                       <ShieldCheck className="w-4 h-4 text-amber-500 shrink-0" />
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-700 dark:text-zinc-200">
-                        Prop Firm Protection &amp; Account Recovery
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-800 dark:text-zinc-200 truncate">
+                        Prop Firm Protection
                       </span>
                     </div>
                     <button
                       type="button"
                       onClick={() => loadUserRecoveryStatus(selectedUser.id)}
                       disabled={recoveryStatusLoading}
-                      className="text-[10px] font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white flex items-center gap-1 cursor-pointer"
+                      className="text-[11px] font-semibold text-zinc-500 hover:text-zinc-900 dark:hover:text-white flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                       title="Refresh live Prop Firm risk state"
                     >
-                      <RefreshCw className={`w-3 h-3 ${recoveryStatusLoading ? 'animate-spin' : ''}`} /> Refresh
+                      <RefreshCw className={`w-3 h-3 shrink-0 ${recoveryStatusLoading ? 'animate-spin' : ''}`} /> Refresh
                     </button>
                   </div>
 
                   {recoveryStatusLoading && !recoveryStatusData && (
                     <div className="flex items-center gap-2 text-[11px] text-zinc-500 py-1">
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-500" />
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-500 shrink-0" />
                       <span>Checking live drawdown, streak &amp; protection locks...</span>
                     </div>
                   )}
 
                   {recoveryStatusError && (
-                    <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] flex items-start gap-2">
+                    <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] flex items-start gap-2 shadow-tint-risk">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                      <span>{recoveryStatusError}</span>
+                      <span><strong>Error:</strong> {recoveryStatusError}</span>
                     </div>
                   )}
 
@@ -2153,42 +2164,67 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
 
                     return (
                       <div className="space-y-3">
-                        <div className="grid grid-cols-2 gap-2 text-[11px] text-zinc-500">
-                          <span>Risk Mode: <strong className="text-zinc-800 dark:text-zinc-200 uppercase">{riskMode}</strong></span>
-                          <span>Consecutive Losses: <strong className={streakCount >= streakThreshold ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-800 dark:text-zinc-200'}>{streakCount}/{streakThreshold}</strong></span>
+                        <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-[11px] text-zinc-500">
+                          <div>
+                            <span className="block text-[10px]">Risk Mode</span>
+                            <strong className="text-zinc-800 dark:text-zinc-200 uppercase font-mono">
+                              {riskMode === 'REDUCED' ? 'REDUCED (Capped)' : riskMode}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="block text-[10px]">Consecutive Losses</span>
+                            <strong className={`font-mono ${streakCount >= streakThreshold ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-800 dark:text-zinc-200'}`}>
+                              {streakCount}/{streakThreshold}
+                            </strong>
+                          </div>
                           {snap ? (
                             <>
-                              <span>Overall DD: <strong className="text-zinc-800 dark:text-zinc-200">${Number(snap.currentOverallDrawdown || 0).toFixed(2)} / ${Number(snap.maximumOverallDrawdown || 0).toFixed(2)}</strong></span>
-                              <span>Daily Loss: <strong className="text-zinc-800 dark:text-zinc-200">${Number(snap.actualDailyLoss || 0).toFixed(2)} / ${Number(snap.aiHardDailyCeilingAmount || 0).toFixed(2)}</strong></span>
+                              <div>
+                                <span className="block text-[10px]">Overall DD</span>
+                                <strong className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                  ${Number(snap.currentOverallDrawdown || 0).toFixed(2)} / ${Number(snap.maximumOverallDrawdown || 0).toFixed(2)}
+                                </strong>
+                              </div>
+                              <div>
+                                <span className="block text-[10px]">Daily Loss</span>
+                                <strong className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                  ${Number(snap.actualDailyLoss || 0).toFixed(2)} / ${Number(snap.aiHardDailyCeilingAmount || 0).toFixed(2)}
+                                </strong>
+                              </div>
                             </>
                           ) : (
-                            <span>Overall DD: <strong className="text-zinc-800 dark:text-zinc-200">{Number(cached?.current_overall_drawdown_pct || 0).toFixed(2)}%</strong></span>
+                            <div>
+                              <span className="block text-[10px]">Overall DD</span>
+                              <strong className="text-zinc-800 dark:text-zinc-200 font-mono">
+                                {Number(cached?.current_overall_drawdown_pct || 0).toFixed(2)}%
+                              </strong>
+                            </div>
                           )}
                         </div>
 
                         {permanentLocked && (
-                          <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-[11px]">
-                            <strong>Permanent Max Drawdown Lock:</strong> {pauseReason || 'Firm maximum overall drawdown breached. Cannot be overridden.'}
+                          <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-[11px] shadow-tint-risk">
+                            <strong>Critical — Permanent Drawdown Lock:</strong> {pauseReason || 'Firm maximum overall drawdown breached. Cannot be overridden.'}
                           </div>
                         )}
 
                         {!permanentLocked && needsRecovery && (
-                          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px]">
-                            <strong>Recovery Required:</strong> {pauseReason || 'Account-wide protection pause is active.'}
+                          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-700 dark:text-amber-300 text-[11px] shadow-tint-caution">
+                            <strong>Urgent — Recovery Required:</strong> {pauseReason || 'Account-wide protection pause is active.'}
                           </div>
                         )}
 
                         {!permanentLocked && !needsRecovery && (cooldownActive || rollingPaused) && (
-                          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px]">
-                            <strong>Time/Cap Guard Active:</strong> {cooldownActive ? `24h cooldown until ${new Date(snap?.cooldownUntil || cached?.cooldown_until).toLocaleString()}.` : 'Rolling 5-day loss cap active.'}
+                          <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px] shadow-tint-caution">
+                            <strong>Paused — Cooldown / Cap Active:</strong> {cooldownActive ? `24h cooldown until ${new Date(snap?.cooldownUntil || cached?.cooldown_until).toLocaleString()}.` : 'Rolling 5-day loss cap active.'}
                           </div>
                         )}
 
                         {!permanentLocked && !needsRecovery && !cooldownActive && !rollingPaused && (
-                          <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-[11px] flex items-center gap-2">
-                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-[11px] flex items-start gap-2 shadow-tint-profit">
+                            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                             <span>
-                              <strong>Active — No Pause Blocking Account:</strong>{' '}
+                              <strong>Confirmed — Ready to Trade:</strong>{' '}
                               {lastRecoveryAt
                                 ? 'Recovery is authorized and the next scheduled or manual scan can place trades within daily & drawdown limits.'
                                 : 'Account is clear to trade within daily & drawdown limits.'}
@@ -2197,7 +2233,7 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                         )}
 
                         {lastRecoveryAt && (
-                          <div className="text-[10px] font-mono text-zinc-500">
+                          <div className="text-[10px] font-mono text-zinc-500 break-all">
                             Last Recovery: {new Date(lastRecoveryAt).toLocaleString()} {lastRecoveryBy ? `by ${lastRecoveryBy}` : ''}
                           </div>
                         )}
@@ -2206,14 +2242,14 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                           recoveryConfirmOpen ? (
                             <div className="p-3 rounded-xl bg-white dark:bg-zinc-900 border border-amber-500/35 space-y-2.5">
                               <p className="text-[11px] text-zinc-700 dark:text-zinc-300 leading-relaxed">
-                                Authorizing recovery clears the account-wide consecutive-loss pause and/or 7% drawdown pause (resuming in strict 0.25% Survival mode if near drawdown). Hard daily ceiling (1.5%), 24h red-day cooldown, 3.5% 5-day cap, and firm max drawdown locks stay enforced.
+                                Authorizing recovery clears the consecutive-loss and/or 7% drawdown pause (resuming in 0.25% Survival mode if near drawdown). Daily ceilings and max drawdown locks stay enforced.
                               </p>
                               <input
                                 type="text"
                                 value={recoveryNote}
                                 onChange={(e) => setRecoveryNote(e.target.value)}
                                 maxLength={500}
-                                placeholder="Optional admin note (e.g. reviewed losing streak & setup)"
+                                placeholder="Optional admin note (e.g. reviewed losing streak)"
                                 className="w-full px-3 py-2 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-amber-500"
                               />
                               <div className="flex gap-2">
@@ -2221,16 +2257,16 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                                   type="button"
                                   onClick={() => handleAuthorizeRecovery(selectedUser)}
                                   disabled={recoverySubmitting || cooldownActive || rollingPaused}
-                                  className="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5"
+                                  className="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-45 flex items-center justify-center gap-1.5 whitespace-nowrap shadow-tint-profit"
                                 >
-                                  <ShieldCheck className="w-3.5 h-3.5" />
-                                  {recoverySubmitting ? 'Authorizing...' : 'Confirm & Authorize Recovery'}
+                                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                                  {recoverySubmitting ? 'Authorizing...' : 'Confirm Recovery'}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => setRecoveryConfirmOpen(false)}
                                   disabled={recoverySubmitting}
-                                  className="py-2 px-3 rounded-lg bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-xs font-bold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors cursor-pointer"
+                                  className="py-2 px-3 rounded-lg bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-xs font-bold hover:bg-zinc-300 dark:hover:bg-zinc-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                                 >
                                   Cancel
                                 </button>
@@ -2241,14 +2277,14 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                               type="button"
                               onClick={() => setRecoveryConfirmOpen(true)}
                               disabled={recoverySubmitting || cooldownActive || rollingPaused}
-                              className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 border disabled:opacity-45 ${
+                              className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 border disabled:opacity-45 whitespace-nowrap ${
                                 needsRecovery
-                                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25'
+                                  ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 shadow-tint-caution'
                                   : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
                               }`}
                             >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              {needsRecovery ? 'Authorize Account Recovery' : 'Re-check / Authorize Recovery'}
+                              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                              {needsRecovery ? 'Authorize Recovery' : 'Re-check Recovery'}
                             </button>
                           )
                         )}
@@ -2264,15 +2300,15 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
                 <button 
                   onClick={() => handleUserAction(selectedUser.id, 'stop', selectedUser.watcher_id)}
                   disabled={actionLoading !== null}
-                  className="flex-1 py-2 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-500 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-all cursor-pointer flex items-center justify-center gap-1.5"
+                  className="flex-1 py-2 px-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-500 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-colors cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap"
                 >
-                  <Power className="w-3.5 h-3.5" /> Stop Watcher
+                  <Power className="w-3.5 h-3.5 shrink-0" /> Stop Watcher
                 </button>
               ) : (
                 <button 
                   onClick={() => handleUserAction(selectedUser.id, 'resume', selectedUser.watcher_id)}
                   disabled={actionLoading !== null || !selectedUser.watcher_id}
-                  className="flex-1 py-2 rounded-xl bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold hover:bg-zinc-700 transition-all cursor-pointer disabled:opacity-40"
+                  className="flex-1 py-2 px-3 rounded-xl bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold hover:bg-zinc-700 transition-colors cursor-pointer disabled:opacity-40 whitespace-nowrap"
                 >
                   Activate Scanner
                 </button>
@@ -2280,7 +2316,7 @@ const UsersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showToast
               <button 
                 onClick={() => handleUserAction(selectedUser.id, 'delete', selectedUser.watcher_id)}
                 disabled={actionLoading !== null || !selectedUser.watcher_id}
-                className="py-2 px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-all cursor-pointer flex items-center justify-center disabled:opacity-40"
+                className="py-2 px-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-400 text-xs font-bold hover:bg-rose-500/20 transition-colors cursor-pointer flex items-center justify-center disabled:opacity-40 shrink-0"
                 title="Delete Scanner"
               >
                 <Trash2 className="w-4 h-4" />
@@ -2671,9 +2707,9 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
           <span className="text-xs font-semibold">Loading active scanner processes...</span>
         </div>
       ) : error ? (
-        <div className="p-6 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center gap-3">
-          <AlertTriangle className="w-5 h-5" />
-          <span className="text-sm font-semibold">{error}</span>
+        <div className="p-6 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center gap-3 shadow-tint-risk">
+          <AlertTriangle className="w-5 h-5 shrink-0" />
+          <span className="text-sm font-semibold">Error: {error}</span>
         </div>
       ) : filteredWatchers.length === 0 ? (
         <div className="p-12 text-center text-zinc-400 dark:text-zinc-500 border border-dashed border-zinc-200 dark:border-zinc-900 rounded-2xl bg-zinc-50 dark:bg-zinc-950/20">
@@ -2814,7 +2850,7 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
                               }
                             }}
                             disabled={actionLoading === watcher.id}
-                            className="p-1.5 text-zinc-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
+                            className="p-1.5 text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer"
                             title="Delete Watcher"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -2832,8 +2868,8 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
 
       {/* Force Scan Interactive Modal */}
       {scanWatcherId && (
-        <div className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-5 animate-fade-in text-zinc-950 dark:text-white">
+        <div className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm fade-group animate-fade-in">
+          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-lg shadow-2xl space-y-5 text-zinc-950 dark:text-white">
             <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3">
               <div className="flex items-center gap-2">
                 <Terminal className="w-4 h-4 text-sky-600 dark:text-sky-400" />
@@ -2904,8 +2940,8 @@ const WatchersPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
 
       {/* Add Pair Modal */}
       {showAddPairModal && (
-        <div className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-5 animate-fade-in text-zinc-950 dark:text-white">
+        <div className="fixed inset-0 bg-black/85 z-50 flex items-center justify-center p-4 backdrop-blur-sm fade-group animate-fade-in">
+          <div className="bg-white dark:bg-[#0c0c0e] border border-zinc-200 dark:border-zinc-900 rounded-2xl p-6 w-full max-w-md shadow-2xl space-y-5 text-zinc-950 dark:text-white">
             <div className="flex justify-between items-start border-b border-zinc-100 dark:border-zinc-900 pb-3">
               <div>
                 <h4 className="text-sm font-bold text-zinc-950 dark:text-white font-display">Add Custom Watcher</h4>
@@ -3063,9 +3099,9 @@ const SignalsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
           <span className="text-xs font-semibold">Loading signal logs...</span>
         </div>
       ) : error ? (
-        <div className="p-6 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center gap-3">
-          <AlertTriangle className="w-5 h-5" />
-          <span className="text-sm font-semibold">{error}</span>
+        <div className="p-6 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center gap-3 shadow-tint-risk">
+          <AlertTriangle className="w-5 h-5 shrink-0" />
+          <span className="text-sm font-semibold">Error: {error}</span>
         </div>
       ) : filteredSignals.length === 0 ? (
         <div className="p-12 text-center text-zinc-500 border border-dashed border-zinc-900 rounded-2xl bg-zinc-950/20">
@@ -3229,12 +3265,12 @@ const SystemHealthPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
 
       {/* Critical Alerts Banner */}
       {hasCriticalAlerts && (
-        <div className="p-4 rounded-xl bg-red-950/40 border border-red-500/20 text-red-200 shadow-lg animate-pulse">
+        <div className="p-4 rounded-xl bg-rose-950/40 border border-rose-500/25 text-rose-200 shadow-tint-risk">
           <div className="flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
             <div className="space-y-1">
               <h4 className="text-xs font-bold uppercase tracking-wider font-display">Critical System Warning</h4>
-              <ul className="list-disc list-inside text-xs space-y-1 text-red-400/90 font-mono">
+              <ul className="list-disc list-inside text-xs space-y-1 text-rose-400/90 font-mono">
                 {getAlertMessages().map((msg, idx) => (
                   <li key={idx}>{msg}</li>
                 ))}
@@ -3250,11 +3286,11 @@ const SystemHealthPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
           <span className="text-xs font-semibold tracking-wider font-mono">RETRIEVING PRODUCTION METRICS...</span>
         </div>
       ) : error ? (
-        <div className="p-6 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center gap-4">
+        <div className="p-6 rounded-2xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-center gap-4 shadow-tint-risk">
           <AlertTriangle className="w-6 h-6 shrink-0" />
           <div className="space-y-1">
-            <h4 className="text-sm font-bold">Failed to Fetch Health Telemetry</h4>
-            <p className="text-xs text-red-400/80">{error}</p>
+            <h4 className="text-sm font-bold">Error: Failed to Fetch Health Telemetry</h4>
+            <p className="text-xs text-rose-400/80">{error}</p>
           </div>
         </div>
       ) : (
@@ -3382,7 +3418,7 @@ const SystemHealthPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
                 <div className="mt-2.5 space-y-1.5 font-mono">
                   <div className="flex justify-between items-baseline">
                     <span className="text-zinc-500 text-xs">Failed Scans:</span>
-                    <span className="text-xl font-bold text-red-400">{health?.today_failures || 0}</span>
+                    <span className="text-xl font-bold text-rose-400">{health?.today_failures || 0}</span>
                   </div>
                   <div className="flex justify-between items-baseline">
                     <span className="text-zinc-500 text-xs">Last Scan Run:</span>
@@ -3474,7 +3510,7 @@ const SystemHealthPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
                             <span className={`px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider border ${
                               isSuccess 
                                 ? 'bg-zinc-800 text-zinc-200 border-zinc-700' 
-                                : 'bg-red-500/10 text-red-400 border-red-500/10'
+                                : 'bg-rose-500/10 text-rose-400 border-rose-500/10'
                             }`}>
                               {log.status}
                             </span>
@@ -3598,7 +3634,7 @@ const SettingsPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
             <button
               type="button"
               onClick={() => setSettings((prev: any) => ({ ...prev, executionMode: 'RULE_ONLY' }))}
-              className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${settings.executionMode === 'RULE_ONLY' ? 'bg-emerald-500/10 border-emerald-500 text-white' : 'bg-zinc-900/50 border-zinc-900 text-zinc-400 hover:text-zinc-200'}`}
+              className={`btn-wrap p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${settings.executionMode === 'RULE_ONLY' ? 'bg-emerald-500/10 border-emerald-500 text-white shadow-tint-profit' : 'bg-zinc-900/50 border-zinc-900 text-zinc-400 hover:text-zinc-200'}`}
             >
               <div className="flex items-center justify-between">
                 <div className="text-xs font-bold uppercase tracking-wider text-emerald-400">Rule-Only</div>
@@ -3609,8 +3645,8 @@ const SettingsPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
 
             <button
               type="button"
-              onClick={() => setSettings((prev: any) => ({ ...prev,  }))}
-              className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${settings.executionMode === 'HYBRID' ? 'bg-sky-500/10 border-sky-500 text-white' : 'bg-zinc-900/50 border-zinc-900 text-zinc-400 hover:text-zinc-200'}`}
+              onClick={() => setSettings((prev: any) => ({ ...prev, executionMode: 'HYBRID' }))}
+              className={`btn-wrap p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${settings.executionMode === 'HYBRID' ? 'bg-sky-500/10 border-sky-500 text-white shadow-tint-accent' : 'bg-zinc-900/50 border-zinc-900 text-zinc-400 hover:text-zinc-200'}`}
             >
               <div className="flex items-center justify-between">
                 <div className="text-xs font-bold uppercase tracking-wider text-sky-400">Hybrid</div>
@@ -3622,11 +3658,11 @@ const SettingsPage = ({ fetchWithAuth, showToast }: { fetchWithAuth: any; showTo
             <button
               type="button"
               onClick={() => setSettings((prev: any) => ({ ...prev, executionMode: 'AI_ONLY' }))}
-              className={`p-3.5 rounded-xl border text-left transition-all cursor-pointer ${settings.executionMode === 'AI_ONLY' ? 'bg-purple-500/10 border-purple-500 text-white' : 'bg-zinc-900/50 border-zinc-900 text-zinc-400 hover:text-zinc-200'}`}
+              className={`btn-wrap p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${settings.executionMode === 'AI_ONLY' ? 'bg-amber-500/10 border-amber-500 text-white shadow-tint-caution' : 'bg-zinc-900/50 border-zinc-900 text-zinc-400 hover:text-zinc-200'}`}
             >
               <div className="flex items-center justify-between">
-                <div className="text-xs font-bold uppercase tracking-wider text-purple-400">AI-Only</div>
-                {settings.executionMode === 'AI_ONLY' && <span className="w-2 h-2 rounded-full bg-purple-400"></span>}
+                <div className="text-xs font-bold uppercase tracking-wider text-amber-400">AI-Only</div>
+                {settings.executionMode === 'AI_ONLY' && <span className="w-2 h-2 rounded-full bg-amber-400"></span>}
               </div>
               <div className="text-[10px] text-zinc-400 mt-1">Direct Gemini AI analysis for each watcher. AI leads trade bias & validation.</div>
             </button>
@@ -3821,7 +3857,7 @@ const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
             <div key={run.id} className="bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-900 rounded-2xl overflow-hidden shadow-sm dark:shadow-xl">
               <div className="px-5 py-3 bg-zinc-50 dark:bg-zinc-900/50 border-b border-zinc-200 dark:border-zinc-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <div className={`w-2 h-2 rounded-full ${run.status === 'success' ? 'bg-emerald-500' : run.status === 'warning' ? 'bg-amber-500' : 'bg-red-500'}`} />
+                  <div className={`w-2 h-2 rounded-full ${run.status === 'success' ? 'bg-emerald-500' : run.status === 'warning' ? 'bg-amber-500' : 'bg-rose-500'}`} />
                   <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100">{run.pair}</span>
                   {run.timeframe && (
                     <span className="px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 text-[10px] font-mono text-zinc-700 dark:text-zinc-300">
@@ -3830,7 +3866,7 @@ const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
                   )}
                   <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                     String(run.account_type || '').toUpperCase().includes('PROP')
-                      ? 'bg-violet-500/10 text-violet-500 border border-violet-500/20'
+                      ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20'
                       : 'bg-sky-500/10 text-sky-500 border border-sky-500/20'
                   }`}>
                     {run.account_type || 'UNKNOWN'}
@@ -3853,7 +3889,7 @@ const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
                   </div>
                   <div className="text-[10px]">
                     <span className="text-zinc-500">Result: </span>
-                    <span className={`font-bold ${run.final_signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : run.final_signal === 'SELL' ? 'text-red-500 dark:text-red-400' : 'text-zinc-500 dark:text-zinc-300'}`}>
+                    <span className={`font-bold ${run.final_signal === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : run.final_signal === 'SELL' ? 'text-rose-500 dark:text-rose-400' : 'text-zinc-500 dark:text-zinc-300'}`}>
                       {run.result || run.final_signal || 'N/A'}
                     </span>
                   </div>
@@ -3876,7 +3912,7 @@ const LiveLogsPage = ({ fetchWithAuth }: { fetchWithAuth: any }) => {
                     <span className="text-zinc-400 dark:text-zinc-600 shrink-0">[{log.time}]</span>
                     <span className={`${
                       log.type === 'success' ? 'text-zinc-700 dark:text-zinc-300' : 
-                      log.type === 'error' ? 'text-red-600 dark:text-red-500' : 
+                      log.type === 'error' ? 'text-rose-600 dark:text-rose-500' : 
                       log.type === 'warning' ? 'text-amber-600 dark:text-amber-500' : 
                       'text-zinc-500 dark:text-zinc-400'
                     }`}>
@@ -3985,7 +4021,7 @@ export default function AdminDashboard({
 
   if (authLoading) {
     return (
-      <div className="flex flex-col items-center justify-center h-[80vh] text-zinc-400">
+      <div className="flex flex-col items-center justify-center h-[80svh] text-zinc-400">
         <RefreshCw className="w-8 h-8 animate-spin text-sky-500 mb-3" />
         <span className="text-xs font-semibold">Initializing admin session...</span>
       </div>
@@ -3994,12 +4030,12 @@ export default function AdminDashboard({
 
   if (!isAdmin) {
     return (
-      <div className="flex flex-col items-center justify-center h-[80vh] p-6 text-center space-y-4">
-        <div className="p-3 bg-red-500/10 border border-red-500/20 text-red-400 rounded-full">
+      <div className="flex flex-col items-center justify-center h-[80svh] p-6 text-center space-y-4">
+        <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-400 rounded-full shadow-tint-risk">
           <Shield className="w-8 h-8" />
         </div>
         <div>
-          <h2 className="text-lg font-bold text-white">Unauthorized Access</h2>
+          <h2 className="text-lg font-bold text-zinc-950 dark:text-white">Urgent: Unauthorized Access</h2>
           <p className="text-xs text-zinc-500 max-w-xs leading-relaxed mt-1">
             Your account ({userEmail || "No Email"}) is not registered as an administrator.
           </p>
@@ -4065,7 +4101,7 @@ export default function AdminDashboard({
       </div>
 
       {/* Subpage Content Section */}
-      <div className="bg-white dark:bg-[#0c0c0e]/30 rounded-[32px] border border-zinc-200 dark:border-zinc-900/80 shadow-sm backdrop-blur-sm overflow-hidden min-h-[60vh]">
+      <div className="bg-white dark:bg-[#0c0c0e]/30 rounded-[32px] border border-zinc-200 dark:border-zinc-900/80 shadow-sm backdrop-blur-sm overflow-hidden min-h-[60svh]">
         {activeAdminTab === 'dashboard' && <DashboardPage fetchWithAuth={fetchWithAuth} onNavigateToTab={(tab: any) => setActiveAdminTab(tab)} />}
         {activeAdminTab === 'backtest' && <BacktestPage fetchWithAuth={fetchWithAuth} showToast={showToast} />}
         {activeAdminTab === 'zone-history' && (

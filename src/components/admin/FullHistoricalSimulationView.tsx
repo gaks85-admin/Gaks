@@ -254,7 +254,7 @@ export function FullHistoricalSimulationView({ datasets, fetchWithAuth, showToas
                 <button
                   onClick={handleRunFullSimulation}
                   disabled={running || !selectedDataset}
-                  className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-all disabled:opacity-50 cursor-pointer shadow-lg shadow-sky-600/20 whitespace-nowrap"
+                  className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer shadow-tint-accent whitespace-nowrap shrink-0"
                 >
                   {running ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
                   {running ? 'Running Simulation...' : 'Run Simulation & Gate'}

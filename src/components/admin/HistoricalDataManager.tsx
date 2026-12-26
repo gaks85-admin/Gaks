@@ -78,7 +78,7 @@ export function HistoricalDataManager({ datasets, fetchWithAuth, showToast, onRe
     switch (status) {
       case 'VALID': return <CheckCircle2 className="w-4 h-4 text-emerald-500" />;
       case 'PARTIAL': return <AlertTriangle className="w-4 h-4 text-amber-500" />;
-      case 'INVALID': return <XCircle className="w-4 h-4 text-red-500" />;
+      case 'INVALID': return <XCircle className="w-4 h-4 text-rose-500" />;
       default: return <RefreshCw className="w-4 h-4 text-zinc-400" />;
     }
   };
@@ -222,19 +222,19 @@ export function HistoricalDataManager({ datasets, fetchWithAuth, showToast, onRe
 
       {/* Validation Report Modal */}
       {selectedDataset && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm fade-group animate-fade-in">
           <div className="bg-zinc-900 border border-zinc-800 w-full max-w-2xl rounded-3xl overflow-hidden shadow-2xl">
             <div className="p-5 border-b border-zinc-800 flex items-center justify-between">
               <div>
                 <h3 className="text-lg font-bold text-white">Validation Report</h3>
                 <p className="text-[10px] text-zinc-500 uppercase tracking-widest">{selectedDataset.name} (v{selectedDataset.version})</p>
               </div>
-              <button onClick={() => setSelectedDataset(null)} className="p-2 hover:bg-zinc-800 rounded-full transition-colors">
+              <button onClick={() => setSelectedDataset(null)} className="p-2 hover:bg-zinc-800 rounded-full transition-colors cursor-pointer">
                 <XCircle className="w-5 h-5 text-zinc-500" />
               </button>
             </div>
             
-            <div className="p-6 space-y-6 max-h-[70vh] overflow-y-auto">
+            <div className="p-6 space-y-6 max-h-[70svh] overflow-y-auto">
               {/* Summary Stats */}
               <div className="grid grid-cols-3 gap-4">
                 <div className="bg-zinc-950 p-4 rounded-2xl border border-zinc-800">
@@ -247,7 +247,7 @@ export function HistoricalDataManager({ datasets, fetchWithAuth, showToast, onRe
                 </div>
                 <div className="bg-zinc-950 p-4 rounded-2xl border border-zinc-800">
                   <span className="text-[9px] font-bold text-zinc-500 uppercase block mb-1">Duplicates</span>
-                  <span className="text-xl font-mono text-red-500">{selectedDataset.validation_report?.duplicateCount || 0}</span>
+                  <span className="text-xl font-mono text-rose-500">{selectedDataset.validation_report?.duplicateCount || 0}</span>
                 </div>
               </div>
 
@@ -255,13 +255,13 @@ export function HistoricalDataManager({ datasets, fetchWithAuth, showToast, onRe
               <div className="space-y-4">
                 {selectedDataset.validation_report?.errors.length ? (
                   <div className="space-y-2">
-                    <h4 className="text-[10px] font-bold text-red-500 uppercase tracking-wider flex items-center gap-2">
+                    <h4 className="text-[10px] font-bold text-rose-500 uppercase tracking-wider flex items-center gap-2">
                       <XCircle className="w-3 h-3" /> Critical Failures
                     </h4>
-                    <div className="bg-red-500/5 border border-red-500/20 rounded-xl p-3 space-y-1.5">
+                    <div className="bg-rose-500/5 border border-rose-500/20 rounded-xl p-3 space-y-1.5 shadow-tint-risk">
                       {selectedDataset.validation_report.errors.map((err, i) => (
-                        <p key={i} className="text-xs text-red-400 flex items-start gap-2">
-                          <span className="mt-1 w-1 h-1 bg-red-500 rounded-full shrink-0" /> {err}
+                        <p key={i} className="text-xs text-rose-400 flex items-start gap-2">
+                          <span className="mt-1 w-1 h-1 bg-rose-500 rounded-full shrink-0" /> <span><strong>Critical:</strong> {err}</span>
                         </p>
                       ))}
                     </div>
@@ -273,10 +273,10 @@ export function HistoricalDataManager({ datasets, fetchWithAuth, showToast, onRe
                     <h4 className="text-[10px] font-bold text-amber-500 uppercase tracking-wider flex items-center gap-2">
                       <AlertTriangle className="w-3 h-3" /> Integrity Warnings
                     </h4>
-                    <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl p-3 space-y-1.5">
+                    <div className="bg-amber-500/5 border border-amber-500/20 rounded-xl p-3 space-y-1.5 shadow-tint-caution">
                       {selectedDataset.validation_report.warnings.map((warn, i) => (
                         <p key={i} className="text-xs text-amber-400 flex items-start gap-2">
-                          <span className="mt-1 w-1 h-1 bg-amber-500 rounded-full shrink-0" /> {warn}
+                          <span className="mt-1 w-1 h-1 bg-amber-500 rounded-full shrink-0" /> <span><strong>Warning:</strong> {warn}</span>
                         </p>
                       ))}
                     </div>
@@ -284,9 +284,9 @@ export function HistoricalDataManager({ datasets, fetchWithAuth, showToast, onRe
                 ) : null}
 
                 {(!selectedDataset.validation_report?.errors.length && !selectedDataset.validation_report?.warnings.length) && (
-                  <div className="flex flex-col items-center justify-center p-8 bg-emerald-500/5 border border-emerald-500/20 rounded-2xl text-center">
+                  <div className="flex flex-col items-center justify-center p-8 bg-emerald-500/5 border border-emerald-500/20 rounded-2xl text-center shadow-tint-profit">
                     <CheckCircle2 className="w-10 h-10 text-emerald-500 mb-2" />
-                    <p className="text-sm font-bold text-white">Full Integrity Match</p>
+                    <p className="text-sm font-bold text-white">Confirmed: Full Integrity Match</p>
                     <p className="text-xs text-emerald-400/70 mt-1">This dataset version is 100% deterministic and safe for backtesting.</p>
                   </div>
                 )}

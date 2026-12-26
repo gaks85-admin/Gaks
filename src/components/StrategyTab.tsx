@@ -342,12 +342,12 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
         <div className="flex items-center gap-1.5 pt-0.5">
           {isDirty ? (
             <>
-              <AlertTriangle className="w-4 h-4 text-amber-500 animate-pulse" />
-              <span className="text-xs text-amber-500 font-medium">Unsaved changes in editor</span>
+              <AlertTriangle className="w-4 h-4 text-amber-500 animate-pulse shrink-0" />
+              <span className="text-xs text-amber-500 font-medium">Warning: Unsaved changes in editor</span>
             </>
           ) : (
             <>
-              <Check className="w-4 h-4 text-zinc-300 stroke-[2.5]" />
+              <Check className="w-4 h-4 text-zinc-300 stroke-[2.5] shrink-0" />
               <span className="text-xs text-zinc-400 dark:text-zinc-500 font-medium">All changes saved</span>
             </>
           )}
@@ -366,9 +366,9 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
         <div className="grid grid-cols-2 gap-4">
           <button
             onClick={() => setAccountType('personal')}
-            className={`p-5 rounded-2xl border text-center transition-all cursor-pointer flex flex-col items-center gap-1.5 ${
+            className={`btn-wrap p-5 rounded-2xl border text-center transition-colors cursor-pointer flex flex-col items-center gap-1.5 ${
               accountType === 'personal'
-                ? 'bg-zinc-950 dark:bg-white border-zinc-950 dark:border-white text-white dark:text-zinc-950 font-bold shadow-lg scale-[1.02]'
+                ? 'bg-zinc-950 dark:bg-white border-zinc-950 dark:border-white text-white dark:text-zinc-950 font-bold shadow-lg'
                 : 'bg-white dark:bg-zinc-950/40 border-zinc-200 dark:border-zinc-900 text-zinc-500 hover:border-zinc-400 dark:hover:border-zinc-800'
             }`}
           >
@@ -377,9 +377,9 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
           </button>
           <button
             onClick={() => setAccountType('prop')}
-            className={`p-5 rounded-2xl border text-center transition-all cursor-pointer flex flex-col items-center gap-1.5 ${
+            className={`btn-wrap p-5 rounded-2xl border text-center transition-colors cursor-pointer flex flex-col items-center gap-1.5 ${
               accountType === 'prop'
-                ? 'bg-zinc-950 dark:bg-white border-zinc-950 dark:border-white text-white dark:text-zinc-950 font-bold shadow-lg scale-[1.02]'
+                ? 'bg-zinc-950 dark:bg-white border-zinc-950 dark:border-white text-white dark:text-zinc-950 font-bold shadow-lg'
                 : 'bg-white dark:bg-zinc-950/40 border-zinc-200 dark:border-zinc-900 text-zinc-500 hover:border-zinc-400 dark:hover:border-zinc-800'
             }`}
           >
@@ -413,12 +413,12 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                 <span className="text-xs font-bold text-zinc-800 dark:text-white uppercase tracking-wider">Strategy Editor</span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {/* Templates Selector Dropdown */}
                 <div className="relative group">
                   <button
                     type="button"
-                    className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 bg-white dark:bg-zinc-950/40 text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white transition-all cursor-pointer flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider shadow-xs"
+                    className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 bg-white dark:bg-zinc-950/40 text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider shadow-xs whitespace-nowrap"
                     title="Load a common trading template"
                   >
                     <span>Load Template ▾</span>
@@ -432,7 +432,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
 - Minimum RR 1:2`)}
                       className="w-full text-left px-4 py-2 text-xs font-semibold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
                     >
-                      Supply & Demand
+                      Supply &amp; Demand
                     </button>
                     <button
                       onClick={() => handleStrategyTextChange(`# Breakout Scalping Strategy
@@ -460,32 +460,32 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                 {/* Delete Button */}
                 <button
                   onClick={handleClearStrategy}
-                  className="px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-950/20 hover:border-red-300 dark:hover:border-red-500/40 bg-red-50 dark:bg-zinc-950/60 text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300 transition-all cursor-pointer flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider"
+                  className="px-3 py-1.5 rounded-xl border border-rose-200 dark:border-rose-950/30 hover:border-rose-300 dark:hover:border-rose-500/40 bg-rose-50 dark:bg-zinc-950/60 text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 transition-colors cursor-pointer flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap"
                   title="Clear current strategy"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
                   <span>Delete</span>
                 </button>
                 
                 {/* Restore Button */}
                 <button
                   onClick={handleRestoreStrategy}
-                  className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 bg-white dark:bg-zinc-950/40 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white transition-all cursor-pointer flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider shadow-xs"
+                  className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 bg-white dark:bg-zinc-950/40 text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider shadow-xs whitespace-nowrap"
                   title="Restore last saved or default version"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                   <span>Restore</span>
                 </button>
 
                 {selectedStrat.id === activeStrategyId ? (
-                  <span className="text-[10px] bg-zinc-200 dark:bg-zinc-800 border border-zinc-300 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 px-2.5 py-1 rounded-full font-bold uppercase tracking-wider flex items-center gap-1.5">
+                  <span className="text-[10px] bg-zinc-200 dark:bg-zinc-800 border border-zinc-300 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 px-2.5 py-1 rounded-full font-bold uppercase tracking-wider flex items-center gap-1.5 whitespace-nowrap">
                     <span className="w-1.5 h-1.5 rounded-full bg-zinc-950 dark:bg-white"></span>
                     Active
                   </span>
                 ) : (
                   <button
                     onClick={() => handleSetActiveStrategy(selectedStrat.id)}
-                    className="px-3 py-1 text-[10px] bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-all rounded-full font-bold uppercase tracking-wider cursor-pointer shadow-md"
+                    className="px-3 py-1 text-[10px] bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors rounded-full font-bold uppercase tracking-wider cursor-pointer shadow-md whitespace-nowrap"
                   >
                     Activate
                   </button>
@@ -503,9 +503,9 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
               />
 
               {selectedStrat.text.trim().length === 0 && (
-                <p className="text-rose-600 dark:text-red-400 text-[11px] font-semibold flex items-center gap-1.5 px-1 animate-fade-in">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>Strategy cannot be empty.</span>
+                <p className="text-rose-600 dark:text-rose-400 text-[11px] font-semibold flex items-center gap-1.5 px-1 animate-fade-in">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>Error: Strategy cannot be empty.</span>
                 </p>
               )}
 
@@ -720,13 +720,13 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                       <span
                         className={`text-xs font-semibold tracking-wide ${
                           propRiskSnapshot.currentRiskMode === 'PAUSED'
-                            ? 'text-red-600 dark:text-red-400'
+                            ? 'text-rose-600 dark:text-rose-400'
                             : propRiskSnapshot.currentRiskMode === 'CAUTIOUS' || propRiskSnapshot.currentRiskMode === 'REDUCED'
                             ? 'text-amber-600 dark:text-amber-400'
                             : 'text-emerald-600 dark:text-emerald-400'
                         }`}
                       >
-                        Current risk mode: {propRiskSnapshot.currentRiskMode}
+                        Risk mode: {propRiskSnapshot.currentRiskMode}
                       </span>
                     )}
                     <button
@@ -748,8 +748,8 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                     <div className="h-20 rounded-xl bg-zinc-100 dark:bg-zinc-900 animate-pulse" />
                   </div>
                 ) : propRiskError ? (
-                  <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/50 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
-                    <span>{propRiskError}</span>
+                  <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 text-xs text-rose-700 dark:text-rose-300 flex items-center justify-between gap-3 shadow-tint-risk">
+                    <span><strong className="font-bold mr-1">Error:</strong>{propRiskError}</span>
                     <button
                       type="button"
                       onClick={() => void fetchPropFirmRiskSnapshot()}
@@ -765,8 +765,8 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                 ) : (
                   <div className="space-y-4">
                     {propRiskSnapshot.permanentDrawdownLocked && (
-                      <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300 space-y-1">
-                        <p className="font-semibold">Permanent Drawdown Breach Lock Active</p>
+                      <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/60 text-xs text-rose-700 dark:text-rose-300 space-y-1 shadow-tint-risk">
+                        <p className="font-semibold">Critical: Permanent Drawdown Breach Lock Active</p>
                         <p>{propRiskSnapshot.permanentLockReason || 'Overall Prop Firm maximum drawdown limit was breached. Automated entries remain permanently locked.'}</p>
                       </div>
                     )}
@@ -1382,7 +1382,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                         </div>
 
                         {spreadLimitError && (
-                          <p className="text-[10px] text-red-500 font-medium">{spreadLimitError}</p>
+                          <p className="text-[10px] text-rose-500 font-medium">Error: {spreadLimitError}</p>
                         )}
 
                         {symbolOverrideEntries.length > 0 && (
@@ -1395,7 +1395,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                                   className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800"
                                 >
                                   <div className="flex items-center gap-2 min-w-0">
-                                    <span className="text-xs font-bold text-zinc-800 dark:text-zinc-200">{sym}</span>
+                                    <span className="text-xs font-bold font-mono text-zinc-800 dark:text-zinc-200">{sym}</span>
                                     <span className="text-[10px] text-zinc-400 uppercase">{(spec?.category || 'CUSTOM').replace('_', ' ')}</span>
                                   </div>
                                   <div className="flex items-center gap-2 shrink-0">
@@ -1408,7 +1408,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                                         value={limitVal}
                                         onChange={(e) => handleUpdateSymbolSpreadLimit(sym, e.target.value)}
                                         aria-label={`Max spread for ${sym}`}
-                                        className="w-full bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg pl-2 pr-8 py-1 text-xs font-semibold tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
+                                        className="w-full bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg pl-2 pr-8 py-1 text-xs font-semibold font-mono tabular-nums text-zinc-800 dark:text-white focus:outline-none focus:border-zinc-400"
                                       />
                                       <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-zinc-400">
                                         {spec?.unitLabel || 'pips'}
@@ -1418,7 +1418,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                                       type="button"
                                       onClick={() => handleRemoveSymbolSpreadLimit(sym)}
                                       aria-label={`Remove ${sym} spread limit`}
-                                      className="p-1.5 text-zinc-400 hover:text-red-500 transition-colors cursor-pointer"
+                                      className="p-1.5 text-zinc-400 hover:text-rose-500 transition-colors cursor-pointer"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
@@ -1452,7 +1452,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                         key={opt.value}
                         type="button"
                         onClick={() => setZoneBoundaryMode?.(opt.value)}
-                        className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                        className={`btn-wrap p-3.5 rounded-2xl border text-left transition-colors cursor-pointer ${
                           isSelected
                             ? 'bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-950 dark:border-zinc-100 shadow-sm'
                             : 'bg-white dark:bg-zinc-950/40 border-zinc-200 dark:border-zinc-900 text-zinc-600 dark:text-zinc-400 hover:border-zinc-400 dark:hover:border-zinc-800'
@@ -1478,13 +1478,13 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                       <button
                         key={session}
                         onClick={() => toggleSession(session)}
-                        className={`px-4 py-2 rounded-full text-xs font-semibold border flex items-center gap-1.5 transition-all cursor-pointer ${
+                        className={`px-4 py-2 rounded-full text-xs font-semibold border flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                           isChecked
                             ? 'bg-zinc-950 dark:bg-zinc-100/5 text-white dark:text-white border-zinc-950 dark:border-zinc-300 shadow-sm'
                             : 'bg-white dark:bg-zinc-950/40 text-zinc-500 border-zinc-200 dark:border-zinc-900 hover:border-zinc-400 dark:hover:border-zinc-800'
                         }`}
                       >
-                        {isChecked && <Check className="w-3 h-3 text-white stroke-[3]" />}
+                        {isChecked && <Check className="w-3 h-3 text-white stroke-[3] shrink-0" />}
                         <span>{session}</span>
                       </button>
                     );
@@ -1502,7 +1502,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                       <button
                         key={tf}
                         onClick={() => toggleTimeframe(tf)}
-                        className={`w-11 h-11 rounded-full text-xs font-semibold border flex items-center justify-center transition-all cursor-pointer ${
+                        className={`w-11 h-11 rounded-full text-xs font-semibold border flex items-center justify-center transition-colors cursor-pointer whitespace-nowrap ${
                           isChecked
                             ? 'bg-zinc-950 dark:bg-zinc-100/5 text-white dark:text-white border-zinc-950 dark:border-zinc-300 shadow-sm'
                             : 'bg-white dark:bg-zinc-950/40 text-zinc-500 border-zinc-200 dark:border-zinc-900 hover:border-zinc-400 dark:hover:border-zinc-800'
@@ -1521,8 +1521,8 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                   aria-live="polite"
                   className={`mt-4 px-4 py-3 rounded-2xl border text-xs font-medium flex items-start gap-2 ${
                     prefsSaveStatus.type === 'success'
-                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60 text-red-700 dark:text-red-300'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-300 shadow-tint-profit'
+                      : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/60 text-rose-700 dark:text-rose-300 shadow-tint-risk'
                   }`}
                 >
                   {prefsSaveStatus.type === 'success' ? (
@@ -1530,7 +1530,12 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                   ) : (
                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   )}
-                  <span>{prefsSaveStatus.message}</span>
+                  <span>
+                    <strong className="font-bold mr-1">
+                      {prefsSaveStatus.type === 'success' ? 'Confirmed:' : 'Error:'}
+                    </strong>
+                    {prefsSaveStatus.message}
+                  </span>
                 </div>
               )}
 
@@ -1539,7 +1544,7 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
                 type="button"
                 disabled={!isPrefsDirty || isSavingPrefs}
                 onClick={savePreferences}
-                className={`w-full flex items-center justify-center gap-2 px-5 py-3 rounded-full transition-all shadow-md mt-4 ${
+                className={`w-full flex items-center justify-center gap-2 px-5 py-3 rounded-full transition-colors shadow-md mt-4 whitespace-nowrap ${
                   isSavingPrefs
                     ? 'bg-zinc-900 dark:bg-zinc-200 text-white dark:text-zinc-900 cursor-wait opacity-90'
                     : isPrefsDirty
@@ -1549,12 +1554,12 @@ export const StrategyTab: React.FC<StrategyTabProps> = ({
               >
                 {isSavingPrefs ? (
                   <>
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-white dark:text-zinc-900" />
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-white dark:text-zinc-900 shrink-0" />
                     <span>Saving...</span>
                   </>
                 ) : (
                   <>
-                    <Check className={`w-3.5 h-3.5 stroke-[2.5] ${isPrefsDirty ? 'text-white dark:text-zinc-950' : 'text-zinc-400 dark:text-zinc-500'}`} />
+                    <Check className={`w-3.5 h-3.5 stroke-[2.5] shrink-0 ${isPrefsDirty ? 'text-white dark:text-zinc-950' : 'text-zinc-400 dark:text-zinc-500'}`} />
                     <span>Save Preferences</span>
                   </>
                 )}

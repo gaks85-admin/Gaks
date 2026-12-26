@@ -712,10 +712,10 @@ export function BacktestPage({
             <button
               type="submit"
               disabled={uploading || !selectedFile}
-              className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white flex items-center gap-2 transition-all cursor-pointer shadow-md ${
+              className={`px-5 py-2.5 rounded-xl text-xs font-bold text-white flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
                 uploading || !selectedFile 
                   ? 'bg-zinc-400 dark:bg-zinc-800 cursor-not-allowed text-zinc-500' 
-                  : 'bg-sky-600 hover:bg-sky-500 shadow-sky-600/20'
+                  : 'bg-sky-600 hover:bg-sky-500 shadow-tint-accent'
               }`}
             >
               {uploading ? (
@@ -1058,7 +1058,7 @@ export function BacktestPage({
                         ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
                         : dataset.status === 'processing'
                         ? 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                        : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                        : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                     }`}>
                       {dataset.status.toUpperCase()}
                     </span>
@@ -1082,7 +1082,7 @@ export function BacktestPage({
                     <button
                       onClick={() => handleRunBacktest(dataset)}
                       disabled={runningEngineId === dataset.id}
-                      className="px-3 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                      className="px-3 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       {runningEngineId === dataset.id ? (
                         <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -1095,7 +1095,7 @@ export function BacktestPage({
 
                   <button
                     onClick={() => handlePreview(dataset)}
-                    className="px-3 py-1.5 bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-3 py-1.5 bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Eye className="w-3.5 h-3.5" />
                     Preview
@@ -1103,7 +1103,7 @@ export function BacktestPage({
 
                   <button
                     onClick={() => handleDelete(dataset.id, dataset.name)}
-                    className="p-1.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 text-red-400 rounded-xl transition-colors cursor-pointer"
+                    className="p-1.5 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-rose-400 rounded-xl transition-colors cursor-pointer"
                     title="Delete dataset"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -1117,14 +1117,14 @@ export function BacktestPage({
 
       {/* Backtest History Section */}
       <div className="bg-zinc-50 dark:bg-zinc-900/50 p-5 sm:p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-sm space-y-6">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-zinc-900 dark:text-white flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-purple-500" />
+            <ShieldCheck className="w-4 h-4 text-sky-500" />
             Persisted Backtest History ({runs.length})
           </h3>
           <button
             onClick={loadRuns}
-            className="px-3 py-1.5 bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+            className="px-3 py-1.5 bg-zinc-200 dark:bg-zinc-800 hover:bg-zinc-300 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh History
@@ -1139,7 +1139,7 @@ export function BacktestPage({
               <div key={run.id} className="p-4 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-purple-500/10 text-purple-400 border border-purple-500/20">
+                    <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-sky-500/10 text-sky-500 dark:text-sky-400 border border-sky-500/20">
                       {run.symbol} • {run.timeframe}
                     </span>
                     <span className="text-zinc-400 text-[11px] font-mono">{formatDate(run.createdAt)}</span>
@@ -1147,7 +1147,7 @@ export function BacktestPage({
                   <div className="flex items-center gap-4 text-xs font-mono text-zinc-600 dark:text-zinc-300">
                     <span>Start: ${run.startingBalance?.toLocaleString()}</span>
                     <span>End: ${run.endingBalance?.toLocaleString()}</span>
-                    <span className={`font-bold ${run.netProfit >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
+                    <span className={`font-bold ${run.netProfit >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
                       {run.netProfit >= 0 ? '+' : ''}${run.netProfit?.toLocaleString()} ({run.returnPercent}%)
                     </span>
                   </div>
@@ -1156,14 +1156,14 @@ export function BacktestPage({
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => handleInspectRun(run.id)}
-                    className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-3 py-1.5 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-tint-accent"
                   >
                     <Eye className="w-3.5 h-3.5" />
                     Inspect Result
                   </button>
                   <button
                     onClick={() => handleDeleteRun(run.id)}
-                    className="p-1.5 bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 text-red-400 rounded-xl transition-colors cursor-pointer"
+                    className="p-1.5 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-rose-400 rounded-xl transition-colors cursor-pointer"
                     title="Delete historical run"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -1177,8 +1177,8 @@ export function BacktestPage({
 
       {/* Preview Modal */}
       {previewDataset && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl animate-fade-in">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 fade-group animate-fade-in">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl w-full max-w-3xl max-h-[85svh] flex flex-col overflow-hidden shadow-2xl">
             <div className="p-5 border-b border-zinc-800 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1223,7 +1223,7 @@ export function BacktestPage({
                           <td className="p-2 text-zinc-400">{formatDate(c.timestamp)}</td>
                           <td className="p-2 text-right">{c.open}</td>
                           <td className="p-2 text-right text-emerald-400">{c.high}</td>
-                          <td className="p-2 text-right text-red-400">{c.low}</td>
+                          <td className="p-2 text-right text-rose-400">{c.low}</td>
                           <td className="p-2 text-right font-bold">{c.close}</td>
                           <td className="p-2 text-right text-zinc-500">{c.volume ?? '-'}</td>
                         </tr>
@@ -1248,12 +1248,12 @@ export function BacktestPage({
 
       {/* Real-time Deterministic Simulation Runner Overlay */}
       {simulationRunner && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-[#0b0c10] border border-cyan-500/30 rounded-3xl w-full max-w-xl flex flex-col overflow-hidden shadow-[0_0_60px_rgba(6,182,212,0.18)] animate-fade-in relative">
-            {/* Top glowing scanning bar */}
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4 fade-group animate-fade-in">
+          <div className="bg-[#0b0c10] border border-sky-500/30 rounded-3xl w-full max-w-xl flex flex-col overflow-hidden shadow-tint-accent relative">
+            {/* Top scanning bar (eased accent gradient) */}
             <div className="h-1.5 w-full bg-zinc-800 overflow-hidden">
               <div 
-                className="h-full bg-gradient-to-r from-cyan-500 via-sky-400 to-emerald-400 transition-all duration-150 ease-out"
+                className="h-full bg-eased-accent transition-[width] duration-150 ease-out"
                 style={{ width: `${simulationRunner.progressPercent}%` }}
               />
             </div>
@@ -1262,13 +1262,13 @@ export function BacktestPage({
               {/* Header */}
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-inner">
+                  <div className="w-10 h-10 rounded-2xl bg-sky-500/10 border border-sky-500/30 flex items-center justify-center text-sky-400 shadow-inner">
                     <Cpu className={`w-5 h-5 ${simulationRunner.isComplete ? '' : 'animate-spin'}`} />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
                       Deterministic Replay Engine
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
                         {simulationRunner.symbol} • {simulationRunner.timeframe}
                       </span>
                     </h3>
@@ -1278,8 +1278,8 @@ export function BacktestPage({
                   </div>
                 </div>
 
-                <div className="text-right">
-                  <span className="text-base font-mono font-extrabold text-cyan-400">
+                <div className="text-right shrink-0">
+                  <span className="text-base font-mono font-extrabold text-sky-400">
                     {simulationRunner.progressPercent}%
                   </span>
                   <span className="text-[10px] text-zinc-500 block font-mono">Completed</span>
@@ -1296,82 +1296,83 @@ export function BacktestPage({
                 </div>
                 <div className="h-2.5 w-full bg-zinc-900 rounded-full overflow-hidden border border-zinc-800 p-0.5">
                   <div 
-                    className="h-full bg-gradient-to-r from-sky-500 via-cyan-400 to-emerald-400 rounded-full transition-all duration-150 shadow-[0_0_12px_rgba(56,189,248,0.5)]"
+                    className="h-full bg-eased-accent rounded-full transition-[width] duration-150 shadow-tint-accent"
                     style={{ width: `${simulationRunner.progressPercent}%` }}
                   />
                 </div>
               </div>
 
-              {/* Live Metric Cards Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                {/* Take Profit Hits */}
-                <div className="bg-zinc-900/90 border border-emerald-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-xs">
-                  <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
-                    <Target className="w-3.5 h-3.5 text-emerald-400" />
-                    TP Hits
-                  </span>
-                  <span className="text-lg font-bold font-mono text-emerald-400 mt-1">
-                    {simulationRunner.tpHits}
-                  </span>
-                  <span className="text-[9px] text-zinc-500 font-mono">Target Reached</span>
+              {/* Live Metric Cards Grid — symmetric 2x2 + clean rejected bar */}
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {/* Take Profit Hits */}
+                  <div className="bg-zinc-900/90 border border-emerald-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-tint-profit">
+                    <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
+                      <Target className="w-3.5 h-3.5 text-emerald-400" />
+                      TP Hits
+                    </span>
+                    <span className="text-lg font-bold font-mono text-emerald-400 mt-1">
+                      {simulationRunner.tpHits}
+                    </span>
+                    <span className="text-[9px] text-zinc-500 font-mono">Target Reached</span>
+                  </div>
+
+                  {/* Stop Loss Hits */}
+                  <div className="bg-zinc-900/90 border border-rose-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-tint-risk">
+                    <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
+                      <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                      SL Hits
+                    </span>
+                    <span className="text-lg font-bold font-mono text-rose-400 mt-1">
+                      {simulationRunner.slHits}
+                    </span>
+                    <span className="text-[9px] text-zinc-500 font-mono">Risk Mitigated</span>
+                  </div>
+
+                  {/* Simulated Equity */}
+                  <div className="bg-zinc-900/90 border border-sky-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-tint-accent">
+                    <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
+                      <Activity className="w-3.5 h-3.5 text-sky-400" />
+                      Sim. Equity
+                    </span>
+                    <span className="text-sm sm:text-base font-bold font-mono text-white mt-1 truncate">
+                      ${simulationRunner.simulatedEquity.toLocaleString()}
+                    </span>
+                    <span className="text-[9px] text-zinc-500 font-mono">
+                      Start: ${Number(accountCapital || 0).toLocaleString()}
+                    </span>
+                  </div>
+
+                  {/* Max Drawdown */}
+                  <div className="bg-zinc-900/90 border border-amber-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-tint-caution">
+                    <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
+                      <TrendingUp className="w-3.5 h-3.5 text-amber-400" />
+                      Drawdown
+                    </span>
+                    <span className="text-lg font-bold font-mono text-amber-300 mt-1">
+                      {simulationRunner.maxDrawdown}%
+                    </span>
+                    <span className="text-[9px] text-zinc-500 font-mono">Max Peak Drop</span>
+                  </div>
                 </div>
 
-                {/* Stop Loss Hits */}
-                <div className="bg-zinc-900/90 border border-rose-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-xs">
-                  <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
-                    <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
-                    SL Hits
-                  </span>
-                  <span className="text-lg font-bold font-mono text-rose-400 mt-1">
-                    {simulationRunner.slHits}
-                  </span>
-                  <span className="text-[9px] text-zinc-500 font-mono">Risk Mitigated</span>
-                </div>
-
-                {/* Simulated Equity */}
-                <div className="bg-zinc-900/90 border border-sky-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-xs">
-                  <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
-                    <Activity className="w-3.5 h-3.5 text-sky-400" />
-                    Sim. Equity
-                  </span>
-                  <span className="text-sm sm:text-base font-bold font-mono text-white mt-1 truncate">
-                    ${simulationRunner.simulatedEquity.toLocaleString()}
-                  </span>
-                  <span className="text-[9px] text-zinc-500 font-mono">
-                    Live Balance (Start: ${Number(accountCapital || 0).toLocaleString()})
-                  </span>
-                </div>
-
-                {/* Max Drawdown */}
-                <div className="bg-zinc-900/90 border border-purple-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-xs">
-                  <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
-                    <TrendingUp className="w-3.5 h-3.5 text-purple-400" />
-                    Drawdown
-                  </span>
-                  <span className="text-lg font-bold font-mono text-purple-300 mt-1">
-                    {simulationRunner.maxDrawdown}%
-                  </span>
-                  <span className="text-[9px] text-zinc-500 font-mono">Max Peak Drop</span>
-                </div>
-
-                {/* Rejected Orders */}
-                <div className="bg-zinc-900/90 border border-amber-500/20 p-3 rounded-2xl flex flex-col justify-between shadow-xs">
-                  <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1">
+                {/* Rejected Orders Full-Width Bar (eliminates orphan grid slot) */}
+                <div className="bg-zinc-900/90 border border-amber-500/20 px-3.5 py-2.5 rounded-xl flex items-center justify-between">
+                  <span className="text-[10px] uppercase font-mono text-zinc-400 flex items-center gap-1.5">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
-                    Rejected
+                    Risk Filtered / Rejected Setups
                   </span>
-                  <span className="text-lg font-bold font-mono text-amber-400 mt-1">
+                  <span className="text-sm font-bold font-mono text-amber-400">
                     {simulationRunner.rejectedSignals}
                   </span>
-                  <span className="text-[9px] text-zinc-500 font-mono">Risk Filtered</span>
                 </div>
               </div>
 
               {/* Live Status Description */}
               <div className="p-3 bg-zinc-900/60 border border-zinc-800 rounded-xl flex items-center gap-2.5">
                 <span className="relative flex h-2 w-2 shrink-0">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-cyan-400 opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2 w-2 bg-cyan-500"></span>
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sky-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-sky-500"></span>
                 </span>
                 <span className="text-xs font-mono text-zinc-300 truncate">
                   {simulationRunner.statusText}
@@ -1384,8 +1385,8 @@ export function BacktestPage({
 
       {/* Engine Result Modal */}
       {engineResult && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl animate-fade-in">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 fade-group animate-fade-in">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl w-full max-w-2xl max-h-[85svh] flex flex-col overflow-hidden shadow-2xl">
             <div className="p-5 border-b border-zinc-800 flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1452,7 +1453,7 @@ export function BacktestPage({
 
                     <div className="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800">
                       <span className="text-[10px] text-zinc-500 block uppercase font-mono">Net Profit</span>
-                      <span className={`text-sm font-bold font-mono ${engineResult.analytics.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                      <span className={`text-sm font-bold font-mono ${engineResult.analytics.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                         {engineResult.analytics.netProfit >= 0 ? '+' : ''}${engineResult.analytics.netProfit?.toLocaleString()} ({engineResult.analytics.returnPercent}%)
                       </span>
                     </div>
@@ -1473,7 +1474,7 @@ export function BacktestPage({
 
                     <div className="bg-zinc-900/80 p-3 rounded-xl border border-zinc-800">
                       <span className="text-[10px] text-zinc-500 block uppercase font-mono">Max Drawdown</span>
-                      <span className="text-sm font-bold text-red-400 font-mono">
+                      <span className="text-sm font-bold text-rose-400 font-mono">
                         -${engineResult.analytics.maxDrawdownCurrency?.toLocaleString()} ({engineResult.analytics.maxDrawdownPercent}%)
                       </span>
                     </div>
@@ -1482,7 +1483,7 @@ export function BacktestPage({
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
                     <div className="p-2.5 bg-zinc-900/50 rounded-lg border border-zinc-800">
                       <span className="text-zinc-500 text-[10px] block">Avg Win / Loss</span>
-                      <span className="text-emerald-400">+${engineResult.analytics.averageWin || 0}</span> / <span className="text-red-400">-${engineResult.analytics.averageLoss || 0}</span>
+                      <span className="text-emerald-400">+${engineResult.analytics.averageWin || 0}</span> / <span className="text-rose-400">-${engineResult.analytics.averageLoss || 0}</span>
                     </div>
                     <div className="p-2.5 bg-zinc-900/50 rounded-lg border border-zinc-800">
                       <span className="text-zinc-500 text-[10px] block">Expectancy</span>
@@ -1498,14 +1499,14 @@ export function BacktestPage({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs font-mono">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
                     <div className="p-2.5 bg-zinc-900/50 rounded-lg border border-zinc-800">
                       <span className="text-zinc-500 text-[10px] block">Outcome Count (W / L)</span>
-                      <span className="text-emerald-400">Wins: {engineResult.analytics.winningTrades}</span> | <span className="text-red-400">Losses: {engineResult.analytics.losingTrades}</span>
+                      <span className="text-emerald-400">Wins: {engineResult.analytics.winningTrades}</span> | <span className="text-rose-400">Losses: {engineResult.analytics.losingTrades}</span>
                     </div>
                     <div className="p-2.5 bg-zinc-900/50 rounded-lg border border-zinc-800">
                       <span className="text-zinc-500 text-[10px] block">Max Streaks (W / L)</span>
-                      <span className="text-emerald-400">W: {engineResult.analytics.longestWinningStreak}</span> | <span className="text-red-400">L: {engineResult.analytics.longestLosingStreak}</span>
+                      <span className="text-emerald-400">W: {engineResult.analytics.longestWinningStreak}</span> | <span className="text-rose-400">L: {engineResult.analytics.longestLosingStreak}</span>
                     </div>
                     <div className="p-2.5 bg-zinc-900/50 rounded-lg border border-zinc-800">
                       <span className="text-zinc-500 text-[10px] block">Avg Trade Duration</span>
@@ -1559,7 +1560,7 @@ export function BacktestPage({
                       <span className="text-zinc-400">Account Type & Prop Firm:</span>
                       <span className="font-mono font-medium text-zinc-200">
                         {engineResult.restrictionsSummary.propFirmAudit?.accountType === 'prop' ? (
-                          <span className={engineResult.restrictionsSummary.propFirmAudit.isBreached ? 'text-red-400' : 'text-emerald-400'}>
+                          <span className={engineResult.restrictionsSummary.propFirmAudit.isBreached ? 'text-rose-400' : 'text-emerald-400'}>
                             Prop Firm ({engineResult.restrictionsSummary.propFirmAudit.isBreached ? 'BREACHED' : 'ACTIVE'})
                           </span>
                         ) : 'Personal (Bypassed)'}
@@ -1586,7 +1587,7 @@ export function BacktestPage({
                         <div className="space-y-0.5">
                           <div className="flex items-center gap-2">
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              tr.direction === 'LONG' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                              tr.direction === 'LONG' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                             }`}>
                               {tr.direction} ({tr.lotSize} lots)
                             </span>
@@ -1602,7 +1603,7 @@ export function BacktestPage({
                         </div>
 
                         <div className="text-right">
-                          <div className={`font-bold ${tr.netPnL >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                          <div className={`font-bold ${tr.netPnL >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                             {tr.netPnL >= 0 ? '+' : ''}${tr.netPnL}
                           </div>
                           <div className="text-[10px] text-zinc-500">
@@ -1626,7 +1627,7 @@ export function BacktestPage({
                         <div className="space-y-0.5">
                           <div className="flex items-center gap-2">
                             <span className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
-                              sig.direction === 'BUY' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                              sig.direction === 'BUY' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                             }`}>
                               {sig.direction}
                             </span>

@@ -377,18 +377,18 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
                   type="button"
                   disabled={!selectedUser.telegram_available}
                   onClick={() => setChannel('telegram')}
-                  className={`px-4 py-2.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                  className={`px-4 py-2.5 rounded-xl border text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                     channel === 'telegram'
-                      ? 'bg-sky-500/10 border-sky-500 text-sky-400 shadow-sm'
+                      ? 'bg-sky-500/10 border-sky-500 text-sky-400 shadow-tint-accent'
                       : selectedUser.telegram_available
                       ? 'bg-zinc-50 dark:bg-zinc-900/60 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700'
                       : 'bg-zinc-100 dark:bg-zinc-900/20 border-zinc-200 dark:border-zinc-900 text-zinc-400 opacity-50 cursor-not-allowed'
                   }`}
                 >
-                  <MessageSquare className="w-4 h-4 text-sky-400" />
+                  <MessageSquare className="w-4 h-4 text-sky-400 shrink-0" />
                   <span>Telegram</span>
                   {selectedUser.telegram_available ? (
-                    <Check className={`w-3.5 h-3.5 ${channel === 'telegram' ? 'text-sky-400' : 'text-zinc-500'}`} />
+                    <Check className={`w-3.5 h-3.5 shrink-0 ${channel === 'telegram' ? 'text-sky-400' : 'text-zinc-500'}`} />
                   ) : (
                     <span className="text-[10px] font-normal text-zinc-500">(Not connected)</span>
                   )}
@@ -398,18 +398,18 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
                   type="button"
                   disabled={!selectedUser.email_available}
                   onClick={() => setChannel('email')}
-                  className={`px-4 py-2.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-2 cursor-pointer ${
+                  className={`px-4 py-2.5 rounded-xl border text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer whitespace-nowrap ${
                     channel === 'email'
-                      ? 'bg-sky-500/10 border-sky-500 text-sky-400 shadow-sm'
+                      ? 'bg-sky-500/10 border-sky-500 text-sky-400 shadow-tint-accent'
                       : selectedUser.email_available
                       ? 'bg-zinc-50 dark:bg-zinc-900/60 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700'
                       : 'bg-zinc-100 dark:bg-zinc-900/20 border-zinc-200 dark:border-zinc-900 text-zinc-400 opacity-50 cursor-not-allowed'
                   }`}
                 >
-                  <Mail className="w-4 h-4 text-sky-400" />
+                  <Mail className="w-4 h-4 text-sky-400 shrink-0" />
                   <span>Email</span>
                   {selectedUser.email_available ? (
-                    <Check className={`w-3.5 h-3.5 ${channel === 'email' ? 'text-sky-400' : 'text-zinc-500'}`} />
+                    <Check className={`w-3.5 h-3.5 shrink-0 ${channel === 'email' ? 'text-sky-400' : 'text-zinc-500'}`} />
                   ) : (
                     <span className="text-[10px] font-normal text-zinc-500">(Unavailable)</span>
                   )}
@@ -423,7 +423,7 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
                 <label className="block text-xs font-bold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
                   Message
                 </label>
-                <span className={`text-[10px] font-mono ${message.length > 2000 ? 'text-red-500 font-bold' : 'text-zinc-500'}`}>
+                <span className={`text-[10px] font-mono ${message.length > 2000 ? 'text-rose-500 font-bold' : 'text-zinc-500'}`}>
                   {message.length} / 2000
                 </span>
               </div>
@@ -445,8 +445,8 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
               <div
                 className={`p-3.5 rounded-xl text-xs font-medium flex items-center gap-2.5 ${
                   deliveryResult.success
-                    ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-400'
-                    : 'bg-red-500/10 border border-red-500/20 text-red-400'
+                    ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 shadow-tint-profit'
+                    : 'bg-rose-500/10 border border-rose-500/20 text-rose-400 shadow-tint-risk'
                 }`}
               >
                 {deliveryResult.success ? (
@@ -454,7 +454,7 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
                 ) : (
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                 )}
-                <span>{deliveryResult.message}</span>
+                <span><strong>{deliveryResult.success ? 'Confirmed:' : 'Error:'}</strong> {deliveryResult.message}</span>
               </div>
             )}
 
@@ -463,7 +463,7 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
               <button
                 type="submit"
                 disabled={!canSend}
-                className="px-6 py-2.5 bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:hover:bg-sky-500 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer shadow-sm"
+                className="px-6 py-2.5 bg-sky-500 hover:bg-sky-400 disabled:opacity-40 disabled:hover:bg-sky-500 text-white font-bold text-xs rounded-xl flex items-center gap-2 transition-colors cursor-pointer shadow-tint-accent whitespace-nowrap"
               >
                 {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
                 <span>{sending ? 'Sending Notification...' : 'Send Notification'}</span>
@@ -515,7 +515,7 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                       item.channel === 'telegram'
                         ? 'bg-sky-500/10 text-sky-400 border border-sky-500/20'
-                        : 'bg-purple-500/10 text-purple-400 border border-purple-500/20'
+                        : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
                     }`}>
                       {item.channel === 'telegram' ? 'Telegram' : 'Email'}
                     </span>
@@ -529,7 +529,7 @@ export function AdminUserNotificationSection({ fetchWithAuth, showToast }: Admin
                       className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                         item.status === 'SENT'
                           ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                          : 'bg-red-500/10 text-red-400 border border-red-500/20'
+                          : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
                       }`}
                       title={item.error_message || undefined}
                     >

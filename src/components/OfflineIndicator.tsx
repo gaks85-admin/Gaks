@@ -28,16 +28,16 @@ export const OfflineIndicator: React.FC = () => {
   if (isOnline) return null;
 
   return (
-    <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[60] w-[90%] max-w-sm animate-in slide-in-from-bottom-4 duration-300">
-      <div className="flex items-center gap-3 rounded-2xl bg-amber-500 p-4 shadow-xl shadow-amber-900/20 text-white">
-        <div className="p-2 bg-white/20 rounded-lg">
+    <div role="alert" className="fixed bottom-24 left-1/2 -translate-x-1/2 z-[60] w-[90%] max-w-sm fade-group animate-toast-enter">
+      <div className="flex items-center gap-3 rounded-2xl bg-amber-500 p-4 shadow-tint-caution text-zinc-950">
+        <div className="p-2 bg-black/10 rounded-lg shrink-0">
           <WifiOff className="w-5 h-5" />
         </div>
-        <div className="flex-1">
-          <h4 className="text-sm font-bold">You're Offline</h4>
-          <p className="text-xs opacity-90">Using cached data. Signals may be delayed.</p>
+        <div className="flex-1 min-w-0">
+          <h4 className="text-sm font-bold">Warning: You Are Offline</h4>
+          <p className="text-xs font-medium text-zinc-900/90">Using cached data. Live signals are paused until reconnected.</p>
         </div>
-        <AlertCircle className="w-4 h-4 opacity-50" />
+        <AlertCircle className="w-4 h-4 opacity-70 shrink-0" />
       </div>
     </div>
   );

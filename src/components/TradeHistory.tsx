@@ -130,14 +130,14 @@ export const TradeHistory: React.FC<TradeHistoryProps> = ({ userId }) => {
     <div className="space-y-4 animate-fade-in">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-2xl bg-indigo-500/10 flex items-center justify-center">
-            <History className="w-4 h-4 text-indigo-500" />
+          <div className="w-8 h-8 rounded-2xl bg-sky-500/10 flex items-center justify-center">
+            <History className="w-4 h-4 text-sky-500" />
           </div>
           <h3 className="text-sm font-bold uppercase tracking-wider text-zinc-900 dark:text-white">Trade History</h3>
         </div>
         <button 
           onClick={fetchTradeHistory}
-          className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+          className="text-[11px] font-bold text-sky-600 dark:text-sky-400 hover:underline whitespace-nowrap cursor-pointer"
         >
           Refresh
         </button>

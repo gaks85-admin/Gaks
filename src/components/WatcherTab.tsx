@@ -302,16 +302,16 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
             </div>
 
             {telegramErrorMessage && (
-              <div className="p-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 text-[11px] text-zinc-800 dark:text-zinc-200 flex items-start gap-2">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
-                <span>{telegramErrorMessage}</span>
+              <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-[11px] text-rose-800 dark:text-rose-200 flex items-start gap-2 shadow-tint-risk">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                <span><strong className="font-bold mr-1">Action Required:</strong>{telegramErrorMessage}</span>
               </div>
             )}
 
             {telegramSuccessMessage && (
-              <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-[11px] text-zinc-700 dark:text-zinc-300 flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
-                <span>{telegramSuccessMessage}</span>
+              <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-start gap-2 shadow-tint-profit">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                <span><strong className="font-bold mr-1">Confirmed:</strong>{telegramSuccessMessage}</span>
               </div>
             )}
 
@@ -373,37 +373,37 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
             </div>
 
             {telegramErrorMessage && (
-              <div className="p-3 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900 text-[11px] text-zinc-800 dark:text-zinc-200 flex items-start gap-2">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
-                <span>{telegramErrorMessage}</span>
+              <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-[11px] text-rose-800 dark:text-rose-200 flex items-start gap-2 shadow-tint-risk">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                <span><strong className="font-bold mr-1">Action Required:</strong>{telegramErrorMessage}</span>
               </div>
             )}
 
             {telegramSuccessMessage && (
-              <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-[11px] text-zinc-700 dark:text-zinc-300 flex items-start gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-zinc-950 dark:text-white" />
-                <span>{telegramSuccessMessage}</span>
+              <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 text-[11px] text-emerald-800 dark:text-emerald-200 flex items-start gap-2 shadow-tint-profit">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                <span><strong className="font-bold mr-1">Confirmed:</strong>{telegramSuccessMessage}</span>
               </div>
             )}
 
             {!geminiKeyExists && !isWatcherActive && (
-              <div className="p-4 rounded-2xl border border-amber-500/20 bg-amber-500/5 text-amber-600 dark:text-amber-400 text-xs space-y-2">
-                <div className="flex items-center justify-between">
+              <div className="p-4 rounded-2xl border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs space-y-2 shadow-tint-caution">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 font-semibold">
                     <Info className="w-4 h-4 shrink-0 text-amber-500" />
-                    <span>Gemini API Key Required</span>
+                    <span>Action Required: Gemini API Key</span>
                   </div>
                   {onGoToSettings && (
                     <button
                       type="button"
                       onClick={onGoToSettings}
-                      className="px-3 py-1 rounded-full bg-amber-500/10 hover:bg-amber-500/20 text-amber-600 dark:text-amber-400 font-semibold text-[11px] transition-colors cursor-pointer"
+                      className="px-3 py-1 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 font-semibold text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      Configure in Settings &rarr;
+                      Open Settings →
                     </button>
                   )}
                 </div>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-normal">
+                <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-normal">
                   Market Watcher requires a valid Gemini API key to perform automated market analysis. Please add your key in Settings before activating.
                 </p>
               </div>
@@ -448,20 +448,20 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
         )}
 
         {watcherErrorMessage && (
-          <div className="p-3 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 text-xs flex items-start gap-2">
+          <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-400 text-xs flex items-start gap-2 shadow-tint-risk">
             <Info className="w-4 h-4 mt-0.5 shrink-0" />
-            <p className="leading-normal">{watcherErrorMessage}</p>
+            <p className="leading-normal"><strong className="font-bold mr-1">Error:</strong>{watcherErrorMessage}</p>
           </div>
         )}
       </div>
 
       {/* Sideways / Unclear Trend Banner (Default to NO TRADE per user rule) */}
       {isWatcherActive && watcherTradeStatus === 'SIDEWAYS_NO_TRADE' && (
-        <div className="p-4 rounded-3xl border border-amber-500/30 dark:border-amber-500/20 bg-amber-500/5 dark:bg-amber-950/20 flex items-start gap-3 shadow-xs animate-fade-in">
+        <div className="p-4 rounded-3xl border border-amber-500/30 dark:border-amber-500/20 bg-amber-500/5 dark:bg-amber-950/20 flex items-start gap-3 shadow-tint-caution animate-fade-in">
           <ShieldAlert className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <span className="text-xs font-bold text-zinc-900 dark:text-white uppercase tracking-wider block">
-              Higher Timeframe Trend Sideways / Unclear — No Trade Mode Active
+              Notice — Sideways Trend: No Trade Mode Active
             </span>
             <p className="text-[11px] text-zinc-600 dark:text-zinc-400 leading-relaxed">
               Market structure analysis indicates sideways consolidation or ambiguous momentum. Per your strategy rules, Gaks AI has defaulted to NO TRADE to protect capital. The engine will resume marking zones as soon as a decisive directional trend is established.
@@ -484,21 +484,21 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
       {isWatcherActive && watcherTradeStatus !== 'ACTIVE' && watcherZone && (
         <div className={`p-5 rounded-3xl border ${
           watcherZone.status === 'ZONE_TAPPED'
-            ? 'border-indigo-500/30 dark:border-indigo-500/20 bg-indigo-500/5 dark:bg-indigo-950/20'
-            : 'border-amber-500/30 dark:border-amber-500/20 bg-amber-500/5 dark:bg-amber-950/20'
-        } space-y-4 shadow-sm animate-fade-in`}>
+            ? 'border-sky-500/30 dark:border-sky-500/20 bg-sky-500/5 dark:bg-sky-950/20 shadow-tint-accent'
+            : 'border-amber-500/30 dark:border-amber-500/20 bg-amber-500/5 dark:bg-amber-950/20 shadow-tint-caution'
+        } space-y-4 animate-fade-in`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Target className={`w-4 h-4 ${watcherZone.status === 'ZONE_TAPPED' ? 'text-indigo-500' : 'text-amber-500'}`} />
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Target className={`w-4 h-4 shrink-0 ${watcherZone.status === 'ZONE_TAPPED' ? 'text-sky-500' : 'text-amber-500'}`} />
               <span className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-white">
                 Marked Zone Markout
               </span>
-              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase border ${
+              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider uppercase border whitespace-nowrap ${
                 watcherZone.status === 'ZONE_TAPPED'
-                  ? 'bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-300 dark:border-indigo-800'
+                  ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-800'
                   : 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800'
               }`}>
-                {watcherZone.status === 'ZONE_TAPPED' ? 'ZONE TAPPED · EVALUATING CONFIRMATION' : 'WAITING FOR PRICE TAP'}
+                {watcherZone.status === 'ZONE_TAPPED' ? 'ZONE TAPPED · EVALUATING' : 'WAITING FOR TAP'}
               </span>
               {watcherZone.type && (
                 <span className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400 bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 rounded-md uppercase">
@@ -524,21 +524,21 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+          <div className="rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 grid grid-cols-2 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-zinc-200/80 dark:divide-zinc-800">
+            <div className="p-3 space-y-0.5">
               <span className="text-[10px] uppercase font-bold text-zinc-500 block">Zone High</span>
               <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                 {watcherZone.high}
               </span>
             </div>
-            <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+            <div className="p-3 space-y-0.5">
               <span className="text-[10px] uppercase font-bold text-zinc-500 block">Zone Low</span>
               <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                 {watcherZone.low}
               </span>
             </div>
             {watcherZone.invalidationLevel && (
-              <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+              <div className="p-3 space-y-0.5 col-span-2 sm:col-span-1">
                 <span className="text-[10px] uppercase font-bold text-rose-500 block">Invalidation Level</span>
                 <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                   {watcherZone.invalidationLevel}
@@ -548,10 +548,10 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
           </div>
 
           {watcherZone.tradeQualified === false && (
-            <div className="p-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[11px] flex items-start gap-2">
+            <div className="p-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300 text-[11px] flex items-start gap-2 shadow-tint-caution">
               <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
               <div>
-                <span className="font-bold">Zone Marked — Trade Not Authorized</span>
+                <span className="font-bold">Warning: Zone Marked — Trade Not Authorized</span>
                 {typeof watcherZone.tradeQualityScore === 'number' && (
                   <span className="ml-1.5 font-mono">(Quality Score: {watcherZone.tradeQualityScore}% / Required &ge; 75%)</span>
                 )}
@@ -577,9 +577,9 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
 
       {/* Active Trade Live Telemetry Card (When in ACTIVE trade status) */}
       {isWatcherActive && watcherTradeStatus === 'ACTIVE' && activeTrade && activeTelemetry && (
-        <div className="p-6 rounded-3xl border border-emerald-500/30 dark:border-emerald-500/20 bg-emerald-500/5 dark:bg-[#0c1610]/80 space-y-5 shadow-md animate-fade-in relative overflow-hidden">
+        <div className="p-6 rounded-3xl border border-emerald-500/30 dark:border-emerald-500/20 bg-emerald-500/5 dark:bg-[#0c1610]/80 space-y-5 shadow-tint-profit animate-fade-in relative overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span className="flex h-2.5 w-2.5 relative">
                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500"></span>
@@ -616,23 +616,23 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
             </div>
           </div>
 
-          {/* 4-Metric Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-            <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+          {/* 4-Metric Grid — Unified container with hairlines (fewer alignment lines) */}
+          <div className="rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-zinc-200/80 dark:divide-zinc-800">
+            <div className="p-3 space-y-0.5">
               <span className="text-[10px] uppercase font-bold text-zinc-500 block">Entry Price</span>
               <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                 {activeTrade.entryPrice}
               </span>
             </div>
-            <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+            <div className="p-3 space-y-0.5">
               <span className="text-[10px] uppercase font-bold text-zinc-500 block">Current Price</span>
               <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                 {activeTelemetry.currentPrice}
               </span>
             </div>
-            <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+            <div className="p-3 space-y-0.5">
               <span className="text-[10px] uppercase font-bold text-rose-500 block">Stop Loss</span>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-1">
                 <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                   {activeTrade.stopLoss}
                 </span>
@@ -641,9 +641,9 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                 </span>
               </div>
             </div>
-            <div className="p-3 rounded-2xl bg-white/80 dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800 space-y-0.5 shadow-xs">
+            <div className="p-3 space-y-0.5">
               <span className="text-[10px] uppercase font-bold text-emerald-600 dark:text-emerald-400 block">Take Profit</span>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-1">
                 <span className="text-xs sm:text-sm font-bold font-mono text-zinc-900 dark:text-white tabular-nums">
                   {activeTrade.takeProfit}
                 </span>
@@ -656,14 +656,14 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
 
           {/* Visual Range Bar */}
           <div className="space-y-1.5 pt-1">
-            <div className="flex justify-between text-[10px] font-bold text-zinc-500">
+            <div className="flex justify-between text-[10px] font-bold font-mono text-zinc-500">
               <span className="text-rose-500">SL: {activeTrade.stopLoss}</span>
               <span className="text-zinc-600 dark:text-zinc-300">Progress: {activeTelemetry.progressPct}%</span>
               <span className="text-emerald-600 dark:text-emerald-400">TP: {activeTrade.takeProfit} ({activeTelemetry.targetR}R)</span>
             </div>
             <div className="w-full h-2 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden relative">
               <div 
-                className={`h-full transition-all duration-500 ${
+                className={`h-full transition-[width] duration-500 ${
                   activeTelemetry.unrealizedR >= 0 ? 'bg-emerald-500' : 'bg-rose-500'
                 }`}
                 style={{ width: `${activeTelemetry.progressPct}%` }}
@@ -681,28 +681,28 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                 <button
                   disabled={isResolvingTrade}
                   onClick={() => onResolveTrade(activeTrade.watcherId!, 'TP_HIT', activeTrade.takeProfit)}
-                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-all cursor-pointer shadow-xs disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors cursor-pointer shadow-tint-profit disabled:opacity-50 whitespace-nowrap"
                 >
                   Hit Target (+{activeTelemetry.targetR}R)
                 </button>
                 <button
                   disabled={isResolvingTrade}
                   onClick={() => onResolveTrade(activeTrade.watcherId!, 'BREAKEVEN', activeTrade.entryPrice)}
-                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 transition-all cursor-pointer shadow-xs disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer shadow-xs disabled:opacity-50 whitespace-nowrap"
                 >
                   Breakeven (0.0R)
                 </button>
                 <button
                   disabled={isResolvingTrade}
                   onClick={() => onResolveTrade(activeTrade.watcherId!, 'SL_HIT', activeTrade.stopLoss)}
-                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white transition-all cursor-pointer shadow-xs disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer shadow-tint-risk disabled:opacity-50 whitespace-nowrap"
                 >
                   Hit Stop (-1.0R)
                 </button>
                 <button
                   disabled={isResolvingTrade}
                   onClick={() => onResolveTrade(activeTrade.watcherId!, 'MANUAL_CLOSE', activeTelemetry.currentPrice)}
-                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 transition-all cursor-pointer shadow-xs disabled:opacity-50"
+                  className="px-3 py-1.5 rounded-xl text-[10px] font-bold border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer shadow-xs disabled:opacity-50 whitespace-nowrap"
                 >
                   Close at Market
                 </button>
@@ -765,16 +765,16 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
 
           {/* Timeframe Mismatch Warning */}
           {isTimeframeMismatch && (
-            <div className="p-4 rounded-2xl border border-rose-500/10 bg-rose-500/5 text-rose-600 dark:text-rose-400 text-xs space-y-2">
+            <div className="p-4 rounded-2xl border border-rose-500/20 bg-rose-500/5 text-rose-600 dark:text-rose-400 text-xs space-y-2 shadow-tint-risk">
               <div className="flex items-center gap-2 font-semibold">
-                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400 animate-pulse" />
-                <span>Strategy Timeframe Mismatch</span>
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                <span>Action Required: Strategy Timeframe Mismatch</span>
               </div>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-normal">
-                Your strategy was written for: <span className="font-bold text-zinc-950 dark:text-white">{compiledStrategyTimeframes.join(', ')}</span>.
-                You selected: <span className="font-bold text-zinc-950 dark:text-white">{watcherTimeframe}</span>.
+                Your strategy was written for: <span className="font-bold font-mono text-zinc-950 dark:text-white">{compiledStrategyTimeframes.join(', ')}</span>.
+                You selected: <span className="font-bold font-mono text-zinc-950 dark:text-white">{watcherTimeframe}</span>.
                 <br />
-                Please select <span className="font-bold text-zinc-950 dark:text-white">{compiledStrategyTimeframes.join(' or ')}</span> or edit your strategy.
+                Please select <span className="font-bold font-mono text-zinc-950 dark:text-white">{compiledStrategyTimeframes.join(' or ')}</span> or edit your strategy.
               </p>
             </div>
           )}
@@ -789,9 +789,9 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                 <div className="flex items-center gap-2 mt-2">
                   <button
                     onClick={stopAiMarketWatcher}
-                    className="flex-1 flex items-center justify-center gap-2 px-5 py-3.5 rounded-full text-xs font-bold transition-all shadow-sm font-display bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white hover:border-zinc-400 dark:hover:border-zinc-700 cursor-pointer"
+                    className="flex-1 flex items-center justify-center gap-2 px-4 sm:px-5 py-3.5 rounded-full text-xs font-bold transition-colors shadow-sm font-display bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white hover:border-zinc-400 dark:hover:border-zinc-700 cursor-pointer whitespace-nowrap min-w-0"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="w-3.5 h-3.5 shrink-0" />
                     <span>Stop Watcher</span>
                   </button>
                   <button
@@ -800,13 +800,13 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                       if (isUpdateDisabled) return;
                       startAiMarketWatcher(watcherSearch, watcherTimeframe);
                     }}
-                    className={`flex-1 flex items-center justify-center gap-2 px-5 py-3.5 rounded-full text-xs font-bold transition-all shadow-sm font-display ${
+                    className={`flex-1 flex items-center justify-center gap-2 px-4 sm:px-5 py-3.5 rounded-full text-xs font-bold transition-colors shadow-sm font-display whitespace-nowrap min-w-0 ${
                       isUpdateDisabled
                         ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed'
                         : 'bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 active:scale-[0.98] cursor-pointer'
                     }`}
                   >
-                    <Play className={`w-3.5 h-3.5 fill-current ${isUpdateDisabled ? 'text-zinc-400 dark:text-zinc-500' : 'text-white dark:text-zinc-950 stroke-white dark:stroke-zinc-950'}`} />
+                    <Play className={`w-3.5 h-3.5 shrink-0 fill-current ${isUpdateDisabled ? 'text-zinc-400 dark:text-zinc-500' : 'text-white dark:text-zinc-950 stroke-white dark:stroke-zinc-950'}`} />
                     <span>Update Watcher</span>
                   </button>
                 </div>
@@ -821,19 +821,19 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                       if (isDisabled) return;
                       startAiMarketWatcher(watcherSearch, watcherTimeframe);
                     }}
-                    className={`w-full flex items-center justify-center gap-2 px-5 py-3.5 rounded-full text-xs font-bold transition-all shadow-sm font-display ${
+                    className={`w-full flex items-center justify-center gap-2 px-5 py-3.5 rounded-full text-xs font-bold transition-colors shadow-sm font-display whitespace-nowrap ${
                       isDisabled
                         ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-400 dark:text-zinc-500 cursor-not-allowed'
                         : 'bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 active:scale-[0.98] cursor-pointer'
                     }`}
                   >
-                    <Play className={`w-3.5 h-3.5 fill-current ${isDisabled ? 'text-zinc-400 dark:text-zinc-500' : 'text-white dark:text-zinc-950 stroke-white dark:stroke-zinc-950'}`} />
-                    <span>Activate Market Watcher</span>
+                    <Play className={`w-3.5 h-3.5 shrink-0 fill-current ${isDisabled ? 'text-zinc-400 dark:text-zinc-500' : 'text-white dark:text-zinc-950 stroke-white dark:stroke-zinc-950'}`} />
+                    <span>Activate Watcher</span>
                   </button>
 
                   {!geminiKeyExists && (
                     <p className="text-[11px] text-amber-600 dark:text-amber-400 text-center font-medium">
-                      Gemini API key required. Configure your key in Settings to activate.
+                      Action Required: Gemini API key needed. Configure your key in Settings to activate.
                     </p>
                   )}
                   
@@ -851,7 +851,7 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
 
       {/* Quick Add Pills */}
       <div className="space-y-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
           <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider">Select Symbol to Configure:</span>
           <span className="text-[10px] text-zinc-400 font-medium">
             Nigeria Time (WAT / GMT+1) • Crypto 24/7 • Forex/Metals pause Fri 10 PM – Sun 10 PM WAT
@@ -876,234 +876,238 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                 title={`${symbol} (${badge.label}: ${badge.detail})`}
               >
                 {isSelected && <Check className="w-3.5 h-3.5" />}
-                <span className={`w-1.5 h-1.5 rounded-full ${
-                  badge.status === '24_7'
-                    ? 'bg-emerald-500'
-                    : badge.status === 'open'
-                    ? 'bg-blue-500'
-                    : 'bg-amber-400'
-                }`} />
-                <span>{symbol}</span>
-                {badge.status === '24_7' && (
-                  <span className="text-[9px] px-1 py-0.2 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 font-bold">24/7</span>
-                )}
-                {badge.status === 'closed' && (
-                  <span className="text-[9px] px-1 py-0.2 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 font-bold">Closed</span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Watchlist Display area */}
-      <div className="space-y-4">
-        {(watchlist || []).length === 0 ? (
-          /* Empty state */
-          <div className="p-12 rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e]/40 flex flex-col items-center text-center space-y-4 shadow-sm">
-            <div className="w-12 h-12 rounded-full bg-zinc-50 dark:bg-zinc-950/80 border border-zinc-100 dark:border-zinc-900 flex items-center justify-center text-zinc-400">
-              <Search className="w-5 h-5 text-zinc-400 dark:text-zinc-500 stroke-[1.8]" />
-            </div>
-            <div className="space-y-1.5 max-w-[240px]">
-              <h3 className="text-sm font-bold text-zinc-950 dark:text-white">No pair selected</h3>
-              <p className="text-[11px] text-zinc-500 leading-relaxed">
-                Select a symbol above to configure the Market Watcher.
-              </p>
+                    <span className={`w-1.5 h-1.5 rounded-full ${
+                      badge.status === '24_7'
+                        ? 'bg-emerald-500'
+                        : badge.status === 'open'
+                        ? 'bg-sky-500'
+                        : 'bg-amber-400'
+                    }`} />
+                    <span>{symbol}</span>
+                    {badge.status === '24_7' && (
+                      <span className="text-[9px] px-1 py-0.2 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 font-bold">24/7</span>
+                    )}
+                    {badge.status === 'closed' && (
+                      <span className="text-[9px] px-1 py-0.2 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-400 font-bold">Closed</span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
-        ) : (
-          /* Watchlisted symbols cards deck */
-          <div className="space-y-3">
-            <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-1">Monitored Pair</h4>
-            {(watchlist || []).map(pair => {
-              if (!pair) return null;
-              const isBullish = pair.direction === 'Bullish';
-              const isBearish = pair.direction === 'Bearish';
-              const isMatchingWatcherPair =
-                Boolean(watcherZone) &&
-                normalizeSymbol(pair.symbol) === normalizeSymbol(watcherSearch) &&
-                typeof watcherZone?.high === 'number' &&
-                typeof watcherZone?.low === 'number' &&
-                Number.isFinite(watcherZone.high) &&
-                Number.isFinite(watcherZone.low);
-              const zoneOverlayRect =
-                isMatchingWatcherPair && watcherZone
-                  ? computeZoneOverlayRect(pair.history || [], Number(watcherZone.high), Number(watcherZone.low), 24, 3)
-                  : null;
-              const { lineD, fillD } = getSparklinePaths(
-                pair.history,
-                100,
-                24,
-                zoneOverlayRect ? { min: zoneOverlayRect.min, max: zoneOverlayRect.max } : undefined
-              );
-              const marketBadge = getMarketStatusBadge(pair.symbol);
-              
-              return (
-                <div
-                  key={pair.symbol}
-                  className="p-6 rounded-3xl border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#111113]/90 flex flex-col gap-4 hover:border-zinc-400 dark:hover:border-zinc-700 transition-all relative overflow-hidden shadow-lg"
-                >
-                  <div className="flex justify-between items-start">
-                    <div className="space-y-1">
-                      <h3 className="text-base font-bold text-zinc-950 dark:text-white font-display tracking-tight flex items-center gap-2">
-                        <span>{pair.symbol}</span>
-                        <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold tracking-wider uppercase border ${
-                          isBullish
-                            ? 'bg-emerald-50 dark:bg-[#0c1c0c] text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-950/80'
-                            : isBearish
-                            ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300 border-rose-200 dark:border-rose-900/80'
-                            : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800'
-                        }`}>
-                          {pair.direction}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full text-[9px] font-bold tracking-wider bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-800/80 uppercase">
-                          {pair.timeframe || 'H1'}
-                        </span>
-                        <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold tracking-wider uppercase border flex items-center gap-1 ${
-                          marketBadge.status === '24_7'
-                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
-                            : marketBadge.status === 'open'
-                            ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 border-blue-200 dark:border-blue-800'
-                            : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-                        }`} title={marketBadge.detail}>
-                          <span className={`w-1.5 h-1.5 rounded-full ${
-                            marketBadge.status === 'closed' ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
-                          }`} />
-                          {marketBadge.label}
-                        </span>
-                      </h3>
-                      <p className="text-[10px] text-zinc-500 dark:text-zinc-400 font-medium">{pair.name}</p>
-                    </div>
 
-                    <button
-                      onClick={() => handleRemovePair(pair.symbol)}
-                      className="p-1 text-zinc-400 dark:text-zinc-600 hover:text-rose-600 dark:hover:text-rose-400 transition-colors rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-950/80 cursor-pointer"
-                      title="Remove pair"
+          {/* Watchlist Display area */}
+          <div className="space-y-4">
+            {(watchlist || []).length === 0 ? (
+              /* Empty state */
+              <div className="p-12 rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e]/40 flex flex-col items-center text-center space-y-4 shadow-sm">
+                <div className="w-12 h-12 rounded-full bg-zinc-50 dark:bg-zinc-950/80 border border-zinc-100 dark:border-zinc-900 flex items-center justify-center text-zinc-400">
+                  <Search className="w-5 h-5 text-zinc-400 dark:text-zinc-500 stroke-[1.8]" />
+                </div>
+                <div className="space-y-1.5 max-w-[240px]">
+                  <h3 className="text-sm font-bold text-zinc-950 dark:text-white">No pair selected</h3>
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Select a symbol above to configure the Market Watcher.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              /* Watchlisted symbols cards deck */
+              <div className="space-y-3">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-zinc-500 mb-1">Monitored Pair</h4>
+                {(watchlist || []).map(pair => {
+                  if (!pair) return null;
+                  const isBullish = pair.direction === 'Bullish';
+                  const isBearish = pair.direction === 'Bearish';
+                  const isMatchingWatcherPair =
+                    Boolean(watcherZone) &&
+                    normalizeSymbol(pair.symbol) === normalizeSymbol(watcherSearch) &&
+                    typeof watcherZone?.high === 'number' &&
+                    typeof watcherZone?.low === 'number' &&
+                    Number.isFinite(watcherZone.high) &&
+                    Number.isFinite(watcherZone.low);
+                  const zoneOverlayRect =
+                    isMatchingWatcherPair && watcherZone
+                      ? computeZoneOverlayRect(pair.history || [], Number(watcherZone.high), Number(watcherZone.low), 24, 3)
+                      : null;
+                  const { lineD, fillD } = getSparklinePaths(
+                    pair.history,
+                    100,
+                    24,
+                    zoneOverlayRect ? { min: zoneOverlayRect.min, max: zoneOverlayRect.max } : undefined
+                  );
+                  const marketBadge = getMarketStatusBadge(pair.symbol);
+                  
+                  return (
+                    <div
+                      key={pair.symbol}
+                      className="p-6 rounded-3xl border border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#111113]/90 flex flex-col gap-4 hover:border-zinc-400 dark:hover:border-zinc-700 transition-colors relative overflow-hidden shadow-lg"
                     >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
+                      <div className="flex justify-between items-start gap-2">
+                        <div className="space-y-1 min-w-0">
+                          <h3 className="text-base font-bold text-zinc-950 dark:text-white font-display tracking-tight flex flex-wrap items-center gap-2">
+                            <span>{pair.symbol}</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold tracking-wider uppercase border ${
+                              isBullish
+                                ? 'bg-emerald-50 dark:bg-[#0c1c0c] text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-950/80'
+                                : isBearish
+                                ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300 border-rose-200 dark:border-rose-900/80'
+                                : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 border-zinc-200 dark:border-zinc-800'
+                            }`}>
+                              {pair.direction}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full text-[9px] font-bold tracking-wider bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-800/80 uppercase">
+                              {pair.timeframe || 'H1'}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-bold tracking-wider uppercase border flex items-center gap-1 ${
+                              marketBadge.status === '24_7'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-800'
+                                : marketBadge.status === 'open'
+                                ? 'bg-sky-50 dark:bg-sky-950/50 text-sky-600 dark:text-sky-400 border-sky-200 dark:border-sky-800'
+                                : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                            }`} title={marketBadge.detail}>
+                              <span className={`w-1.5 h-1.5 rounded-full ${
+                                marketBadge.status === 'closed' ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+                              }`} />
+                              {marketBadge.label}
+                            </span>
+                          </h3>
+                          <p className="text-[10px] text-zinc-500 dark:text-zinc-400 font-medium">{pair.name}</p>
+                        </div>
 
-                  {/* Weekend status notice */}
-                  {marketBadge.status === 'closed' && (
-                    <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/60 dark:border-amber-900/40 text-[11px] text-amber-800 dark:text-amber-300 font-medium">
-                      <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                      <span>
-                        <strong className="font-semibold text-amber-900 dark:text-amber-200">Weekend Market Close (Nigeria Time):</strong> Candle downloads paused. Reopens {marketBadge.nextOpenWatFormatted || 'Sunday 10:00 PM WAT'} (WAT / GMT+1).
-                      </span>
-                    </div>
-                  )}
-                  {marketBadge.status === 'open' && (
-                    <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200/60 dark:border-blue-900/40 text-[11px] text-blue-800 dark:text-blue-300 font-medium">
-                      <Activity className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-                      <span>
-                        <strong className="font-semibold text-blue-900 dark:text-blue-200">Market Open:</strong> Trading actively in Nigerian Time. {marketBadge.closureScheduleWat}.
-                      </span>
-                    </div>
-                  )}
-                  {marketBadge.status === '24_7' && (
-                    <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-900/40 text-[11px] text-emerald-800 dark:text-emerald-300 font-medium">
-                      <Activity className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <span>
-                        <strong className="font-semibold text-emerald-900 dark:text-emerald-200">24/7 Market Active:</strong> Real-time crypto candle updates and scanning active 24/7 in Nigerian Time (WAT).
-                      </span>
-                    </div>
-                  )}
+                        <button
+                          onClick={() => handleRemovePair(pair.symbol)}
+                          className="p-1 text-zinc-400 dark:text-zinc-600 hover:text-rose-600 dark:hover:text-rose-400 transition-colors rounded-lg hover:bg-zinc-50 dark:hover:bg-zinc-950/80 cursor-pointer shrink-0"
+                          title="Remove pair"
+                          aria-label={`Remove ${pair.symbol}`}
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
 
-                  {/* Bid/Ask Price display & tiny sparkline wave */}
-                  <div className="flex justify-between items-end">
-                    {/* Wave graphics & Zone Marking */}
-                    <div className="h-6 w-24 opacity-90 pointer-events-none">
-                      {pair.status !== 'unavailable' && pair.history.length > 0 && (
-                        <svg className="w-full h-full overflow-visible" viewBox="0 0 100 24" preserveAspectRatio="none">
-                          {/* Zone Marking Logic (Stage 8) */}
-                          {(() => {
-                            if (zoneOverlayRect && watcherZone) {
-                              const isBuyZone = watcherZone.direction === 'BUY' || watcherZone.type?.includes('DEMAND') || watcherZone.type?.includes('BULLISH');
-                              return (
-                                <rect
-                                  x="0"
-                                  y={zoneOverlayRect.y}
-                                  width="100"
-                                  height={zoneOverlayRect.height}
-                                  fill={isBuyZone ? "#10b981" : "#f43f5e"}
-                                  fillOpacity="0.25"
-                                  className="animate-pulse"
-                                />
-                              );
-                            }
-                            return null;
-                          })()}
-
-                          <defs>
-                            <linearGradient id={`watcher-grad-${pair.symbol}`} x1="0" y1="0" x2="0" y2="1">
-                              <stop offset="0%" stopColor={isBearish ? "#ef4444" : "#10b981"} stopOpacity="0.25"/>
-                              <stop offset="100%" stopColor={isBearish ? "#ef4444" : "#10b981"} stopOpacity="0.0"/>
-                            </linearGradient>
-                          </defs>
-                          <path d={fillD} fill={`url(#watcher-grad-${pair.symbol})`} />
-                          <path d={lineD} fill="none" stroke={isBearish ? "#ef4444" : "#10b981"} strokeWidth="1.2" />
-                        </svg>
+                      {/* Weekend status notice */}
+                      {marketBadge.status === 'closed' && (
+                        <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/60 dark:border-amber-900/40 text-[11px] text-amber-800 dark:text-amber-300 font-medium shadow-tint-caution">
+                          <Clock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span>
+                            <strong className="font-semibold text-amber-900 dark:text-amber-200">Notice — Market Closed (Nigeria Time):</strong> Candle downloads paused. Reopens {marketBadge.nextOpenWatFormatted || 'Sunday 10:00 PM WAT'} (WAT / GMT+1).
+                          </span>
+                        </div>
                       )}
-                    </div>
+                      {marketBadge.status === 'open' && (
+                        <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/60 dark:border-sky-900/40 text-[11px] text-sky-800 dark:text-sky-300 font-medium shadow-tint-accent">
+                          <Activity className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                          <span>
+                            <strong className="font-semibold text-sky-900 dark:text-sky-200">Market Open:</strong> Trading actively in Nigerian Time. {marketBadge.closureScheduleWat}.
+                          </span>
+                        </div>
+                      )}
+                      {marketBadge.status === '24_7' && (
+                        <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-900/40 text-[11px] text-emerald-800 dark:text-emerald-300 font-medium shadow-tint-profit">
+                          <Activity className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <span>
+                            <strong className="font-semibold text-emerald-900 dark:text-emerald-200">24/7 Market Active:</strong> Real-time crypto candle updates and scanning active 24/7 in Nigerian Time (WAT).
+                          </span>
+                        </div>
+                      )}
 
-                    <div className="text-right">
-                      {pair.status === 'unavailable' || pair.price === 0 ? (
-                        <div className="text-xs font-bold text-zinc-400 dark:text-zinc-500 uppercase tracking-wider">Data unavailable</div>
-                      ) : (
-                        <>
-                          <div className="text-lg font-bold text-zinc-950 dark:text-white tracking-tight">{(pair.price || 0).toLocaleString(undefined, { minimumFractionDigits: (pair.price || 0) > 10 ? 2 : 4 })}</div>
-                          <div className={`text-xs font-semibold flex items-center justify-end gap-0.5 ${pair.change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-400'}`}>
-                            {pair.change >= 0 ? '+' : ''}{pair.change}%
+                      {/* Bid/Ask Price display & tiny sparkline wave */}
+                      <div className="flex justify-between items-end">
+                        {/* Wave graphics & Zone Marking */}
+                        <div className="h-6 w-24 opacity-90 pointer-events-none">
+                          {pair.status !== 'unavailable' && pair.history.length > 0 && (
+                            <svg className="w-full h-full overflow-visible" viewBox="0 0 100 24" preserveAspectRatio="none">
+                              {/* Zone Marking Logic (Stage 8) */}
+                              {(() => {
+                                if (zoneOverlayRect && watcherZone) {
+                                  const isBuyZone = watcherZone.direction === 'BUY' || watcherZone.type?.includes('DEMAND') || watcherZone.type?.includes('BULLISH');
+                                  return (
+                                    <rect
+                                      x="0"
+                                      y={zoneOverlayRect.y}
+                                      width="100"
+                                      height={zoneOverlayRect.height}
+                                      fill={isBuyZone ? "#10b981" : "#f43f5e"}
+                                      fillOpacity="0.25"
+                                      className="animate-pulse"
+                                    />
+                                  );
+                                }
+                                return null;
+                              })()}
+
+                              <defs>
+                                <linearGradient id={`watcher-grad-${pair.symbol.replace(/[^a-zA-Z0-9_-]/g, '')}`} x1="0" y1="0" x2="0" y2="1">
+                                  <stop offset="0%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.28"/>
+                                  <stop offset="28%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.16"/>
+                                  <stop offset="56%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.06"/>
+                                  <stop offset="82%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0.015"/>
+                                  <stop offset="100%" stopColor={isBearish ? "#f43f5e" : "#10b981"} stopOpacity="0"/>
+                                </linearGradient>
+                              </defs>
+                              <path d={fillD} fill={`url(#watcher-grad-${pair.symbol.replace(/[^a-zA-Z0-9_-]/g, '')})`} />
+                              <path d={lineD} fill="none" stroke={isBearish ? "#f43f5e" : "#10b981"} strokeWidth="1.2" />
+                            </svg>
+                          )}
+                        </div>
+
+                        <div className="text-right">
+                          {pair.status === 'unavailable' || pair.price === 0 ? (
+                            <div className="text-xs font-bold text-zinc-400 dark:text-zinc-500 uppercase tracking-wider">Data unavailable</div>
+                          ) : (
+                            <>
+                              <div className="text-lg font-bold font-mono text-zinc-950 dark:text-white tracking-tight">{(pair.price || 0).toLocaleString(undefined, { minimumFractionDigits: (pair.price || 0) > 10 ? 2 : 4 })}</div>
+                              <div className={`text-xs font-mono font-semibold flex items-center justify-end gap-0.5 ${pair.change >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}`}>
+                                {pair.change >= 0 ? '+' : ''}{pair.change}%
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Extra info panel: Spread, Volatility, AI Confidence meter */}
+                      <div className="pt-3 border-t border-zinc-100 dark:border-zinc-900/60 grid grid-cols-3 gap-2">
+                        <div className="space-y-0.5">
+                          <div className="text-[9px] uppercase font-bold text-zinc-500">Spread</div>
+                          <div className="text-xs font-mono font-semibold text-zinc-700 dark:text-zinc-300">{pair.spread} pips</div>
+                        </div>
+                        <div className="space-y-0.5">
+                          <div className="text-[9px] uppercase font-bold text-zinc-500">Volatility</div>
+                          <div className={`text-xs font-semibold ${pair.volatility === 'High' ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-700 dark:text-zinc-300'}`}>{pair.volatility}</div>
+                        </div>
+                        <div className="space-y-0.5">
+                          <div className="text-[9px] uppercase font-bold text-zinc-500">AI Confidence</div>
+                          <div className="text-xs font-mono font-bold text-zinc-950 dark:text-white flex items-center gap-1">
+                            <span>{pair.confidence}%</span>
+                            <div className="w-1.5 h-1.5 rounded-full bg-zinc-950 dark:bg-white animate-pulse"></div>
                           </div>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Extra info panel: Spread, Volatility, AI Confidence meter */}
-                  <div className="pt-3 border-t border-zinc-100 dark:border-zinc-900/60 grid grid-cols-3 gap-2">
-                    <div className="space-y-0.5">
-                      <div className="text-[9px] uppercase font-bold text-zinc-500">Spread</div>
-                      <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">{pair.spread} pips</div>
-                    </div>
-                    <div className="space-y-0.5">
-                      <div className="text-[9px] uppercase font-bold text-zinc-500">Volatility</div>
-                      <div className={`text-xs font-semibold ${pair.volatility === 'High' ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-700 dark:text-zinc-300'}`}>{pair.volatility}</div>
-                    </div>
-                    <div className="space-y-0.5">
-                      <div className="text-[9px] uppercase font-bold text-zinc-500">AI Confidence</div>
-                      <div className="text-xs font-bold text-zinc-950 dark:text-white flex items-center gap-1">
-                        <span>{pair.confidence}%</span>
-                        <div className="w-1.5 h-1.5 rounded-full bg-zinc-950 dark:bg-white animate-pulse"></div>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </div>
-              );
-            })}
+                  );
+                })}
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* Resolved Trade History Section (Admin Only) */}
-      {isAdmin && userId && (
-        <div className="pt-8 border-t border-zinc-100 dark:border-zinc-900">
-          <TradeHistory userId={userId} />
-        </div>
-      )}
+          {/* Resolved Trade History Section (Admin Only) */}
+          {isAdmin && userId && (
+            <div className="pt-8 border-t border-zinc-100 dark:border-zinc-900">
+              <TradeHistory userId={userId} />
+            </div>
+          )}
 
-      {/* Disconnect Telegram Confirmation Dialog */}
-      {isDisconnectModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="disconnect-telegram-title"
-          onClick={() => {
-            if (!isTelegramDisconnecting) setIsDisconnectModalOpen(false);
-          }}
-        >
+          {/* Disconnect Telegram Confirmation Dialog */}
+          {isDisconnectModalOpen && (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs fade-group animate-fade-in"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="disconnect-telegram-title"
+              onClick={() => {
+                if (!isTelegramDisconnecting) setIsDisconnectModalOpen(false);
+              }}
+            >
           <div
             className="w-full max-w-md rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e] p-6 shadow-2xl space-y-5"
             onClick={(e) => e.stopPropagation()}

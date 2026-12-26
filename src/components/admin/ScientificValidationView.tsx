@@ -316,7 +316,7 @@ export function ScientificValidationView({
                 <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <ShieldCheck className="w-4 h-4 text-purple-400" /> E4: Out-of-Sample Holdout
+                      <ShieldCheck className="w-4 h-4 text-sky-400" /> E4: Out-of-Sample Holdout
                     </span>
                     <span className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
                       selectedExp.e4OutOfSample?.isPassed ? 'bg-emerald-500/10 text-emerald-400' : 'bg-rose-500/10 text-rose-400'
@@ -336,9 +336,9 @@ export function ScientificValidationView({
                 <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <Cpu className="w-4 h-4 text-cyan-400" /> E5: Parameter Sensitivity
+                      <Cpu className="w-4 h-4 text-sky-400" /> E5: Parameter Sensitivity
                     </span>
-                    <span className="text-xs font-semibold text-cyan-400">
+                    <span className="text-xs font-semibold text-sky-400 font-mono">
                       Score: {selectedExp.e5Sensitivity?.sensitivityScore}/100
                     </span>
                   </div>
@@ -354,9 +354,9 @@ export function ScientificValidationView({
                 <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4">
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                      <BarChart4 className="w-4 h-4 text-indigo-400" /> E7: Monte Carlo Simulation
+                      <BarChart4 className="w-4 h-4 text-amber-400" /> E7: Monte Carlo Simulation
                     </span>
-                    <span className="text-xs font-semibold text-indigo-400">
+                    <span className="text-xs font-semibold text-amber-400 font-mono">
                       Ruin Risk: {(selectedExp.e7MonteCarlo?.riskOfRuinPercent || 0).toFixed(1)}%
                     </span>
                   </div>

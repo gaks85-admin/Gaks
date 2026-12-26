@@ -42,15 +42,15 @@ class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundarySta
   render() {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-black text-white flex flex-col items-center justify-center p-6 text-center font-sans">
-          <div className="w-14 h-14 rounded-2xl bg-red-500/10 border border-red-500/20 text-red-400 flex items-center justify-center mb-4 text-2xl font-bold shadow-lg">
-            ⚠️
+        <div className="min-h-svh bg-black text-white flex flex-col items-center justify-center p-6 text-center font-sans overflow-x-clip">
+          <div className="w-14 h-14 rounded-2xl bg-rose-500/10 border border-rose-500/25 text-rose-400 flex items-center justify-center mb-4 text-sm font-bold shadow-tint-risk">
+            ERR
           </div>
-          <h1 className="text-lg font-bold mb-2 tracking-tight">Application Error Detected</h1>
+          <h1 className="text-lg font-bold mb-2 tracking-tight">Critical Error — View Crashed</h1>
           <p className="text-xs text-zinc-400 max-w-sm mb-4 leading-relaxed">
-            An unexpected error occurred while loading this view. You can reload to restore your session.
+            An unexpected runtime error prevented this view from loading. Reload to restore your workspace session.
           </p>
-          <div className="text-[11px] font-mono text-red-300/80 bg-zinc-900/90 border border-zinc-800 p-3 rounded-xl max-w-md w-full mb-6 text-left overflow-auto max-h-36">
+          <div className="text-[11px] font-mono text-rose-300/90 bg-zinc-900/90 border border-zinc-800 p-3 rounded-xl max-w-md w-full mb-6 text-left overflow-auto max-h-36">
             {this.state.error?.message || 'Unknown runtime error'}
           </div>
           <button
@@ -60,7 +60,7 @@ class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundarySta
               } catch (_) {}
               window.location.reload();
             }}
-            className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shadow-md transition-all cursor-pointer"
+            className="px-5 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold shadow-tint-accent transition-colors cursor-pointer whitespace-nowrap"
           >
             Reload Page
           </button>

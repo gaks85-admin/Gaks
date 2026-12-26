@@ -144,7 +144,7 @@ export const LearningPerformanceView: React.FC<LearningPerformanceViewProps> = (
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2 border-b border-zinc-200 dark:border-zinc-800">
         <div>
           <div className="flex items-center gap-2">
-            <Sparkles className="w-5 h-5 text-indigo-500" />
+            <Sparkles className="w-5 h-5 text-sky-500" />
             <h2 className="text-xl font-semibold tracking-tight text-zinc-900 dark:text-white">AI Learning & Performance Visibility</h2>
           </div>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
@@ -209,7 +209,7 @@ export const LearningPerformanceView: React.FC<LearningPerformanceViewProps> = (
       <div className="p-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e]/60 space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Shield className="w-4 h-4 text-indigo-500" />
+            <Shield className="w-4 h-4 text-sky-500" />
             <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">Risk Governor Visibility</h3>
           </div>
           <span className={`px-2.5 py-1 rounded-full text-xs font-bold border ${getGovColor(snapshot.riskGovernorVisibility.status)}`}>
@@ -269,7 +269,7 @@ export const LearningPerformanceView: React.FC<LearningPerformanceViewProps> = (
             ))}
             {learningStatus.setupInsights.map((insight, idx) => (
               <div key={`s-${idx}`} className="flex items-start gap-2 text-xs text-zinc-600 dark:text-zinc-400">
-                <Layers className="w-3.5 h-3.5 text-indigo-500 shrink-0 mt-0.5" />
+                <Layers className="w-3.5 h-3.5 text-sky-500 shrink-0 mt-0.5" />
                 <span>{insight}</span>
               </div>
             ))}
@@ -360,7 +360,7 @@ export const LearningPerformanceView: React.FC<LearningPerformanceViewProps> = (
 
               <div className="p-4 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0c0c0e]/60 space-y-1">
                 <div className="text-xs text-zinc-500">Premature Entries</div>
-                <div className="text-2xl font-bold text-indigo-500">
+                <div className="text-2xl font-bold text-sky-500 font-mono">
                   {snapshot.lossDiagnostics?.prematureEntriesCount || 0}
                 </div>
                 <div className="text-[11px] text-zinc-500">

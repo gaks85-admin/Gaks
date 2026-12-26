@@ -1,8 +1,259 @@
 @import "tailwindcss";
 
-html,
-body,
-#root {
-  background-color: #000000;
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* ============================================================================
+ * Gaks AI Design System Tokens
+ * Consistent single-hue color ramps, hue-tinted shadows, and optical defaults
+ * ============================================================================ */
+:root {
+  color-scheme: light;
+
+  /* Brand & Surface Tokens */
+  --surface-canvas: #ffffff;
+  --surface-shell: #ffffff;
+  --surface-card: #fafafa;
+  --surface-elevated: #f4f4f5;
+  --border-subtle: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text-primary: #09090b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
+
+  /* Consistent Semantic Hues */
+  --hue-accent: 204;   /* Sky */
+  --hue-profit: 152;   /* Emerald */
+  --hue-risk: 350;     /* Rose */
+  --hue-caution: 38;   /* Amber */
+
+  --focus-ring: hsl(204 92% 48%);
+
+  /* Hue-Tinted Shadows (never muddy gray on colored surfaces) */
+  --shadow-neutral: 0 8px 24px -6px rgba(9, 9, 11, 0.08), 0 2px 6px -2px rgba(9, 9, 11, 0.04);
+  --shadow-accent: 0 10px 26px -6px rgba(14, 165, 233, 0.28), 0 2px 8px -2px rgba(2, 132, 199, 0.16);
+  --shadow-profit: 0 10px 26px -6px rgba(16, 185, 129, 0.26), 0 2px 8px -2px rgba(5, 150, 105, 0.14);
+  --shadow-risk: 0 10px 26px -6px rgba(244, 63, 94, 0.26), 0 2px 8px -2px rgba(225, 29, 72, 0.14);
+  --shadow-caution: 0 10px 26px -6px rgba(245, 158, 11, 0.24), 0 2px 8px -2px rgba(217, 119, 6, 0.14);
+}
+
+html.dark {
   color-scheme: dark;
+
+  --surface-canvas: #030303;
+  --surface-shell: #080808;
+  --surface-card: #111113;
+  --surface-elevated: #161618;
+  --border-subtle: #27272a;
+  --border-strong: #3f3f46;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+
+  --focus-ring: hsl(200 96% 62%);
+
+  --shadow-neutral: 0 12px 32px -8px rgba(0, 0, 0, 0.65), 0 2px 8px -2px rgba(0, 0, 0, 0.45);
+  --shadow-accent: 0 12px 28px -6px rgba(56, 189, 248, 0.28), 0 2px 8px -2px rgba(14, 165, 233, 0.18);
+  --shadow-profit: 0 12px 28px -6px rgba(16, 185, 129, 0.26), 0 2px 8px -2px rgba(5, 150, 105, 0.16);
+  --shadow-risk: 0 12px 28px -6px rgba(244, 63, 94, 0.26), 0 2px 8px -2px rgba(225, 29, 72, 0.16);
+  --shadow-caution: 0 12px 28px -6px rgba(245, 158, 11, 0.24), 0 2px 8px -2px rgba(217, 119, 6, 0.16);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    background-color: var(--surface-canvas);
+    color: var(--text-primary);
+    overflow-x: clip;
+    max-width: 100%;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* Slashed zeros & tabular digits across all code and numeric telemetry */
+  code,
+  kbd,
+  pre,
+  samp,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: slashed-zero tabular-nums;
+    font-feature-settings: "zero" 1, "tnum" 1;
+  }
+
+  /* Keep button labels on one clean horizontal line even on small phones */
+  button,
+  [role="button"] {
+    white-space: nowrap;
+  }
+
+  /* Keep accessible focus rings visible for keyboard navigation without mouse clutter */
+  :where(a, button, input, select, textarea, summary, [tabindex], [role="button"]):focus-visible {
+    outline: 2px solid var(--focus-ring) !important;
+    outline-offset: 2px;
+  }
+
+  /* Hang quote marks cleanly so every wrapped line starts on one vertical edge */
+  blockquote,
+  q,
+  .hanging-quote {
+    hanging-punctuation: first allow-end last;
+  }
+
+  /* Protruding highlights so highlighted phrases never push surrounding text sideways */
+  mark,
+  .gaks-highlight {
+    background-color: rgba(14, 165, 233, 0.16);
+    color: inherit;
+    padding-inline: 0.28em;
+    margin-inline: -0.28em;
+    padding-block: 0.06em;
+    border-radius: 0.35em;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+  }
+
+  html.dark mark,
+  html.dark .gaks-highlight {
+    background-color: rgba(56, 189, 248, 0.2);
+  }
+}
+
+/* Multi-line opt-in ONLY for rich option selector cards (never compact action buttons) */
+.btn-wrap {
+  white-space: normal;
+}
+
+/* Hanging punctuation fallback for browsers without native hanging-punctuation support */
+.hanging-quote {
+  text-indent: -0.42em;
+  padding-left: 0.42em;
+}
+
+/* Group compositing so overlapping faded elements dissolve together without bleed-through */
+.fade-group {
+  isolation: isolate;
+}
+
+/* Hue-tinted shadow utility tokens */
+.shadow-tint-accent {
+  box-shadow: var(--shadow-accent);
+}
+.shadow-tint-profit {
+  box-shadow: var(--shadow-profit);
+}
+.shadow-tint-risk {
+  box-shadow: var(--shadow-risk);
+}
+.shadow-tint-caution {
+  box-shadow: var(--shadow-caution);
+}
+
+/* Smooth cubic scrim-eased gradients (7 easing luminance stops instead of abrupt 2-stop fades) */
+.bg-eased-sheen {
+  background-image: radial-gradient(
+    ellipse 75% 65% at 88% 8%,
+    rgba(255, 255, 255, 0.065) 0%,
+    rgba(255, 255, 255, 0.048) 18%,
+    rgba(255, 255, 255, 0.031) 36%,
+    rgba(255, 255, 255, 0.017) 54%,
+    rgba(255, 255, 255, 0.007) 72%,
+    rgba(255, 255, 255, 0.002) 88%,
+    transparent 100%
+  );
+}
+
+.bg-eased-accent {
+  background-image: linear-gradient(
+    110deg,
+    #0284c7 0%,
+    #038ed2 20%,
+    #0998dc 42%,
+    #0ea5e9 64%,
+    #25b3f1 84%,
+    #38bdf8 100%
+  );
+}
+
+.bg-eased-accent:hover {
+  background-image: linear-gradient(
+    110deg,
+    #0ea5e9 0%,
+    #1daef0 22%,
+    #2db8f5 46%,
+    #38bdf8 70%,
+    #5ccafc 100%
+  );
+}
+
+.bg-eased-surface-accent {
+  background-image: linear-gradient(
+    135deg,
+    rgba(14, 165, 233, 0.14) 0%,
+    rgba(14, 165, 233, 0.095) 22%,
+    rgba(14, 165, 233, 0.056) 44%,
+    rgba(24, 24, 27, 0.86) 72%,
+    rgba(9, 9, 11, 0.96) 100%
+  );
+}
+
+/* Native 60fps GPU-composited animations (>= 24fps, transform + opacity only) */
+@keyframes gaksFadeIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes gaksToastEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes gaksSpinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-fade-in {
+  animation: gaksFadeIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-toast-enter {
+  animation: gaksToastEnter 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-spin-slow {
+  animation: gaksSpinSlow 8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

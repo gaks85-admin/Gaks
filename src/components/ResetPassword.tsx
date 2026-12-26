@@ -150,13 +150,10 @@ export default function ResetPassword({ onComplete }: ResetPasswordProps) {
   const isFormValid = newPassword.length >= 6 && confirmNewPassword.length >= 6 && newPassword === confirmNewPassword;
 
   return (
-    <div className="min-h-[100dvh] w-full bg-[#050507] text-white flex flex-col justify-between items-center px-4 py-5 font-sans antialiased select-none relative overflow-x-hidden overflow-y-auto box-border">
+    <div className="min-h-svh w-full bg-[#050507] text-white flex flex-col justify-between items-center px-4 py-5 font-sans antialiased select-none relative overflow-x-clip overflow-y-auto box-border">
       
-      {/* Background Sheen */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0 bg-[#050507]">
-        <div className="absolute -top-[10%] -right-[10%] w-[700px] h-[700px] bg-gradient-to-bl from-zinc-800/15 via-zinc-900/5 to-transparent rounded-full blur-3xl" />
-        <div className="absolute top-0 right-0 w-full h-full bg-[radial-gradient(ellipse_at_top_right,rgba(255,255,255,0.03),transparent_75%)]" />
-      </div>
+      {/* Smooth cubic eased sheen */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0 bg-[#050507] bg-eased-sheen" />
 
       {/* Header Bar */}
       <div className="w-full max-w-[380px] flex justify-start items-center pt-1 pb-2 relative z-10">
@@ -193,9 +190,9 @@ export default function ResetPassword({ onComplete }: ResetPasswordProps) {
 
         {/* Banners */}
         {errorMessage && (
-          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-start gap-2.5 text-xs leading-relaxed shadow-sm">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{errorMessage}</span>
+          <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 flex items-start gap-2.5 text-xs leading-relaxed shadow-tint-risk">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+            <span><strong className="font-semibold text-rose-200 mr-1">Action Required:</strong>{errorMessage}</span>
           </div>
         )}
 

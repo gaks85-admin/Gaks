@@ -3,18 +3,72 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Gaks AI</title>
     <meta name="description" content="A sleek Forex market trading assistant with AI signals, customized strategy setup, and real-time watchlists." />
-    <meta name="theme-color" content="#000000" />
+    <meta name="application-name" content="Gaks AI" />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#080808" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Gaks AI" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+
+    <!-- OpenGraph Meta Tags -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Gaks AI" />
     <meta property="og:title" content="Gaks AI" />
     <meta property="og:description" content="A sleek Forex market trading assistant with AI signals, customized strategy setup, and real-time watchlists." />
+    <meta property="og:image" content="/og-preview.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="720" />
+    <meta property="og:image:alt" content="Gaks AI — Precision Forex market analytics and automated trading signals preview" />
+
+    <!-- Twitter / X Social Preview Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Gaks AI" />
+    <meta name="twitter:description" content="A sleek Forex market trading assistant with AI signals, customized strategy setup, and real-time watchlists." />
+    <meta name="twitter:image" content="/og-preview.jpg" />
+    <meta name="twitter:image:alt" content="Gaks AI — Precision Forex market analytics and automated trading signals preview" />
+
+    <!-- Design System Typography (Plus Jakarta Sans + JetBrains Mono with Slashed Zeroes) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+
+    <!-- Structured Data (Schema.org WebApplication) -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "Gaks AI",
+        "description": "A sleek Forex market trading assistant with AI signals, customized strategy setup, and real-time watchlists.",
+        "applicationCategory": "FinanceApplication",
+        "operatingSystem": "Web",
+        "image": "/og-preview.jpg"
+      }
+    </script>
+
     <script>
+      // Sync initial color scheme before paint to avoid theme flash
+      (function() {
+        try {
+          var savedTheme = localStorage.getItem('gaks_theme');
+          var root = document.documentElement;
+          if (savedTheme === 'light') {
+            root.classList.remove('dark');
+            root.style.colorScheme = 'light';
+          } else {
+            root.classList.add('dark');
+            root.style.colorScheme = 'dark';
+          }
+        } catch (_) {
+          document.documentElement.classList.add('dark');
+        }
+      })();
+
       // Suppress Vite WebSocket errors in AI Studio environment
       (function() {
         const originalError = console.error;
@@ -51,7 +105,7 @@
       })();
     </script>
   </head>
-  <body class="bg-black text-slate-50 antialiased min-h-screen">
+  <body class="bg-white dark:bg-[#030303] text-zinc-950 dark:text-zinc-100 antialiased min-h-svh overflow-x-clip">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -13,7 +13,7 @@ export interface AuthProps {
 
 export function AuthSkeleton() {
   return (
-    <div className="min-h-[100dvh] w-full bg-black text-white flex flex-col justify-between items-center px-4 py-6 font-sans select-none overflow-hidden box-border relative">
+    <div className="min-h-svh w-full bg-black text-white flex flex-col justify-between items-center px-4 py-6 font-sans select-none overflow-x-clip box-border relative">
       <div className="w-full max-w-[380px] my-auto flex flex-col items-center animate-pulse space-y-4 relative z-10">
         <div className="h-6 w-16 bg-zinc-800/60 rounded-md self-start" />
         <div className="w-12 h-12 bg-zinc-800/80 rounded-2xl" />
@@ -296,13 +296,10 @@ export default function Auth({ onAuthSuccess, initialMode = 'login', isInitializ
   };
 
   return (
-    <div className="min-h-[100dvh] w-full bg-black text-white flex flex-col justify-between items-center px-4 py-5 font-sans antialiased select-none relative overflow-x-hidden overflow-y-auto box-border">
+    <div className="min-h-svh w-full bg-black text-white flex flex-col justify-between items-center px-4 py-5 font-sans antialiased select-none relative overflow-x-clip overflow-y-auto box-border">
       
-      {/* Premium dark diagonal sheen overlay matching reference screenshot */}
-      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0 bg-black">
-        <div className="absolute -top-[10%] -right-[10%] w-[700px] h-[700px] bg-gradient-to-bl from-zinc-800/15 via-zinc-900/5 to-transparent rounded-full blur-3xl" />
-        <div className="absolute top-0 right-0 w-full h-full bg-[radial-gradient(ellipse_at_top_right,rgba(255,255,255,0.03),transparent_75%)]" />
-      </div>
+      {/* Smooth cubic eased dark atmospheric sheen */}
+      <div className="fixed inset-0 pointer-events-none overflow-hidden z-0 bg-black bg-eased-sheen" />
 
       {/* Header Bar with Home link */}
       <div className="w-full max-w-[380px] flex justify-start items-center pt-1 pb-2 relative z-10">
@@ -315,15 +312,15 @@ export default function Auth({ onAuthSuccess, initialMode = 'login', isInitializ
             setMode('login');
             window.history.pushState({}, '', '/');
           }}
-          className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer font-medium py-1 px-1 -ml-1"
+          className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer font-medium py-1 px-1 -ml-1 whitespace-nowrap"
         >
-          <ArrowLeft className="w-3.5 h-3.5" />
+          <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
           <span>Home</span>
         </button>
       </div>
 
       {/* Main Content Container */}
-      <div className="w-full max-w-[380px] my-auto flex flex-col justify-center relative z-10 py-4 box-border">
+      <div className="w-full max-w-[380px] my-auto flex flex-col justify-center relative z-10 py-4 box-border fade-group">
         
         <AnimatePresence mode="wait">
           {mode === 'verification' ? (
@@ -422,34 +419,37 @@ export default function Auth({ onAuthSuccess, initialMode = 'login', isInitializ
               {/* Error & Info Feedback Banners */}
               {errorMessage && (
                 <motion.div
+                  role="alert"
                   initial={{ opacity: 0, scale: 0.98 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 flex items-start gap-2.5 text-xs leading-relaxed shadow-sm"
+                  className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-300 flex items-start gap-2.5 text-xs leading-relaxed shadow-tint-risk"
                 >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{errorMessage}</span>
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                  <span><strong className="font-semibold text-rose-200 mr-1">Action Required:</strong>{errorMessage}</span>
                 </motion.div>
               )}
 
               {infoToast && (
                 <motion.div
+                  role="status"
                   initial={{ opacity: 0, y: -4 }}
                   animate={{ opacity: 1, y: 0 }}
                   className="p-3 rounded-xl bg-[#121217] border border-zinc-800 text-zinc-300 flex items-start gap-2.5 text-xs leading-relaxed shadow-sm"
                 >
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-zinc-400" />
-                  <span className="flex-1">{infoToast}</span>
+                  <span className="flex-1"><strong className="font-semibold text-white mr-1">Notice:</strong>{infoToast}</span>
                 </motion.div>
               )}
 
               {successMessage && (
                 <motion.div
+                  role="status"
                   initial={{ opacity: 0, scale: 0.98 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 flex items-start gap-2.5 text-xs leading-relaxed"
+                  className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 flex items-start gap-2.5 text-xs leading-relaxed shadow-tint-profit"
                 >
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{successMessage}</span>
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                  <span><strong className="font-semibold text-emerald-200 mr-1">Confirmed:</strong>{successMessage}</span>
                 </motion.div>
               )}
 
