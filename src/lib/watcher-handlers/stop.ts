@@ -3,6 +3,7 @@ import { verifyAdminAuth } from '../auth-admin.js';
 import { stopWatcherAsAdmin } from '../admin-watcher-control.js';
 import { redactSecretsInText, sanitizeErrorMessage } from '../secret-sanitizer.js';
 import { applyStrictCorsHeaders } from '../security-http.js';
+import { recordIntentionalWatcherStop } from '../admin-monitoring.js';
 
 const getSupabase = () => {
   const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
@@ -207,6 +208,12 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
             .eq('id', w.id);
         }
       }
+
+      await recordIntentionalWatcherStop({
+        watcherId: w.id,
+        actor: authenticatedUserId,
+        supabase,
+      });
 
       console.log(`\n[WATCHER STOPPED]`);
       console.log(`Watcher ID: ${w.id}`);

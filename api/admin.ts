@@ -46,6 +46,18 @@ import {
   runHistoricalReconciliation,
   getStoredReconciliationReport
 } from '../src/lib/historical-reconciliation-engine.js';
+import {
+  drainMonitoringOutbox,
+  evaluateLightweightServiceHealth,
+  generateAdminTelegramLinkToken,
+  getAdminMonitoringSettings,
+  getMonitoringDashboardSnapshot,
+  performIncidentAdminAction,
+  recordThresholdedSignal,
+  reportMonitoringEvent,
+  sendAdminTestNotification,
+  updateAdminMonitoringSettings,
+} from '../src/lib/admin-monitoring.js';
 
 export async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -1794,6 +1806,198 @@ async function reconciliation_report_handler(req: any, res: any, supabaseArg?: a
   }
 }
 
+const MonitoringUpdateSchema = z.object({
+  enabled: z.boolean().optional(),
+  categories: z
+    .object({
+      twelve_data: z.boolean().optional(),
+      gemini: z.boolean().optional(),
+      supabase: z.boolean().optional(),
+      market_watcher: z.boolean().optional(),
+      security: z.boolean().optional(),
+      app_infra: z.boolean().optional(),
+    })
+    .optional(),
+  thresholds: z
+    .object({
+      twelveDataLowCreditsPct: z.number().min(1).max(90).optional(),
+      twelveDataMinRemainingCredits: z.number().min(1).max(5000).optional(),
+      twelveDataRespectReserve: z.boolean().optional(),
+      geminiFailureThreshold: z.number().min(1).max(50).optional(),
+      dbFailureThreshold: z.number().min(1).max(50).optional(),
+      watcherScanFailureThreshold: z.number().min(1).max(50).optional(),
+      cronFailureThreshold: z.number().min(1).max(20).optional(),
+      cronSlowThresholdMs: z.number().min(5000).max(59000).optional(),
+      securityFailureThreshold: z.number().min(2).max(100).optional(),
+      defaultCooldownMinutes: z.number().min(1).max(1440).optional(),
+      escalationCooldownMinutes: z.number().min(1).max(1440).optional(),
+    })
+    .optional(),
+  adminTelegramChatId: z.string().max(32).nullable().optional(),
+  clearDestination: z.boolean().optional(),
+});
+
+const MonitoringIncidentActionSchema = z.object({
+  incidentId: z.string().min(1).max(128),
+  action: z.enum(['ACKNOWLEDGE', 'RESOLVE']),
+  resolutionNote: z.string().max(400).optional(),
+  sendRecoveryNotification: z.boolean().optional(),
+});
+
+async function monitoring_handler(req: any, res: any, supabase: any) {
+  const adminEmail = req.user?.email || 'admin';
+  const mdStats = getMarketDataStats();
+  const mdHealth = marketDataGateway.getHealth();
+  const marketDataHealth = {
+    status: mdStats.status,
+    consecutiveFailures: mdHealth.consecutiveFailures,
+    minuteCreditsUsed: mdStats.currentMinuteUsage,
+    minuteCreditsLimit: 8,
+    dailyCreditsUsed: mdStats.dailyUsage,
+    dailyCreditsLimit: 800,
+    providerCreditsLeft: mdStats.creditsRemaining,
+  };
+
+  if (req.method === 'GET') {
+    const snapshot = await getMonitoringDashboardSnapshot(supabase, marketDataHealth);
+    return res.status(200).json({
+      success: true,
+      ...snapshot,
+    });
+  }
+
+  if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+    const parsed = MonitoringUpdateSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid monitoring configuration payload.',
+      });
+    }
+
+    const updated = await updateAdminMonitoringSettings(parsed.data, adminEmail, supabase);
+    if (!updated.success) {
+      return res.status(400).json({
+        success: false,
+        error: updated.error || 'Failed to update monitoring configuration.',
+      });
+    }
+
+    // Emit INFO audit alert when destination or global toggle was modified (never includes raw chat ID)
+    if (
+      parsed.data.adminTelegramChatId !== undefined ||
+      parsed.data.clearDestination ||
+      parsed.data.enabled !== undefined
+    ) {
+      await reportMonitoringEvent({
+        incidentKey: `security:monitoring_config_changed:${Date.now()}`,
+        category: 'security',
+        service: 'Admin Monitoring Config',
+        event: 'Admin Monitoring Configuration Updated',
+        severity: 'INFO',
+        status: `Updated by ${adminEmail} (Monitoring Enabled: ${updated.settings.enabled ? 'YES' : 'NO'}, Destination: ${updated.settings.adminTelegramChatIdMasked || 'Unset'})`,
+        impact: 'Administrative monitoring rules or destination state modified.',
+        action: 'Verify this change was performed by an authorized administrator.',
+        supabase,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      settings: updated.settings,
+    });
+  }
+
+  return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+}
+
+async function monitoring_link_token_handler(req: any, res: any, supabase: any) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+  const adminEmail = req.user?.email || 'admin';
+  const result = await generateAdminTelegramLinkToken(adminEmail, supabase);
+  if (!result.success) {
+    return res.status(500).json({ success: false, error: result.error || 'Failed to generate link token' });
+  }
+  return res.status(200).json(result);
+}
+
+async function monitoring_test_handler(req: any, res: any, supabase: any) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+  const adminEmail = req.user?.email || 'admin';
+  const result = await sendAdminTestNotification(adminEmail, supabase);
+  return res.status(result.delivered ? 200 : 400).json(result);
+}
+
+async function monitoring_incidents_action_handler(req: any, res: any, supabase: any) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+  const parsed = MonitoringIncidentActionSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ success: false, error: 'Invalid incident action request.' });
+  }
+  const adminEmail = req.user?.email || 'admin';
+  const result = await performIncidentAdminAction(
+    {
+      incidentId: parsed.data.incidentId,
+      action: parsed.data.action,
+      adminEmail,
+      resolutionNote: parsed.data.resolutionNote,
+      sendRecoveryNotification: parsed.data.sendRecoveryNotification,
+    },
+    supabase
+  );
+  if (!result.success) {
+    return res.status(400).json(result);
+  }
+  return res.status(200).json({ success: true });
+}
+
+async function monitoring_outbox_retry_handler(req: any, res: any, supabase: any) {
+  if (req.method !== 'POST') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+  const result = await drainMonitoringOutbox(supabase, {
+    includeFailed: true,
+    maxBatch: 10,
+  });
+  return res.status(200).json({
+    success: true,
+    ...result,
+  });
+}
+
+async function monitoring_health_check_handler(req: any, res: any, supabase: any) {
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+  const mdStats = getMarketDataStats();
+  const mdHealth = marketDataGateway.getHealth();
+  const services = await evaluateLightweightServiceHealth(supabase, {
+    runDbPing: true,
+    marketDataHealth: {
+      status: mdStats.status,
+      consecutiveFailures: mdHealth.consecutiveFailures,
+      minuteCreditsUsed: mdStats.currentMinuteUsage,
+      minuteCreditsLimit: 8,
+      dailyCreditsUsed: mdStats.dailyUsage,
+      dailyCreditsLimit: 800,
+      providerCreditsLeft: mdStats.creditsRemaining,
+    },
+  });
+  const outboxDrain = await drainMonitoringOutbox(supabase, { maxBatch: 5 });
+  return res.status(200).json({
+    success: true,
+    services,
+    outboxDrain,
+    checkedAt: new Date().toISOString(),
+  });
+}
+
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
   // CORS configuration
   applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
@@ -1837,6 +2041,12 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     });
 
     // Precise route matching to avoid overlap between /run and /runs
+    if (pathname.endsWith('/monitoring/link-token')) return monitoring_link_token_handler(req, res, supabase);
+    if (pathname.endsWith('/monitoring/test')) return monitoring_test_handler(req, res, supabase);
+    if (pathname.endsWith('/monitoring/incidents/action')) return monitoring_incidents_action_handler(req, res, supabase);
+    if (pathname.endsWith('/monitoring/outbox/retry')) return monitoring_outbox_retry_handler(req, res, supabase);
+    if (pathname.endsWith('/monitoring/health-check')) return monitoring_health_check_handler(req, res, supabase);
+    if (pathname.endsWith('/monitoring')) return monitoring_handler(req, res, supabase);
     if (pathname.endsWith('/reconciliation/run')) return reconciliation_run_handler(req, res, supabase);
     if (pathname.endsWith('/reconciliation/report')) return reconciliation_report_handler(req, res, supabase);
     if (pathname.endsWith('/backtest/runs')) return backtest_runs_handler(req, res);
@@ -1865,6 +2075,30 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     if (pathname.endsWith('/send-test-alert')) return send_test_alert_handler(req, res);
     return stats_handler(req, res, supabase);
   } catch (err: any) {
-    return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
+    const safeErr = sanitizeErrorMessage(err);
+    try {
+      const counter = await recordThresholdedSignal({
+        counterKey: 'app_infra:admin_http_500:5m',
+        windowSeconds: 300,
+        actor: 'admin_api',
+        supabase,
+      });
+      if (counter.count >= 3) {
+        await reportMonitoringEvent({
+          incidentKey: 'app_infra:repeated_http_500',
+          category: 'app_infra',
+          service: 'Admin Backend API',
+          event: 'Repeated Backend HTTP 500 Errors',
+          severity: counter.count >= 5 ? 'CRITICAL' : 'WARNING',
+          status: `${counter.count} unhandled HTTP 500 errors in 5m (Latest: ${safeErr})`,
+          impact: 'Administrative backend requests are encountering unhandled server errors.',
+          action: 'Inspect server logs and failing API route.',
+          supabase,
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+    return res.status(500).json({ success: false, error: safeErr });
   }
 }

@@ -14,6 +14,7 @@ import signalBacktestHandler from './api/backtest/signals.ts';
 import geminiKeysHandler from './api/gemini/keys.ts';
 import { sanitizeErrorMessage } from './src/lib/secret-sanitizer.ts';
 import { applyStrictCorsHeaders } from './src/lib/security-http.ts';
+import { reportMonitoringEvent } from './src/lib/admin-monitoring.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -86,10 +87,32 @@ async function startServer() {
   }
 
   process.on('uncaughtException', (err) => {
-    console.error('[Gaks Dev Server Uncaught Exception]:', sanitizeErrorMessage(err));
+    const safeErr = sanitizeErrorMessage(err);
+    console.error('[Gaks Dev Server Uncaught Exception]:', safeErr);
+    void reportMonitoringEvent({
+      incidentKey: 'app_infra:uncaught_exception',
+      category: 'app_infra',
+      service: 'Backend Runtime',
+      event: 'Unhandled Backend Exception',
+      severity: 'CRITICAL',
+      status: safeErr,
+      impact: 'An uncaught exception occurred in the Node.js API server.',
+      action: 'Inspect server error logs immediately.',
+    });
   });
   process.on('unhandledRejection', (reason) => {
-    console.error('[Gaks Dev Server Unhandled Rejection]:', sanitizeErrorMessage(reason));
+    const safeErr = sanitizeErrorMessage(reason);
+    console.error('[Gaks Dev Server Unhandled Rejection]:', safeErr);
+    void reportMonitoringEvent({
+      incidentKey: 'app_infra:unhandled_rejection',
+      category: 'app_infra',
+      service: 'Backend Runtime',
+      event: 'Unhandled Async Rejection',
+      severity: 'WARNING',
+      status: safeErr,
+      impact: 'An unhandled promise rejection occurred on the backend server.',
+      action: 'Inspect backend logs for failing async task.',
+    });
   });
 
   const server = app.listen(Number(port), '0.0.0.0', () => {

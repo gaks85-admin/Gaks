@@ -5,6 +5,7 @@ import {
 } from './prop-firm-adaptive-risk.js';
 import { resolveAuthoritativeAccountConfig } from './account-config-resolver.js';
 import { defaultMarketDataService } from './market-data-service.js';
+import { recordIntentionalWatcherStop } from './admin-monitoring.js';
 
 export interface AdminStopReceipt {
   watcherId: string;
@@ -272,6 +273,11 @@ export async function stopWatcherAsAdmin(params: {
     };
 
     await writeAdminWatcherAuditLog(supabase, 'ADMIN_WATCHER_STOP', receipt);
+    await recordIntentionalWatcherStop({
+      watcherId: cleanWatcherId,
+      actor: adminUserId,
+      supabase,
+    });
 
     return {
       ok: true,
@@ -525,6 +531,14 @@ export async function updateWatcherStatusAsAdmin(params: {
       adminEmail,
       at: nowIso,
     });
+
+    if (targetStatus === 'paused') {
+      await recordIntentionalWatcherStop({
+        watcherId: cleanWatcherId,
+        actor: adminUserId,
+        supabase,
+      });
+    }
 
     return {
       ok: true,

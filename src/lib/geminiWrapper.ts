@@ -3,6 +3,7 @@ import { GoogleGenAI } from '@google/genai';
 import { sendTelegramMessage } from './telegramWrapper.js';
 import { resolveUserGeminiKey, classifyAndRedactGeminiError, GeminiQuotaDetails, redactApiKeyInText } from './gemini-key-resolver.js';
 import { checkAndIncrementGeminiBudget, STRICT_MAX_GEMINI_CALLS_PER_USER_PER_DAY } from './gemini-budget-tracker.js';
+import { recordGeminiRuntimeOutcome } from './gemini-monitoring.js';
 
 export const GEMINI_API_DEADLINE_MS = 14_000;
 export const GEMINI_APPLICATION_TIMEOUT_MS = 12_000;
@@ -275,6 +276,13 @@ export async function executeBoundedGeminiCall(
 
       console.log(`[GEMINI] CALL | model=${model} | duration=${attemptDuration}ms | status=OK`);
 
+      void recordGeminiRuntimeOutcome({
+        userId: context.userId,
+        watcherId: context.watcherId,
+        model,
+        success: true,
+      });
+
       return {
         success: true,
         text: rawText,
@@ -307,6 +315,15 @@ export async function executeBoundedGeminiCall(
       if (isTimeout || err?.name === 'TimeoutError' || diagnosticStatus === 'TIMEOUT') {
         const timeoutMsg = `Gemini request timed out after ${effectiveAppTimeoutMs}ms`;
         console.log(`[GEMINI] TIMEOUT | duration=${effectiveAppTimeoutMs}ms`);
+        void recordGeminiRuntimeOutcome({
+          userId: context.userId,
+          watcherId: context.watcherId,
+          model,
+          success: false,
+          errorType: 'TIMEOUT',
+          diagnosticStatus: 'TIMEOUT',
+          cleanErrorMessage: timeoutMsg,
+        });
 
         return {
           success: false,
@@ -411,6 +428,15 @@ export async function executeBoundedGeminiCall(
           continue;
         } else {
           console.log(`[GEMINI] ERROR | status=TEMPORARY_503 | retry=1 | duration=${totalDuration}ms`);
+          void recordGeminiRuntimeOutcome({
+            userId: context.userId,
+            watcherId: context.watcherId,
+            model,
+            success: false,
+            errorType: 'TEMPORARY_ERROR',
+            diagnosticStatus: 'TEMPORARY_503',
+            cleanErrorMessage: cleanErrorMessage || 'Gemini service 503 unavailable after retry',
+          });
           return {
             success: false,
             errorType: 'TEMPORARY_ERROR',
@@ -432,6 +458,16 @@ export async function executeBoundedGeminiCall(
       const finalErrorType = (diagnosticStatus as string) === 'INVALID_KEY' ? 'INVALID_CREDENTIALS' :
                              (diagnosticStatus as string) === 'PERMISSION_ERROR' ? 'PERMISSION_ERROR' :
                              (diagnosticStatus as string) === 'INVALID_REQUEST' ? 'INVALID_REQUEST' : 'UNKNOWN_ERROR';
+
+      void recordGeminiRuntimeOutcome({
+        userId: context.userId,
+        watcherId: context.watcherId,
+        model,
+        success: false,
+        errorType: finalErrorType,
+        diagnosticStatus,
+        cleanErrorMessage,
+      });
 
       return {
         success: false,

@@ -18,6 +18,12 @@ import {
   geminiKeysRateLimiter,
   getClientIp,
 } from '../../src/lib/security-http.js';
+import {
+  getAdminMonitoringSettings,
+  recordThresholdedSignal,
+  reportDatabaseMonitoringFailure,
+  reportMonitoringEvent,
+} from '../../src/lib/admin-monitoring.js';
 
 const RECENT_VERIFIED_TTL_MS = 120_000;
 const recentVerificationCache = new Map<string, { result: GeminiVerificationResponse; expiresAt: number }>();
@@ -225,6 +231,26 @@ export async function handleGeminiKeysRequest(
     const ipRate = geminiKeysRateLimiter.check(`gemini-ip:${getClientIp(req)}`);
     if (!ipRate.allowed) {
       res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
+      const { settings } = await getAdminMonitoringSettings(deps.supabase);
+      const secCounter = await recordThresholdedSignal({
+        counterKey: 'security:gemini_credential_rate_burst',
+        windowSeconds: 300,
+        actor: getClientIp(req),
+        supabase: deps.supabase,
+      });
+      if (secCounter.count >= settings.thresholds.securityFailureThreshold) {
+        await reportMonitoringEvent({
+          incidentKey: 'security:credential_management_burst',
+          category: 'security',
+          service: 'Gemini Credential Endpoint',
+          event: 'Suspicious Credential-Management Activity',
+          severity: 'WARNING',
+          status: `${secCounter.count} rate-limited credential requests across ${secCounter.uniqueActorCount} IP(s) in 5m`,
+          impact: 'Potential credential stuffing or automated probing on /api/gemini/keys.',
+          action: 'Review IP rate limits and recent account authentication events.',
+          supabase: deps.supabase,
+        });
+      }
       return res.status(429).json({
         success: false,
         error: 'Too many requests. Please try again shortly.',
@@ -260,6 +286,26 @@ export async function handleGeminiKeysRequest(
   try {
     const { data: authData, error: authError } = await supabase.auth.getUser(bearerToken);
     if (authError || !authData?.user?.id) {
+      const { settings } = await getAdminMonitoringSettings(supabase);
+      const authFailCounter = await recordThresholdedSignal({
+        counterKey: 'security:auth_failures_endpoints',
+        windowSeconds: 300,
+        actor: getClientIp(req),
+        supabase,
+      });
+      if (authFailCounter.count >= settings.thresholds.securityFailureThreshold) {
+        await reportMonitoringEvent({
+          incidentKey: 'security:repeated_auth_failures',
+          category: 'security',
+          service: 'API Auth Guard',
+          event: 'Repeated Authentication Failures',
+          severity: authFailCounter.count >= settings.thresholds.securityFailureThreshold * 2 ? 'CRITICAL' : 'WARNING',
+          status: `${authFailCounter.count} rejected bearer tokens across ${authFailCounter.uniqueActorCount} source(s) in 5m`,
+          impact: 'Repeated invalid authentication attempts against protected user API endpoints.',
+          action: 'Check Supabase auth logs for brute-force or token replay activity.',
+          supabase,
+        });
+      }
       return res.status(401).json({
         success: false,
         error: 'Authentication failed. Please sign in again.',
@@ -278,6 +324,26 @@ export async function handleGeminiKeysRequest(
     const userRate = geminiKeysRateLimiter.check(`gemini-user:${userId}`);
     if (!userRate.allowed) {
       res.setHeader('Retry-After', String(userRate.retryAfterSeconds));
+      const { settings } = await getAdminMonitoringSettings(supabase);
+      const secCounter = await recordThresholdedSignal({
+        counterKey: 'security:gemini_credential_rate_burst',
+        windowSeconds: 300,
+        actor: userId,
+        supabase,
+      });
+      if (secCounter.count >= settings.thresholds.securityFailureThreshold) {
+        await reportMonitoringEvent({
+          incidentKey: 'security:credential_management_burst',
+          category: 'security',
+          service: 'Gemini Credential Endpoint',
+          event: 'Suspicious Credential-Management Activity',
+          severity: 'WARNING',
+          status: `${secCounter.count} credential rate-limit violations in 5m`,
+          impact: 'Abnormally high credential mutation/test frequency detected.',
+          action: 'Verify recent account activity; rate limits are holding.',
+          supabase,
+        });
+      }
       return res.status(429).json({
         success: false,
         error: 'Rate limit exceeded for Gemini credential operations. Please wait a moment.',
@@ -492,6 +558,12 @@ export async function handleGeminiKeysRequest(
 
         if (dbErr) {
           console.error('[Gemini Keys Save] DB error:', redactSecretsInText(dbErr.message || String(dbErr)));
+          void reportDatabaseMonitoringFailure({
+            operation: 'user_api_keys_upsert',
+            service: 'Supabase Database',
+            error: dbErr,
+            supabase,
+          });
           return res.status(500).json({
             success: false,
             error: 'Database error: Failed to persist API key.',

@@ -6,11 +6,12 @@ import {
   LayoutDashboard, Users, Eye, Zap, Activity, Settings as SettingsIcon, 
   Shield, Menu, X, Key, MessageSquare, Clock, Heart, Search, RefreshCw, 
   Play, Pause, Trash2, AlertTriangle, CheckCircle2, Power, Terminal, Sliders, Check, ExternalLink, Send, Plus,
-  ShieldCheck, RotateCcw, Sparkles, Crosshair, Layers, ArrowUpRight, ArrowDownRight, Info, ChevronDown, ChevronUp, ChevronRight, FileCode, CheckCircle, Target, TrendingUp, TrendingDown
+  ShieldCheck, RotateCcw, Sparkles, Crosshair, Layers, ArrowUpRight, ArrowDownRight, Info, ChevronDown, ChevronUp, ChevronRight, FileCode, CheckCircle, Target, TrendingUp, TrendingDown, Bell
 } from 'lucide-react';
 import { supabase } from '../../supabaseClient';
 import { LearningPerformanceView } from '../LearningPerformanceView';
 import { AdminUserNotificationSection } from './AdminUserNotificationSection';
+import { AdminMonitoringPanel } from './AdminMonitoringPanel';
 import { BacktestPage } from './BacktestPage';
 import { SupplyDemandChart } from '../SupplyDemandChart';
 
@@ -3941,9 +3942,9 @@ export default function AdminDashboard({
   userProfile: any, 
   session: any, 
   authLoading: boolean,
-  initialTab?: 'dashboard' | 'learning' | 'live-logs' | 'users' | 'notifications' | 'watchers' | 'signals' | 'health' | 'settings' | 'backtest' | 'zone-history'
+  initialTab?: 'dashboard' | 'learning' | 'live-logs' | 'users' | 'notifications' | 'watchers' | 'signals' | 'health' | 'monitoring' | 'settings' | 'backtest' | 'zone-history'
 }) {
-  const [activeAdminTab, setActiveAdminTab] = useState<'dashboard' | 'zone-history' | 'learning' | 'live-logs' | 'users' | 'notifications' | 'watchers' | 'signals' | 'health' | 'settings' | 'backtest'>(initialTab || 'dashboard');
+  const [activeAdminTab, setActiveAdminTab] = useState<'dashboard' | 'zone-history' | 'learning' | 'live-logs' | 'users' | 'notifications' | 'watchers' | 'signals' | 'health' | 'monitoring' | 'settings' | 'backtest'>(initialTab || 'dashboard');
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
@@ -4055,6 +4056,7 @@ export default function AdminDashboard({
     { id: 'watchers', label: 'Watchers', icon: Eye },
     { id: 'signals', label: 'Signals', icon: Zap },
     { id: 'health', label: 'System Health', icon: Activity },
+    { id: 'monitoring', label: 'Alerts & Monitoring', icon: Bell },
     { id: 'settings', label: 'Settings', icon: SettingsIcon },
   ];
 
@@ -4127,6 +4129,7 @@ export default function AdminDashboard({
         {activeAdminTab === 'watchers' && <WatchersPage fetchWithAuth={fetchWithAuth} showToast={showToast} />}
         {activeAdminTab === 'signals' && <SignalsPage fetchWithAuth={fetchWithAuth} />}
         {activeAdminTab === 'health' && <SystemHealthPage fetchWithAuth={fetchWithAuth} />}
+        {activeAdminTab === 'monitoring' && <AdminMonitoringPanel fetchWithAuth={fetchWithAuth} showToast={showToast} />}
         {activeAdminTab === 'settings' && <SettingsPage fetchWithAuth={fetchWithAuth} showToast={showToast} />}
       </div>
 

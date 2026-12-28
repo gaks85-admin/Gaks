@@ -1,6 +1,12 @@
 import { Candle } from "./strategy-engine.js";
 import { getMarketSchedule } from "./market-hours.js";
 import { redactSecretsInText, sanitizeErrorMessage } from "./secret-sanitizer.js";
+import {
+  getAdminMonitoringSettings,
+  reportMonitoringEvent,
+  resolveMonitoringEvent,
+  updateServiceHealthSnapshot,
+} from "./admin-monitoring.js";
 
 export interface MarketDataRequest {
   symbol: string;
@@ -237,6 +243,26 @@ export class MarketDataGateway {
     return { ...this.healthState };
   }
 
+  // In-flight monitoring promises for non-blocking execution & deterministic test flushing
+  private pendingMonitoring = new Set<Promise<void>>();
+
+  public async flushMonitoring(): Promise<void> {
+    if (this.pendingMonitoring.size === 0) return;
+    await Promise.allSettled(Array.from(this.pendingMonitoring));
+  }
+
+  private enqueueMonitoringTask(task: () => Promise<void>): void {
+    const p = Promise.resolve()
+      .then(task)
+      .catch(() => {
+        // Non-fatal: monitoring must never interrupt market data execution
+      })
+      .finally(() => {
+        this.pendingMonitoring.delete(p);
+      });
+    this.pendingMonitoring.add(p);
+  }
+
   public resetHealth(): void {
     this.healthState.status = 'HEALTHY';
     this.healthState.cooldownUntil = null;
@@ -305,13 +331,71 @@ export class MarketDataGateway {
       const parsedLeft = parseInt(left, 10);
       if (!isNaN(parsedLeft)) {
         this.healthState.creditsRemaining = parsedLeft;
-        
+
         // If credits left is approaching safety reserve, adjust status to LIMITED
         if (parsedLeft <= MARKET_DATA_PROVIDER_LIMITS.safetyReserve) {
           console.warn(`[MARKET DATA QUOTA] API credits remaining (${parsedLeft}) <= safety reserve (${MARKET_DATA_PROVIDER_LIMITS.safetyReserve}). Setting status to LIMITED.`);
           this.healthState.status = 'LIMITED';
           this.healthState.cooldownUntil = Math.max(this.healthState.cooldownUntil || 0, Date.now() + 60000);
         }
+
+        const localMinute = this.minuteRequestCount;
+        const localDaily = this.dailyRequestCount;
+        this.enqueueMonitoringTask(async () => {
+          const { settings } = await getAdminMonitoringSettings();
+          const reserveThreshold = settings.thresholds.twelveDataRespectReserve
+            ? MARKET_DATA_PROVIDER_LIMITS.safetyReserve
+            : 0;
+          const warnThreshold = Math.max(
+            reserveThreshold,
+            settings.thresholds.twelveDataMinRemainingCredits
+          );
+
+          if (parsedLeft <= 0) {
+            await reportMonitoringEvent({
+              incidentKey: 'twelve_data:quota_exhausted',
+              category: 'twelve_data',
+              service: 'Twelve Data',
+              event: 'Twelve Data API Quota Exhausted',
+              severity: 'CRITICAL',
+              status: `Remaining provider credits reached 0 (Local counter: ${localMinute}/${MARKET_DATA_PROVIDER_LIMITS.minuteCredits}/min, ${localDaily}/${MARKET_DATA_PROVIDER_LIMITS.dailyCredits}/day)`,
+              impact: 'Market scans requiring fresh Twelve Data calls are blocked until quota resets.',
+              action: 'Wait for quota reset window or verify Twelve Data plan limits.',
+              metadata: { providerCreditsLeft: parsedLeft, reserveThreshold },
+            });
+          } else if (parsedLeft <= reserveThreshold || parsedLeft <= warnThreshold) {
+            await reportMonitoringEvent({
+              incidentKey: 'twelve_data:low_quota',
+              category: 'twelve_data',
+              service: 'Twelve Data',
+              event: parsedLeft <= reserveThreshold
+                ? 'Twelve Data Credits Reached Reserve Threshold'
+                : 'Twelve Data API Quota Running Low',
+              severity: parsedLeft <= reserveThreshold ? 'WARNING' : 'INFO',
+              status: `Provider reported ${parsedLeft} credit(s) remaining (Reserve: ${MARKET_DATA_PROVIDER_LIMITS.safetyReserve}, Threshold: ${warnThreshold})`,
+              impact: 'Approaching quota limit; non-essential scans may be throttled.',
+              action: 'Monitor Twelve Data consumption or upgrade plan if scans are skipped.',
+              metadata: { providerCreditsLeft: parsedLeft, warnThreshold, reserveThreshold },
+            });
+          } else {
+            await Promise.all([
+              resolveMonitoringEvent({
+                incidentKey: 'twelve_data:low_quota',
+                category: 'twelve_data',
+                service: 'Twelve Data',
+                event: 'Twelve Data Quota Healthy',
+                status: `Provider reported ${parsedLeft} credit(s) remaining`,
+              }),
+              resolveMonitoringEvent({
+                incidentKey: 'twelve_data:quota_exhausted',
+                category: 'twelve_data',
+                service: 'Twelve Data',
+                event: 'Twelve Data Quota Restored',
+                status: `Provider reported ${parsedLeft} credit(s) available`,
+              }),
+            ]);
+          }
+        });
       }
     }
   }
@@ -387,6 +471,59 @@ export class MarketDataGateway {
     this.healthState.currentMinuteUsage = this.minuteRequestCount;
     this.healthState.dailyUsage = this.dailyRequestCount;
     this.inspectQuotaHeaders(headers);
+
+    const creditsLeftSnapshot = this.healthState.creditsRemaining;
+    const localMinute = this.minuteRequestCount;
+    const localDaily = this.dailyRequestCount;
+
+    this.enqueueMonitoringTask(async () => {
+      await updateServiceHealthSnapshot({
+        serviceKey: 'twelve_data',
+        serviceName: 'Twelve Data Market API',
+        status: 'HEALTHY',
+        lastSuccessAt: new Date().toISOString(),
+        lastError: null,
+        metrics: {
+          minuteCreditsUsed: localMinute,
+          minuteCreditsLimit: MARKET_DATA_PROVIDER_LIMITS.minuteCredits,
+          dailyCreditsUsed: localDaily,
+          dailyCreditsLimit: MARKET_DATA_PROVIDER_LIMITS.dailyCredits,
+          providerCreditsLeft: creditsLeftSnapshot,
+        },
+      });
+
+      const statusMsg = `Twelve Data requests succeeding normally (Provider credits left: ${creditsLeftSnapshot ?? 'N/A'}, Local usage: ${localMinute}/${MARKET_DATA_PROVIDER_LIMITS.minuteCredits}/min)`;
+      await Promise.all([
+        resolveMonitoringEvent({
+          incidentKey: 'twelve_data:http_429',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Rate Limit Cleared',
+          status: statusMsg,
+        }),
+        resolveMonitoringEvent({
+          incidentKey: 'twelve_data:unavailable',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Connectivity Restored',
+          status: statusMsg,
+        }),
+        resolveMonitoringEvent({
+          incidentKey: 'twelve_data:auth_failed',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Authentication Restored',
+          status: statusMsg,
+        }),
+        resolveMonitoringEvent({
+          incidentKey: 'twelve_data:repeated_failures',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Market Data Restored',
+          status: statusMsg,
+        }),
+      ]);
+    });
   }
 
   /**
@@ -406,18 +543,110 @@ export class MarketDataGateway {
       this.inspectQuotaHeaders(headers);
     }
 
-    if (status === 429 || errorMessage.includes('429') || errorMessage.includes('limit') || errorMessage.includes('RATE_LIMITED') || errorMessage.includes('credits')) {
+    const consecutive = this.healthState.consecutiveFailures;
+    const providerCreditsLeft = this.healthState.creditsRemaining;
+    const localMinute = this.minuteRequestCount;
+    const localDaily = this.dailyRequestCount;
+    const safeMsg = sanitizeErrorMessage(errorMessage, 'Market data request failed');
+    const isRateLimit =
+      status === 429 ||
+      errorMessage.includes('429') ||
+      errorMessage.toLowerCase().includes('limit') ||
+      errorMessage.includes('RATE_LIMITED') ||
+      errorMessage.toLowerCase().includes('credits');
+    const isAuthFailure =
+      status === 401 ||
+      status === 403 ||
+      errorMessage.toLowerCase().includes('apikey') ||
+      errorMessage.toLowerCase().includes('api key');
+    const isServerUnavailable = Boolean(status && status >= 500);
+
+    if (isRateLimit) {
       this.healthState.status = 'QUOTA_EXHAUSTED';
       this.healthState.lastQuotaError = Date.now();
       this.healthState.cooldownUntil = Date.now() + 60000; // 60s cooldown until next minute window
       console.warn(`[MARKET DATA QUOTA EXHAUSTED] HTTP 429 detected. Cooldown set to 60s. Credits Used: ${this.healthState.creditsUsed ?? 'N/A'}, Credits Left: ${this.healthState.creditsRemaining ?? 'N/A'}`);
-    } else if (status === 401 || status === 403 || errorMessage.includes('apikey') || errorMessage.includes('API key')) {
+    } else if (isAuthFailure) {
       this.healthState.status = 'INVALID_CREDENTIAL';
-    } else if (status && status >= 500) {
+    } else if (isServerUnavailable) {
       this.healthState.status = 'UNAVAILABLE';
     } else {
       this.healthState.status = 'LIMITED';
     }
+
+    this.enqueueMonitoringTask(async () => {
+      await updateServiceHealthSnapshot({
+        serviceKey: 'twelve_data',
+        serviceName: 'Twelve Data Market API',
+        status: isAuthFailure || isServerUnavailable || isRateLimit ? 'UNAVAILABLE' : 'DEGRADED',
+        lastFailureAt: new Date().toISOString(),
+        lastError: safeMsg,
+        metrics: {
+          consecutiveFailures: consecutive,
+          lastHttpStatus: status,
+          minuteCreditsUsed: localMinute,
+          minuteCreditsLimit: MARKET_DATA_PROVIDER_LIMITS.minuteCredits,
+          dailyCreditsUsed: localDaily,
+          dailyCreditsLimit: MARKET_DATA_PROVIDER_LIMITS.dailyCredits,
+          providerCreditsLeft,
+        },
+      });
+
+      const quotaDisplay =
+        providerCreditsLeft !== null
+          ? `Provider credits left: ${providerCreditsLeft}`
+          : `Provider credits left: N/A (Local usage: ${localMinute}/${MARKET_DATA_PROVIDER_LIMITS.minuteCredits}/min, ${localDaily}/${MARKET_DATA_PROVIDER_LIMITS.dailyCredits}/day)`;
+
+      if (isAuthFailure) {
+        await reportMonitoringEvent({
+          incidentKey: 'twelve_data:auth_failed',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Authentication Failed',
+          severity: 'CRITICAL',
+          status: `HTTP ${status ?? 401} — ${safeMsg}`,
+          impact: 'All live market data quotes and historical candles are failing.',
+          action: 'Check TWELVE_DATA_API_KEY in Vercel environment variables.',
+          metadata: { httpStatus: status, providerCreditsLeft },
+        });
+      } else if (isRateLimit) {
+        await reportMonitoringEvent({
+          incidentKey: 'twelve_data:http_429',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Quota Exhausted / HTTP 429',
+          severity: consecutive >= 2 || providerCreditsLeft === 0 ? 'CRITICAL' : 'WARNING',
+          status: `HTTP ${status ?? 429} rate limit — ${quotaDisplay}`,
+          impact: 'Fresh market data fetches paused in 60s cooldown; cached candles used when valid.',
+          action: 'Wait for quota reset or check Twelve Data plan / polling load.',
+          metadata: { httpStatus: status, consecutive, providerCreditsLeft, localMinute, localDaily },
+        });
+      } else if (isServerUnavailable) {
+        await reportMonitoringEvent({
+          incidentKey: 'twelve_data:unavailable',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Twelve Data Service Unavailable',
+          severity: consecutive >= 3 ? 'CRITICAL' : 'WARNING',
+          status: `HTTP ${status} upstream failure (${consecutive} consecutive failure(s)) — ${quotaDisplay}`,
+          impact: 'Watcher market scans cannot fetch fresh prices or candles from Twelve Data.',
+          action: 'Monitor Twelve Data provider status; scans will auto-resume when upstream recovers.',
+          metadata: { httpStatus: status, consecutive },
+        });
+      } else if (consecutive >= 3) {
+        await reportMonitoringEvent({
+          incidentKey: 'twelve_data:repeated_failures',
+          category: 'twelve_data',
+          service: 'Twelve Data',
+          event: 'Repeated Market Data Request Failures',
+          severity: consecutive >= 5 ? 'CRITICAL' : 'WARNING',
+          status: `${consecutive} consecutive failures (${safeMsg}) — ${quotaDisplay}`,
+          impact: 'Live market scans are experiencing repeated transport or data failures.',
+          action: 'Inspect network connectivity and Twelve Data response errors.',
+          metadata: { httpStatus: status, consecutive },
+        });
+      }
+    });
   }
 
   /**

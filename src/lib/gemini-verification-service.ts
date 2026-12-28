@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import { redactSecretsInText } from './secret-sanitizer.js';
+import { recordGeminiVerificationOutcome } from './gemini-monitoring.js';
 
 export const GEMINI_KEY_VERIFICATION_MODEL = 'gemini-helium';
 export const DEFAULT_VERIFICATION_TIMEOUT_MS = 8_000;
@@ -179,6 +180,24 @@ export function classifyVerificationError(err: any, isLocalTimeout: boolean = fa
       message: GEMINI_VERIFICATION_MESSAGES.INVALID_KEY,
       retryable: false,
       isTemporaryOutage: false,
+      diagnosticDetail: cleanMsg,
+    };
+  }
+
+  // 404 Not Found / Invalid Model or Endpoint
+  if (
+    httpStatus === 404 ||
+    rpcUpper === 'NOT_FOUND' ||
+    (lower.includes('model') && lower.includes('not found')) ||
+    lower.includes('is not found for api version')
+  ) {
+    return {
+      httpStatus: 404,
+      status: 'temporary_error',
+      code: 'INVALID_MODEL_OR_ENDPOINT',
+      message: GEMINI_VERIFICATION_MESSAGES.TEMPORARY_OUTAGE,
+      retryable: false,
+      isTemporaryOutage: true,
       diagnosticDetail: cleanMsg,
     };
   }
@@ -522,6 +541,14 @@ export async function verifyGeminiCredential(
           `[Gemini Key Verification] user=${context.userId || 'anon'} type=${credentialType} masked=${maskGeminiApiKey(trimmedKey)} model=${model} status=200 attempts=${attempts} durationMs=${durationMs}`
         );
 
+        await recordGeminiVerificationOutcome({
+          userId: context.userId,
+          model,
+          success: true,
+          httpStatus: 200,
+          code: 'VERIFIED',
+        });
+
         return {
           success: true,
           provider: 'gemini',
@@ -564,6 +591,15 @@ export async function verifyGeminiCredential(
         console.warn(
           `[Gemini Key Verification] Failed user=${context.userId || 'anon'} type=${credentialType} masked=${maskGeminiApiKey(trimmedKey)} model=${model} httpStatus=${classified.httpStatus} code=${classified.code} attempts=${attempts} durationMs=${durationMs}`
         );
+
+        await recordGeminiVerificationOutcome({
+          userId: context.userId,
+          model,
+          success: false,
+          httpStatus: classified.httpStatus,
+          code: classified.code,
+          errorMessage: classified.diagnosticDetail || classified.message,
+        });
 
         return {
           success: false,

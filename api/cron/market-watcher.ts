@@ -90,6 +90,19 @@ import {
 } from '../../src/lib/daily-loss-guard.js';
 import { parseZoneBoundaryModeFromPrefs } from '../../src/lib/zone-settings.js';
 import { recordFutureSignalGenerated, recordFutureTradeOutcomeEvent } from '../../src/lib/future-signal-tracker.js';
+import {
+  drainMonitoringOutbox,
+  getAdminMonitoringSettings,
+  recordThresholdedSignal,
+  reportDatabaseMonitoringFailure,
+  reportMonitoringEvent,
+  resolveDatabaseMonitoringRecovery,
+} from '../../src/lib/admin-monitoring.js';
+import {
+  evaluateZeroActiveWatchers,
+  recordActiveWatchersObserved,
+  recordCronExecutionOutcome,
+} from '../../src/lib/watcher-monitoring.js';
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: ExecutionMode | null = null;
@@ -683,6 +696,26 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     if (!isTokenValid) {
       console.warn("[CRON SECURITY REJECTED] [Stage 2] Invalid or mismatched authentication token provided.");
+      const { settings } = await getAdminMonitoringSettings(supabaseOverride);
+      const secCounter = await recordThresholdedSignal({
+        counterKey: 'security:cron_auth_failures:5m',
+        windowSeconds: 300,
+        actor: String(req?.headers?.['x-forwarded-for'] || 'unknown'),
+        supabase: supabaseOverride,
+      });
+      if (secCounter.count >= settings.thresholds.securityFailureThreshold) {
+        await reportMonitoringEvent({
+          incidentKey: 'security:cron_unauthorized',
+          category: 'security',
+          service: 'Market Watcher Cron Auth',
+          event: 'Repeated Unauthorized Cron Requests',
+          severity: 'WARNING',
+          status: `${secCounter.count} rejected CRON_SECRET authentication attempts in 5m`,
+          impact: 'Unauthorized callers attempted to trigger scheduled watcher execution.',
+          action: 'Check CRON_SECRET configuration and request origins.',
+          supabase: supabaseOverride,
+        });
+      }
       return res.status(401).json({
         success: false,
         stage: "CRON_AUTHENTICATION",
@@ -798,11 +831,24 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       dbConnected = !pingError;
       if (pingError) {
         console.warn("[CRON STAGE 4 WARNING] Supabase database ping failed:", sanitizeErrorMessage(pingError.message));
+        await reportDatabaseMonitoringFailure({
+          operation: 'cron_stage4_ping',
+          service: 'Supabase Database',
+          error: pingError,
+          supabase,
+        });
       } else {
         console.log("[CRON STAGE 4 PASSED] Database connection established successfully.");
+        await resolveDatabaseMonitoringRecovery('cron_stage4_ping', supabase);
       }
     } catch (pingEx: any) {
       console.warn("[CRON STAGE 4 EXCEPTION] Database connection exception:", sanitizeErrorMessage(pingEx?.message || pingEx));
+      await reportDatabaseMonitoringFailure({
+        operation: 'cron_stage4_ping',
+        service: 'Supabase Database',
+        error: pingEx,
+        supabase,
+      });
     }
 
     // [Stage 5] Active Watchers Discovered Globally (With resilient query fallbacks and zero-empty distinction)
@@ -813,7 +859,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         .select("*")
         .eq("status", "active")
         .order('last_scan_at', { ascending: true, nullsFirst: true });
-        
+
       if (fetchError) {
         console.warn("[CRON STAGE 5 WARN] Watcher ordered query failed, trying fallback select without order (status active):", sanitizeErrorMessage(fetchError.message));
         const fallbackRes = await supabase
@@ -824,6 +870,12 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         if (fallbackRes.error) {
           const sanitizedErrCode = sanitizeErrorMessage(fetchError.code || fetchError.message || fallbackRes.error.code || 'DATABASE_SCHEMA_UNAVAILABLE');
           console.error(`[CRON STAGE 5 ERROR] DATABASE_SCHEMA_UNAVAILABLE | code=${sanitizedErrCode} | details=${sanitizeErrorMessage(fallbackRes.error.message)}`);
+          await reportDatabaseMonitoringFailure({
+            operation: 'cron_watcher_discovery',
+            service: 'Supabase Database',
+            error: fallbackRes.error,
+            supabase,
+          });
           return res.status(500).json({
             success: false,
             stage: "WATCHER_DISCOVERY",
@@ -839,6 +891,12 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     } catch (dbEx: any) {
       const sanitizedErrCode = sanitizeErrorMessage(dbEx?.code || dbEx?.message || 'DATABASE_SCHEMA_UNAVAILABLE');
       console.error(`[CRON STAGE 5 EXCEPTION] WATCHER_DISCOVERY | error=${sanitizedErrCode}`);
+      await reportDatabaseMonitoringFailure({
+        operation: 'cron_watcher_discovery',
+        service: 'Supabase Database',
+        error: dbEx,
+        supabase,
+      });
       return res.status(500).json({
         success: false,
         stage: "WATCHER_DISCOVERY",
@@ -850,7 +908,11 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     console.log(`[CRON STAGE 5] Active Watchers Discovered | count=${watchers.length}`);
     cronTimer.setDiscoveredCount(watchers.length);
-    
+
+    if (watchers.length > 0) {
+      await recordActiveWatchersObserved({ count: watchers.length, supabase });
+    }
+
     if (watchers.length === 0) {
       let dbDiagnostics: any = { totalWatchers: 0, statusBreakdown: {} };
       try {
@@ -867,6 +929,19 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       } catch {
         // non-fatal diagnostic query
       }
+
+      await evaluateZeroActiveWatchers({
+        totalWatchers: dbDiagnostics.totalWatchers,
+        statusBreakdown: dbDiagnostics.statusBreakdown,
+        supabase,
+      });
+      await recordCronExecutionOutcome({
+        supabase,
+        durationMs: Date.now() - startTime,
+        watchersDiscovered: 0,
+        watchersProcessed: 0,
+      });
+      await drainMonitoringOutbox(supabase, { maxBatch: 5 });
 
       console.log(`[CRON STAGE 8] SUCCESS_NO_ACTIVE_WATCHERS | duration=${Date.now() - startTime}ms | dbDiagnostics=`, dbDiagnostics);
       cronTimer.printSummary();
@@ -6322,6 +6397,22 @@ Source: ${brokerQuote.source}`);
       }
     }
 
+    await recordCronExecutionOutcome({
+      supabase,
+      durationMs: totalTime,
+      earlyExit,
+      earlyExitReason,
+      watchersDiscovered: watchersDiscoveredCount,
+      watchersProcessed: watchersProcessedCount,
+      watchersSkippedByDeadline: watchersSkippedByDeadlineCount,
+      watchersSkippedDueToRateLimit: watchersSkippedDueToRateLimitCount,
+      watchersFailedCount: watchersFailedCount + errors.length,
+    });
+
+    if (hasProcessingTimeRemaining()) {
+      await drainMonitoringOutbox(supabase, { maxBatch: 5 });
+    }
+
     // Cleanup execution logs older than 14 days so one high-frequency user never evicts another user's recent logs
     if (hasProcessingTimeRemaining()) {
       try {
@@ -6423,6 +6514,15 @@ Source: ${brokerQuote.source}`);
   } catch (err: any) {
     const safeMsg = sanitizeErrorMessage(err);
     console.error("[CRON FATAL]", safeMsg);
+    try {
+      await recordCronExecutionOutcome({
+        supabase: supabaseOverride,
+        durationMs: 0,
+        fatalError: err,
+      });
+    } catch {
+      // non-fatal
+    }
     return res.status(500).json({ 
       success: false, 
       error: safeMsg

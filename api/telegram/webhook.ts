@@ -8,6 +8,12 @@ import {
   getClientIp,
   telegramWebhookRateLimiter,
 } from '../../src/lib/security-http.js';
+import {
+  completeAdminTelegramLinkFromWebhook,
+  getAdminMonitoringSettings,
+  recordThresholdedSignal,
+  reportMonitoringEvent,
+} from '../../src/lib/admin-monitoring.js';
 
 export interface TelegramWebhookDeps {
   supabase?: any;
@@ -138,6 +144,26 @@ export async function handleTelegramWebhook(
         ''
     ).trim();
     if (!constantTimeEqual(headerSecret, configuredSecret)) {
+      const { settings } = await getAdminMonitoringSettings(deps.supabase);
+      const secCounter = await recordThresholdedSignal({
+        counterKey: 'security:telegram_webhook_secret_failures:5m',
+        windowSeconds: 300,
+        actor: clientIp,
+        supabase: deps.supabase,
+      });
+      if (secCounter.count >= settings.thresholds.securityFailureThreshold) {
+        await reportMonitoringEvent({
+          incidentKey: 'security:webhook_secret_failures',
+          category: 'security',
+          service: 'Telegram Webhook Auth',
+          event: 'Repeated Invalid Telegram Webhook Secret Requests',
+          severity: 'WARNING',
+          status: `${secCounter.count} rejected webhook requests across ${secCounter.uniqueActorCount} IP(s) in 5m`,
+          impact: 'Unauthorized requests attempted to invoke /api/telegram/webhook.',
+          action: 'Verify TELEGRAM_WEBHOOK_SECRET and Telegram webhook registration.',
+          supabase: deps.supabase,
+        });
+      }
       return res.status(401).json({ success: false, error: 'Unauthorized webhook request.' });
     }
   }
@@ -191,6 +217,37 @@ export async function handleTelegramWebhook(
           '❌ *Verification Failed*\n\nThe connection token is invalid or has expired. Please return to the Gaks AI Dashboard, regenerate your link, and try again.'
         );
         return res.status(200).json({ success: true, reason: 'Invalid token' });
+      }
+
+      // Isolated Admin Monitoring Destination Linking (/start admin_<token>)
+      if (token.startsWith('admin_')) {
+        const adminLink = await completeAdminTelegramLinkFromWebhook(
+          {
+            token,
+            chatId: chatIdStr,
+            telegramUsername,
+            nowIso,
+          },
+          supabase
+        );
+
+        if (!adminLink.ok) {
+          await notify(
+            chatId,
+            '❌ *Admin Link Verification Failed*\n\nThis one-time admin monitoring link is invalid or expired. Please generate a new link from the Gaks AI Admin Monitoring panel.'
+          );
+          return res.status(200).json({ success: false, reason: adminLink.reason || 'Invalid admin link token' });
+        }
+
+        await notify(
+          chatId,
+          '🛡️ *Gaks AI Admin Monitoring Connected*\n\nThis private Telegram chat is now linked as the dedicated Gaks AI platform alert destination. Infrastructure, API quota, Market Watcher, and security alerts will be delivered here.'
+        );
+        return res.status(200).json({
+          success: true,
+          adminLinked: true,
+          maskedChatId: adminLink.maskedChatId || null,
+        });
       }
 
       console.log(`[Telegram Webhook Vercel] Looking up token prefix: ${maskTokenPrefix(token)} for Chat ID: ${chatIdStr}`);
