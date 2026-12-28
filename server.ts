@@ -8,6 +8,7 @@ import watcherHandler from './api/watcher.ts';
 import liveRatesHandler from './api/live-rates.ts';
 import performanceSnapshotHandler from './api/performance/snapshot.ts';
 import strategySummaryHandler from './api/strategy/summary.ts';
+import telegramConnectionHandler from './api/telegram/connection.ts';
 import telegramDisconnectHandler from './api/telegram/disconnect.ts';
 import telegramWebhookHandler from './api/telegram/webhook.ts';
 import signalBacktestHandler from './api/backtest/signals.ts';
@@ -65,6 +66,9 @@ async function startServer() {
   });
   app.all('/api/performance/snapshot*', (req, res) => performanceSnapshotHandler(req as any, res as any));
   app.all('/api/strategy/summary*', (req, res) => strategySummaryHandler(req as any, res as any));
+  app.all('/api/telegram/connect*', (req, res) => telegramConnectionHandler(req as any, res as any));
+  app.all('/api/telegram/status*', (req, res) => telegramConnectionHandler(req as any, res as any));
+  app.all('/api/telegram/connection*', (req, res) => telegramConnectionHandler(req as any, res as any));
   app.all('/api/telegram/disconnect*', (req, res) => telegramDisconnectHandler(req as any, res as any));
   app.all('/api/telegram/webhook*', (req, res) => telegramWebhookHandler(req as any, res as any));
   app.all('/api/telegram-webhook*', (req, res) => telegramWebhookHandler(req as any, res as any));

@@ -21,6 +21,14 @@
       "destination": "/api/watcher"
     },
     {
+      "source": "/api/telegram/connect",
+      "destination": "/api/telegram/connection"
+    },
+    {
+      "source": "/api/telegram/status",
+      "destination": "/api/telegram/connection"
+    },
+    {
       "source": "/api/telegram-webhook",
       "destination": "/api/telegram/webhook"
     },

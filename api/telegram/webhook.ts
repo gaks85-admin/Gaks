@@ -14,6 +14,13 @@ import {
   recordThresholdedSignal,
   reportMonitoringEvent,
 } from '../../src/lib/admin-monitoring.js';
+import {
+  isMissingSchemaObjectError,
+  recordTelegramDiagnostic,
+} from '../../src/lib/telegram-diagnostics.js';
+import { sendTelegramMessageWithResult } from '../../src/lib/telegramWrapper.js';
+
+const TELEGRAM_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 minutes
 
 export interface TelegramWebhookDeps {
   supabase?: any;
@@ -49,35 +56,36 @@ const getSupabase = () => {
  * Sends a Markdown message back to the user via Telegram Bot API
  */
 async function sendTelegramMessage(chatId: string | number, text: string) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  if (!token) {
-    console.warn('TELEGRAM_BOT_TOKEN is not defined in environment variables.');
-    return;
+  const result = await sendTelegramMessageWithResult(chatId, text, {
+    parseMode: 'Markdown',
+    maxAttempts: 2,
+  });
+  if (!result.ok) {
+    console.error(
+      `[Telegram Webhook] sendMessage failed (${result.errorCode || 'ERROR'}): ${redactSecretsInText(result.errorDescription || '')}`
+    );
   }
+}
 
-  const url = `https://api.telegram.org/bot${token}/sendMessage`;
-  try {
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: text,
-        parse_mode: 'Markdown',
-      }),
-    });
+function isTokenExpired(connection: any, nowIso: string): boolean {
+  const nowMs = new Date(nowIso).getTime();
+  if (!Number.isFinite(nowMs)) return false;
 
-    if (!response.ok) {
-      console.error(
-        `Telegram sendMessage failed with status ${response.status}:`,
-        redactSecretsInText(await response.text())
-      );
+  if (connection?.token_expires_at) {
+    const expMs = new Date(connection.token_expires_at).getTime();
+    if (Number.isFinite(expMs)) {
+      return nowMs > expMs;
     }
-  } catch (err) {
-    console.error('Error sending Telegram message:', sanitizeErrorMessage(err));
   }
+
+  if (connection?.updated_at) {
+    const updatedMs = new Date(connection.updated_at).getTime();
+    if (Number.isFinite(updatedMs)) {
+      return nowMs - updatedMs > TELEGRAM_TOKEN_TTL_MS;
+    }
+  }
+
+  return false;
 }
 
 function isMissingColumnError(error: any): boolean {
@@ -203,7 +211,24 @@ export async function handleTelegramWebhook(
       const parts = text.split(/\s+/);
       const token = parts[1]?.trim();
 
+      await recordTelegramDiagnostic({
+        eventType: 'START_RECEIVED',
+        chatId: chatIdStr,
+        token: token || null,
+        status: 'INFO',
+        reason: token ? (token.startsWith('admin_') ? 'ADMIN_LINK_START' : 'USER_LINK_START') : 'MISSING_TOKEN',
+        metadata: { hasUsername: Boolean(telegramUsername) },
+        supabase,
+      });
+
       if (!token) {
+        await recordTelegramDiagnostic({
+          eventType: 'CONNECTION_REJECTED',
+          chatId: chatIdStr,
+          status: 'WARNING',
+          reason: 'MISSING_TOKEN',
+          supabase,
+        });
         await notify(
           chatId,
           '❌ *Gaks AI Verification Required*\n\nPlease use the *Connect Telegram* button from your Gaks AI Settings dashboard to link this account.'
@@ -212,6 +237,14 @@ export async function handleTelegramWebhook(
       }
 
       if (!/^[a-zA-Z0-9_-]{12,128}$/.test(token)) {
+        await recordTelegramDiagnostic({
+          eventType: 'CONNECTION_REJECTED',
+          chatId: chatIdStr,
+          token,
+          status: 'WARNING',
+          reason: 'MALFORMED_TOKEN',
+          supabase,
+        });
         await notify(
           chatId,
           '❌ *Verification Failed*\n\nThe connection token is invalid or has expired. Please return to the Gaks AI Dashboard, regenerate your link, and try again.'
@@ -261,6 +294,14 @@ export async function handleTelegramWebhook(
 
         if (selectError || !connection) {
           console.error(`[Telegram Webhook Vercel] Connection token invalid or lookup failed:`, selectError ? sanitizeErrorMessage(selectError) : 'NOT_FOUND');
+          await recordTelegramDiagnostic({
+            eventType: 'CONNECTION_REJECTED',
+            chatId: chatIdStr,
+            token,
+            status: 'WARNING',
+            reason: selectError ? 'DB_LOOKUP_ERROR' : 'TOKEN_NOT_FOUND',
+            supabase,
+          });
           await notify(
             chatId,
             "❌ *Verification Failed*\n\nThe connection token is invalid or has expired. Please return to the Gaks AI Dashboard, regenerate your link, and try again."
@@ -279,6 +320,15 @@ export async function handleTelegramWebhook(
 
         // Guard against silently overwriting an already-connected Telegram account
         if (connection.connected && connection.telegram_chat_id && String(connection.telegram_chat_id) !== chatIdStr) {
+          await recordTelegramDiagnostic({
+            eventType: 'CONNECTION_REJECTED',
+            userId: connection.user_id,
+            chatId: chatIdStr,
+            token,
+            status: 'WARNING',
+            reason: 'ACCOUNT_ALREADY_CONNECTED_OTHER_CHAT',
+            supabase,
+          });
           await notify(
             chatId,
             "⚠️ *Account Already Connected*\n\nThis Gaks AI account is already linked to a different Telegram account. Please disconnect the existing Telegram account in Gaks AI first before connecting a new one."
@@ -289,8 +339,85 @@ export async function handleTelegramWebhook(
           });
         }
 
+        // Enforce short-lived single-use expiry for pending (unconnected) tokens
+        if (connection.token_consumed_at) {
+          await recordTelegramDiagnostic({
+            eventType: 'CONNECTION_REJECTED',
+            userId: connection.user_id,
+            chatId: chatIdStr,
+            token,
+            status: 'WARNING',
+            reason: 'TOKEN_ALREADY_CONSUMED',
+            supabase,
+          });
+          await notify(
+            chatId,
+            "❌ *Verification Link Already Used*\n\nThis connection link has already been used. Please return to Gaks AI Settings and generate a new link."
+          );
+          return res.status(200).json({ success: false, reason: "Token already used" });
+        }
+
+        if (isTokenExpired(connection, nowIso)) {
+          await recordTelegramDiagnostic({
+            eventType: 'CONNECTION_REJECTED',
+            userId: connection.user_id,
+            chatId: chatIdStr,
+            token,
+            status: 'WARNING',
+            reason: 'TOKEN_EXPIRED',
+            supabase,
+          });
+          await notify(
+            chatId,
+            "⏳ *Verification Link Expired*\n\nThis connection link has expired. Please return to Gaks AI Settings, tap *Connect Telegram* to generate a fresh link, and press Start again."
+          );
+          return res.status(200).json({ success: false, reason: "Expired token" });
+        }
+
+        // Prevent a single Telegram account from being actively linked to two different Gaks AI users
+        const { data: existingChatOwners, error: chatCheckErr } = await supabase
+          .from('telegram_connections')
+          .select('user_id, connected')
+          .eq('telegram_chat_id', chatIdStr)
+          .eq('connected', true);
+
+        if (!chatCheckErr && Array.isArray(existingChatOwners)) {
+          const conflictingOwner = existingChatOwners.find(
+            (row: any) => row.connected && String(row.user_id) !== String(connection.user_id)
+          );
+          if (conflictingOwner) {
+            await recordTelegramDiagnostic({
+              eventType: 'CONNECTION_REJECTED',
+              userId: connection.user_id,
+              chatId: chatIdStr,
+              token,
+              status: 'WARNING',
+              reason: 'CHAT_ID_ALREADY_LINKED_OTHER_USER',
+              supabase,
+            });
+            await notify(
+              chatId,
+              "⚠️ *Telegram Account Already Linked*\n\nThis Telegram account is already connected to a different Gaks AI user. Please disconnect it from that account first before linking it here."
+            );
+            return res.status(200).json({
+              success: false,
+              reason: "Telegram account already linked to another user"
+            });
+          }
+        }
+
+        await recordTelegramDiagnostic({
+          eventType: 'TOKEN_VALIDATED',
+          userId: connection.user_id,
+          chatId: chatIdStr,
+          token,
+          status: 'INFO',
+          reason: 'VALID_PENDING_TOKEN',
+          supabase,
+        });
+
         // Atomic conditional update: only link if the record is still disconnected
-        const { data: updatedRows, error: updateError } = await supabase
+        let updateRes = await supabase
           .from("telegram_connections")
           .update({
             telegram_chat_id: chatIdStr,
@@ -298,14 +425,44 @@ export async function handleTelegramWebhook(
             telegram_username: telegramUsername,
             connected: true,
             connected_at: nowIso,
+            token_consumed_at: nowIso,
             updated_at: nowIso
           })
           .eq("connection_token", token)
           .eq("connected", false)
           .select("user_id, telegram_chat_id, connected");
 
+        // Graceful fallback if optional token_consumed_at column is not yet migrated
+        if (updateRes.error && isMissingSchemaObjectError(updateRes.error)) {
+          updateRes = await supabase
+            .from("telegram_connections")
+            .update({
+              telegram_chat_id: chatIdStr,
+              telegram_user_id: telegramUserId !== undefined && telegramUserId !== null ? String(telegramUserId) : null,
+              telegram_username: telegramUsername,
+              connected: true,
+              connected_at: nowIso,
+              updated_at: nowIso
+            })
+            .eq("connection_token", token)
+            .eq("connected", false)
+            .select("user_id, telegram_chat_id, connected");
+        }
+
+        const updatedRows = updateRes.data;
+        const updateError = updateRes.error;
+
         if (updateError) {
           console.error("[Telegram Webhook Vercel] Database update error:", sanitizeErrorMessage(updateError));
+          await recordTelegramDiagnostic({
+            eventType: 'CONNECTION_REJECTED',
+            userId: connection.user_id,
+            chatId: chatIdStr,
+            token,
+            status: 'ERROR',
+            reason: 'DB_UPDATE_ERROR',
+            supabase,
+          });
           await notify(
             chatId,
             "❌ *Database Sync Error*\n\nWe encountered an error while saving your profile link. Please try again in a few moments."
@@ -371,6 +528,20 @@ export async function handleTelegramWebhook(
         } catch {
           // Non-fatal
         }
+
+        // Record authoritative persistence before replying
+        await recordTelegramDiagnostic({
+          eventType: 'CHAT_ID_PERSISTED',
+          userId: connection.user_id,
+          chatId: chatIdStr,
+          token,
+          status: 'SUCCESS',
+          reason: 'ACCOUNT_LINKED',
+          metadata: {
+            hasUsername: Boolean(telegramUsername),
+          },
+          supabase,
+        });
 
         // Success reply to the user inside Telegram (exact format requested)
         const successMessage = `🎉 *Welcome to Gaks AI!*\n\nYour Telegram account has been connected successfully.\n\nFuture AI trading signals will be delivered here.\n\nYou can now activate the AI Market Watcher from your dashboard.`;

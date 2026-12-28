@@ -3,6 +3,10 @@ type VercelResponse = any;
 import { createClient } from '@supabase/supabase-js';
 import { randomBytes } from 'node:crypto';
 import { sanitizeErrorMessage } from '../../src/lib/secret-sanitizer.js';
+import {
+  isMissingSchemaObjectError,
+  recordTelegramDiagnostic,
+} from '../../src/lib/telegram-diagnostics.js';
 
 export interface TelegramDisconnectDeps {
   supabase?: any;
@@ -171,7 +175,7 @@ export async function handleTelegramDisconnect(
     const alreadyDisconnected = !existing || !existing.connected;
 
     if (existing) {
-      const { error: updateError } = await supabase
+      let updateRes = await supabase
         .from('telegram_connections')
         .update({
           connected: false,
@@ -180,12 +184,30 @@ export async function handleTelegramDisconnect(
           telegram_user_id: null,
           telegram_username: null,
           connection_token: rotatedToken,
+          token_expires_at: null,
+          token_consumed_at: null,
           updated_at: nowIso,
         })
         .eq('user_id', userId);
 
-      if (updateError) {
-        console.error('[Telegram Disconnect] Update failed:', sanitizeErrorMessage(updateError));
+      // Graceful fallback if optional migration columns are not yet applied
+      if (updateRes.error && isMissingSchemaObjectError(updateRes.error)) {
+        updateRes = await supabase
+          .from('telegram_connections')
+          .update({
+            connected: false,
+            connected_at: null,
+            telegram_chat_id: null,
+            telegram_user_id: null,
+            telegram_username: null,
+            connection_token: rotatedToken,
+            updated_at: nowIso,
+          })
+          .eq('user_id', userId);
+      }
+
+      if (updateRes.error) {
+        console.error('[Telegram Disconnect] Update failed:', sanitizeErrorMessage(updateRes.error));
         return res.status(500).json({
           success: false,
           error: 'Failed to disconnect Telegram connection in database.',
@@ -232,6 +254,14 @@ export async function handleTelegramDisconnect(
     } catch (err) {
       console.warn('[Telegram Disconnect] Watcher sync exception:', sanitizeErrorMessage(err));
     }
+
+    await recordTelegramDiagnostic({
+      eventType: 'ACCOUNT_DISCONNECTED',
+      userId,
+      status: 'INFO',
+      reason: alreadyDisconnected ? 'ALREADY_DISCONNECTED_TOKEN_ROTATED' : 'USER_DISCONNECTED',
+      supabase,
+    });
 
     return res.status(200).json({
       success: true,

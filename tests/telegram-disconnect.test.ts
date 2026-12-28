@@ -165,8 +165,8 @@ async function runTests() {
           telegram_chat_id: null,
           telegram_user_id: null,
           telegram_username: null,
-          created_at: '2026-01-01T00:00:00Z',
-          updated_at: '2026-01-01T00:00:00Z'
+          created_at: '2026-12-19T11:55:00Z',
+          updated_at: '2026-12-19T11:55:00Z'
         },
         {
           id: 'conn-2',

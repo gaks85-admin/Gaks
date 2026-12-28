@@ -4,16 +4,30 @@ async function getSupabase() {
 }
 
 export interface TelegramConnection {
-  id: string;
-  user_id: string;
-  telegram_chat_id: string | null;
-  telegram_user_id: string | null;
+  id?: string;
+  user_id?: string;
+  telegram_chat_id?: string | null;
+  telegram_chat_id_masked?: string | null;
+  telegram_user_id?: string | null;
+  telegram_user_id_masked?: string | null;
   telegram_username: string | null;
-  connection_token: string;
+  connection_token?: string;
   connected: boolean;
   connected_at: string | null;
-  created_at: string;
-  updated_at: string;
+  created_at?: string;
+  updated_at?: string | null;
+  token_pending?: boolean;
+  token_expires_at?: string | null;
+  last_delivery?: {
+    status: string;
+    deliveredAt: string | null;
+    errorDescription: string | null;
+  } | null;
+}
+
+export interface TelegramApiOptions {
+  accessToken?: string;
+  fetchImpl?: typeof fetch;
 }
 
 /**
@@ -87,6 +101,18 @@ function saveLocalConnection(userId: string, connection: TelegramConnection) {
   }
 }
 
+function removeLocalConnection(userId: string) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const connectionsStr = localStorage.getItem('gaks_telegram_connections') || '[]';
+    const connections: TelegramConnection[] = JSON.parse(connectionsStr);
+    const filtered = connections.filter(c => c.user_id !== userId);
+    localStorage.setItem('gaks_telegram_connections', JSON.stringify(filtered));
+  } catch {
+    // Non-fatal
+  }
+}
+
 function clearPendingLocalToken(userId: string) {
   try {
     if (typeof localStorage === 'undefined') return;
@@ -96,6 +122,17 @@ function clearPendingLocalToken(userId: string) {
     }
   } catch {
     // Non-fatal
+  }
+}
+
+async function resolveAccessToken(explicitToken?: string): Promise<string> {
+  if (explicitToken) return explicitToken;
+  try {
+    const supabase = await getSupabase();
+    const { data: sessionData } = await supabase.auth.getSession();
+    return sessionData?.session?.access_token || '';
+  } catch {
+    return '';
   }
 }
 
@@ -170,8 +207,20 @@ export async function getTelegramConnection(userId: string): Promise<{ data: Tel
     }
 
     const connection = (lastData && lastData.length > 0) ? (lastData[0] as TelegramConnection) : null;
-    if (connection) {
+    if (connection && connection.connected) {
       saveLocalConnection(userId, connection);
+    } else if (connection) {
+      saveLocalConnection(userId, {
+        ...connection,
+        connected: false,
+        connected_at: null,
+        telegram_chat_id: null,
+        telegram_user_id: null,
+        telegram_username: null,
+      });
+    } else {
+      // Authoritative empty result from Supabase: never leave stale connected cache behind
+      removeLocalConnection(userId);
     }
     return { data: connection, isFallback: false, error: null };
   } catch (err: any) {
@@ -181,110 +230,181 @@ export async function getTelegramConnection(userId: string): Promise<{ data: Tel
 }
 
 /**
- * Initiates/creates or updates the connection token.
- * Refuses to overwrite an already-connected Telegram account; the user must disconnect first.
+ * Fetches authoritative Telegram connection status from the authenticated server endpoint.
+ * Never returns connection_token.
  */
-export async function initiateTelegramConnection(userId: string): Promise<{ token: string | null; alreadyConnected: boolean; error: any }> {
+export async function getTelegramStatus(
+  userId?: string,
+  accessTokenOrOptions?: string | TelegramApiOptions
+): Promise<{ data: TelegramConnection | null; error: any }> {
+  const options: TelegramApiOptions =
+    typeof accessTokenOrOptions === 'string'
+      ? { accessToken: accessTokenOrOptions }
+      : (accessTokenOrOptions || {});
+  const fetchFn = options.fetchImpl || fetch;
+
   try {
-    const supabase = await getSupabase();
-    const { data: existingConnection, isFallback, error: lookupError } = await getTelegramConnection(userId);
-
-    if (lookupError && !isFallback) {
-      return { token: null, alreadyConnected: false, error: lookupError };
+    const token = await resolveAccessToken(options.accessToken);
+    if (!token) {
+      return {
+        data: null,
+        error: { message: 'Authentication required to check Telegram status.' },
+      };
     }
 
-    if (existingConnection && existingConnection.connected) {
-      return { token: null, alreadyConnected: true, error: null };
+    const response = await fetchFn('/api/telegram/status', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    let payload: any = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
     }
 
-    const token = generateSecureToken();
-    const nowStr = new Date().toISOString();
-
-    if (isFallback) {
-      const updatedRecord: TelegramConnection = existingConnection
-        ? {
-            ...existingConnection,
-            connection_token: token,
-            updated_at: nowStr
-          }
-        : {
-            id: globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : generateSecureToken().slice(0, 16),
-            user_id: userId,
-            telegram_chat_id: null,
-            telegram_user_id: null,
-            telegram_username: null,
-            connection_token: token,
-            connected: false,
-            connected_at: null,
-            created_at: nowStr,
-            updated_at: nowStr
-          };
-
-      saveLocalConnection(userId, updatedRecord);
-      return { token, alreadyConnected: false, error: null };
+    if (!response.ok || !payload?.success || !payload?.connection) {
+      return {
+        data: null,
+        error: { message: payload?.error || 'Failed to check Telegram connection status.' },
+      };
     }
 
-    if (existingConnection) {
-      // Atomic guard: only rotate token if row is still disconnected
-      const { data: updatedRows, error } = await supabase
-        .from('telegram_connections')
-        .update({
-          connection_token: token,
-          updated_at: nowStr
-        })
-        .eq('user_id', userId)
-        .eq('connected', false)
-        .select('id');
+    const conn: TelegramConnection = {
+      ...payload.connection,
+      user_id: userId,
+    };
 
-      if (error) {
-        return { token: null, alreadyConnected: false, error };
-      }
-
-      if (!updatedRows || updatedRows.length === 0) {
-        const { data: latest } = await supabase
-          .from('telegram_connections')
-          .select('connected')
-          .eq('user_id', userId)
-          .maybeSingle();
-
-        if (latest?.connected) {
-          return { token: null, alreadyConnected: true, error: null };
-        }
-        return {
-          token: null,
-          alreadyConnected: false,
-          error: { message: 'Could not prepare Telegram link. Please try again.' }
-        };
-      }
-    } else {
-      const { error } = await supabase
-        .from('telegram_connections')
-        .insert({
-          user_id: userId,
-          connection_token: token,
-          connected: false,
-          created_at: nowStr,
-          updated_at: nowStr
-        });
-
-      if (error) {
-        // Handle concurrent insert race gracefully by re-checking existing row
-        const { data: latest } = await supabase
-          .from('telegram_connections')
-          .select('connected')
-          .eq('user_id', userId)
-          .maybeSingle();
-
-        if (latest?.connected) {
-          return { token: null, alreadyConnected: true, error: null };
-        }
-        return { token: null, alreadyConnected: false, error };
+    if (userId) {
+      if (conn.connected) {
+        saveLocalConnection(userId, conn);
+        clearPendingLocalToken(userId);
+      } else {
+        removeLocalConnection(userId);
       }
     }
 
-    return { token, alreadyConnected: false, error: null };
+    return { data: conn, error: null };
   } catch (err: any) {
-    return { token: null, alreadyConnected: false, error: err };
+    return {
+      data: null,
+      error: { message: err?.message || 'Network error checking Telegram status.' },
+    };
+  }
+}
+
+export interface InitiateTelegramResult {
+  token: string | null;
+  deepLink: string | null;
+  botUsername?: string;
+  expiresAt?: string | null;
+  alreadyConnected: boolean;
+  error: any;
+}
+
+/**
+ * Initiates a secure, short-lived, single-use Telegram connection link via the server API.
+ * Refuses to fabricate localStorage-only tokens that the webhook cannot validate.
+ */
+export async function initiateTelegramConnection(
+  userId: string,
+  accessTokenOrOptions?: string | TelegramApiOptions
+): Promise<InitiateTelegramResult> {
+  const options: TelegramApiOptions =
+    typeof accessTokenOrOptions === 'string'
+      ? { accessToken: accessTokenOrOptions }
+      : (accessTokenOrOptions || {});
+  const fetchFn = options.fetchImpl || fetch;
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return {
+        token: null,
+        deepLink: null,
+        alreadyConnected: false,
+        error: { message: 'You appear to be offline. Connect to the internet to link Telegram.' },
+      };
+    }
+
+    const accessToken = await resolveAccessToken(options.accessToken);
+    if (!accessToken) {
+      return {
+        token: null,
+        deepLink: null,
+        alreadyConnected: false,
+        error: { message: 'Authentication required to connect Telegram.' },
+      };
+    }
+
+    const response = await fetchFn('/api/telegram/connect', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+
+    let payload: any = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+
+    if (!response.ok || !payload?.success) {
+      return {
+        token: null,
+        deepLink: null,
+        alreadyConnected: false,
+        error: {
+          message: payload?.error || 'Failed to generate Telegram connection link. Please try again.',
+        },
+      };
+    }
+
+    if (payload.alreadyConnected) {
+      if (payload.connection && userId) {
+        saveLocalConnection(userId, { ...payload.connection, user_id: userId });
+      }
+      return {
+        token: null,
+        deepLink: null,
+        alreadyConnected: true,
+        error: null,
+      };
+    }
+
+    const token = typeof payload.token === 'string' ? payload.token : null;
+    const deepLink = token ? (payload.deepLink || getTelegramDeepLink(token)) : null;
+
+    if (!token || !deepLink) {
+      return {
+        token: null,
+        deepLink: null,
+        alreadyConnected: false,
+        error: { message: 'Server did not return a valid Telegram verification link.' },
+      };
+    }
+
+    return {
+      token,
+      deepLink,
+      botUsername: payload.botUsername,
+      expiresAt: payload.expiresAt || null,
+      alreadyConnected: false,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      token: null,
+      deepLink: null,
+      alreadyConnected: false,
+      error: { message: err?.message || 'Network error while initiating Telegram connection.' },
+    };
   }
 }
 

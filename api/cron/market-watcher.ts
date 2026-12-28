@@ -6055,8 +6055,18 @@ Source: ${brokerQuote.source}`);
             signalsSuppressedAsDuplicatesCount++;
           }
           logWatcherEvent('Signal Deduplication', logCtx, `Suppressed Telegram alert: ${dedupCheck.reason}`);
+        } else if (!telegramChatId) {
+          alertSent = false;
+          alertReason = 'TELEGRAM_NOT_CONNECTED';
+          logWatcherError('SIGNAL REGISTERED', logCtx, 'Telegram alert skipped: user has no connected Telegram account.');
         } else {
-          const dispatchRes = await dispatchTradeAlert(telegramChatId, signal);
+          const dispatchRes = await dispatchTradeAlert(telegramChatId, signal, {
+            supabase,
+            userId,
+            watcherId: watcher.id,
+            signalId: candidateTradeId,
+            tradeId: candidateTradeUuid,
+          });
           alertSent = dispatchRes.sent;
           alertReason = dispatchRes.reason;
           if (alertSent) {
@@ -6064,7 +6074,8 @@ Source: ${brokerQuote.source}`);
             telegramMessagesSentCount++;
             logWatcherEvent('SIGNAL REGISTERED', logCtx, {
               'Message Sent': 'YES',
-              'Trade ID': candidateTradeId
+              'Trade ID': candidateTradeId,
+              'Telegram Message ID': dispatchRes.messageId || 'N/A',
             });
           } else {
             logWatcherError('SIGNAL REGISTERED', logCtx, `Telegram message blocked or failed: ${alertReason}`);

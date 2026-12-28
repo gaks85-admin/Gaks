@@ -15,7 +15,8 @@ import { Zap,
   AlertTriangle,
   AlertCircle,
   XCircle,
-  RefreshCw
+  RefreshCw,
+  Send
 } from 'lucide-react';
 import { GEMINI_API_KEY_URL, GeminiTestResult, classifyCredentialType } from '../lib/apiKeys.js';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -54,6 +55,17 @@ export interface SettingsTabProps {
   handleDeleteGeminiKey?: () => void;
   geminiSaveError?: string | null;
   geminiSaveSuccess?: string | null;
+  // Telegram Connection Props
+  telegramConnection?: any;
+  isTelegramLoading?: boolean;
+  isTelegramConnecting?: boolean;
+  isTelegramDisconnecting?: boolean;
+  telegramSuccessMessage?: string | null;
+  telegramErrorMessage?: string | null;
+  telegramPendingLink?: { deepLink: string; expiresAt?: string | null } | null;
+  handleConnectTelegram?: () => void;
+  handleDisconnectTelegram?: () => void;
+  handleRefreshTelegramStatus?: () => void;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
@@ -89,8 +101,29 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   handleDeleteGeminiKey,
   geminiSaveError = null,
   geminiSaveSuccess = null,
+  telegramConnection = null,
+  isTelegramLoading = false,
+  isTelegramConnecting = false,
+  isTelegramDisconnecting = false,
+  telegramSuccessMessage = null,
+  telegramErrorMessage = null,
+  telegramPendingLink = null,
+  handleConnectTelegram,
+  handleDisconnectTelegram,
+  handleRefreshTelegramStatus,
 }) => {
   const [showKeyText, setShowKeyText] = useState(false);
+  const [confirmTelegramDisconnect, setConfirmTelegramDisconnect] = useState(false);
+
+  const isTelegramConnected = Boolean(
+    telegramConnection?.connected === true &&
+      (telegramConnection?.telegram_chat_id || telegramConnection?.telegram_chat_id_masked)
+  );
+  const maskedTelegramChatId =
+    telegramConnection?.telegram_chat_id_masked ||
+    (telegramConnection?.telegram_chat_id
+      ? `****${String(telegramConnection.telegram_chat_id).slice(-4)}`
+      : null);
 
   return (
     <div className="space-y-8 sm:space-y-10 pb-28">
@@ -661,6 +694,183 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </div>
             </div>
             
+            {/* Telegram Notifications Section */}
+            {(handleConnectTelegram || handleDisconnectTelegram || telegramConnection !== null) && (
+              <div className="space-y-4 pt-2">
+                <div className="flex items-center justify-between px-1 gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Send className="w-4 h-4 text-zinc-400 dark:text-zinc-500 shrink-0" />
+                    <h3 className="text-xs font-bold text-zinc-900 dark:text-white uppercase tracking-widest">
+                      Telegram Notifications
+                    </h3>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider shrink-0 border ${
+                      isTelegramConnected
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                        : telegramPendingLink?.deepLink || telegramConnection?.token_pending
+                        ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                        : 'bg-zinc-200/70 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700'
+                    }`}
+                  >
+                    {isTelegramConnected
+                      ? 'Connected'
+                      : telegramPendingLink?.deepLink || telegramConnection?.token_pending
+                      ? 'Pending Start'
+                      : 'Not Connected'}
+                  </span>
+                </div>
+
+                <div className="p-5 sm:p-6 rounded-3xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#0c0c0e] space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-sm font-semibold text-zinc-950 dark:text-white">
+                        {isTelegramConnected ? 'Trading Signals Active' : 'Connect @Gaksai_bot'}
+                      </div>
+                      <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                        {isTelegramConnected
+                          ? 'Real-time AI Market Watcher trade signals are routed to your linked Telegram chat.'
+                          : 'Link your Telegram account to receive trade alerts directly from @Gaksai_bot.'}
+                      </p>
+                    </div>
+
+                    {handleRefreshTelegramStatus && (
+                      <button
+                        type="button"
+                        onClick={handleRefreshTelegramStatus}
+                        disabled={isTelegramLoading}
+                        className="self-start sm:self-center px-3.5 py-2 rounded-full border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isTelegramLoading ? 'animate-spin' : ''}`} />
+                        <span>Check Status</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {isTelegramConnected && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <div className="p-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Username</div>
+                        <div className="text-xs font-semibold text-zinc-950 dark:text-white mt-0.5 truncate">
+                          {telegramConnection?.telegram_username ? `@${telegramConnection.telegram_username}` : 'Not set'}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Linked Chat</div>
+                        <div className="text-xs font-semibold text-zinc-950 dark:text-white mt-0.5 font-mono tabular-nums">
+                          {maskedTelegramChatId || 'Linked'}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">Connected At</div>
+                        <div className="text-xs font-semibold text-zinc-950 dark:text-white mt-0.5 tabular-nums">
+                          {telegramConnection?.connected_at
+                            ? new Date(telegramConnection.connected_at).toLocaleDateString()
+                            : 'Active'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {isTelegramConnected && telegramConnection?.last_delivery && (
+                    <div className="p-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 flex items-center justify-between gap-3 text-xs">
+                      <span className="font-semibold text-zinc-600 dark:text-zinc-400">Last Signal Delivery</span>
+                      <span
+                        className={`font-bold ${
+                          telegramConnection.last_delivery.status === 'DELIVERED'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-rose-700 dark:text-rose-400'
+                        }`}
+                      >
+                        {telegramConnection.last_delivery.status}
+                        {telegramConnection.last_delivery.deliveredAt
+                          ? ` · ${new Date(telegramConnection.last_delivery.deliveredAt).toLocaleString()}`
+                          : ''}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                    {!isTelegramConnected && handleConnectTelegram && (
+                      <button
+                        type="button"
+                        onClick={handleConnectTelegram}
+                        disabled={isTelegramConnecting}
+                        className="flex-1 flex items-center justify-center gap-2 px-5 py-3 rounded-full bg-zinc-950 dark:bg-white text-xs font-bold text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Send className="w-4 h-4 shrink-0" />
+                        <span>{isTelegramConnecting ? 'Generating Link...' : 'Connect Telegram'}</span>
+                      </button>
+                    )}
+
+                    {!isTelegramConnected && telegramPendingLink?.deepLink && (
+                      <a
+                        href={telegramPendingLink.deepLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 flex items-center justify-center gap-2 px-5 py-3 rounded-full border border-zinc-900 dark:border-zinc-100 bg-white dark:bg-zinc-900 text-xs font-bold text-zinc-950 dark:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-4 h-4 shrink-0" />
+                        <span>Open @Gaksai_bot</span>
+                      </a>
+                    )}
+
+                    {isTelegramConnected && handleDisconnectTelegram && !confirmTelegramDisconnect && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmTelegramDisconnect(true)}
+                        disabled={isTelegramDisconnecting}
+                        className="w-full sm:w-auto px-5 py-3 rounded-full border border-rose-500/40 bg-rose-500/10 text-xs font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        Disconnect Telegram
+                      </button>
+                    )}
+
+                    {isTelegramConnected && handleDisconnectTelegram && confirmTelegramDisconnect && (
+                      <div className="flex flex-wrap items-center gap-2 w-full">
+                        <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300 mr-auto">
+                          Stop Telegram alerts for this account?
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmTelegramDisconnect(false)}
+                          disabled={isTelegramDisconnecting}
+                          className="px-4 py-2 rounded-full border border-zinc-300 dark:border-zinc-700 text-xs font-bold text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await handleDisconnectTelegram();
+                            setConfirmTelegramDisconnect(false);
+                          }}
+                          disabled={isTelegramDisconnecting}
+                          className="px-4 py-2 rounded-full bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {isTelegramDisconnecting ? 'Disconnecting...' : 'Confirm Disconnect'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {telegramErrorMessage && (
+                    <div className="p-3 rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-medium">
+                      <strong className="font-bold mr-1">Error:</strong>
+                      {telegramErrorMessage}
+                    </div>
+                  )}
+
+                  {telegramSuccessMessage && (
+                    <div className="p-3 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-medium">
+                      <strong className="font-bold mr-1">Status:</strong>
+                      {telegramSuccessMessage}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Mobile App Installation Section */}
             <div className="space-y-4 pt-2">
               <div className="flex items-center gap-2 px-1">

@@ -80,7 +80,7 @@ import {
   Layers
 } from 'lucide-react';
 
-import { getTelegramConnection, initiateTelegramConnection, disconnectTelegramConnection, getTelegramDeepLink } from './lib/telegram';
+import { getTelegramConnection, getTelegramStatus, initiateTelegramConnection, disconnectTelegramConnection, getTelegramDeepLink } from './lib/telegram';
 import { ForexPair, WatchlistItem, Strategy } from './types';
 
 
@@ -267,6 +267,7 @@ export default function App() {
   const [isTelegramLoading, setIsTelegramLoading] = useState(false);
   const [telegramSuccessMessage, setTelegramSuccessMessage] = useState<string | null>(null);
   const [telegramErrorMessage, setTelegramErrorMessage] = useState<string | null>(null);
+  const [telegramPendingLink, setTelegramPendingLink] = useState<{ deepLink: string; expiresAt?: string | null } | null>(null);
 
 
   // Strategy States
@@ -912,6 +913,7 @@ export default function App() {
         setTelegramConnection(null);
         setTelegramSuccessMessage(null);
         setTelegramErrorMessage(null);
+        setTelegramPendingLink(null);
         setWatchlist([]);
         try {
           localStorage.removeItem('gaks_watchlist');
@@ -924,55 +926,81 @@ export default function App() {
     };
   }, []);
 
-  // Poll & Listen for Telegram Connection activation
+  // Sync Telegram Connection on app resume (focus / visibilitychange / pageshow) and poll while pending
   useEffect(() => {
-    if (!session?.user) return;
+    if (!session?.user?.id) return;
+    const userId = session.user.id;
+    const accessToken = session.access_token;
 
-    const pendingToken = localStorage.getItem('gaks_pending_telegram_token');
-    const pendingUserId = localStorage.getItem('gaks_pending_telegram_user');
+    const hasPendingLink = () => {
+      try {
+        const pendingToken = localStorage.getItem('gaks_pending_telegram_token');
+        const pendingUserId = localStorage.getItem('gaks_pending_telegram_user');
+        return Boolean((pendingToken && pendingUserId === userId) || telegramPendingLink?.deepLink);
+      } catch {
+        return Boolean(telegramPendingLink?.deepLink);
+      }
+    };
 
-    // Only set up listeners or polling if a Telegram connection is explicitly pending for this user
-    if (!pendingToken || pendingUserId !== session.user.id) {
-      return;
-    }
-
-    const checkAndTriggerActivation = async (): Promise<boolean> => {
-      // Reload the state
-      await loadTelegramConnection(session.user.id, false);
-      
-      const { data } = await getTelegramConnection(session.user.id);
-      if (data && data.connected) {
-        localStorage.removeItem('gaks_pending_telegram_token');
-        localStorage.removeItem('gaks_pending_telegram_user');
-        triggerNotification("Telegram linked successfully!", "success");
-        setTelegramSuccessMessage("Telegram Connected!");
+    const checkAndTriggerActivation = async (announceIfNewlyConnected: boolean): Promise<boolean> => {
+      const conn = await loadTelegramConnection(userId, false, accessToken);
+      if (conn?.connected) {
+        try {
+          if (localStorage.getItem('gaks_pending_telegram_user') === userId) {
+            localStorage.removeItem('gaks_pending_telegram_token');
+            localStorage.removeItem('gaks_pending_telegram_user');
+          }
+        } catch (_) {}
+        setTelegramPendingLink(null);
+        if (announceIfNewlyConnected) {
+          triggerNotification('Telegram linked successfully!', 'success');
+          setTelegramSuccessMessage('Telegram Connected!');
+        }
         return true;
       }
       return false;
     };
 
-    // Initial check
-    checkAndTriggerActivation();
+    const pendingAtStart = hasPendingLink();
 
-    // 1. Focus listener: instantly checks when user switches back to this tab
-    const handleFocus = () => {
-      checkAndTriggerActivation();
+    // Always re-verify status when the user switches back from Telegram (critical on iOS/Android)
+    const handleResume = () => {
+      checkAndTriggerActivation(hasPendingLink());
     };
-    window.addEventListener('focus', handleFocus);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
+    };
 
-    // 2. Realtime channel subscription on telegram_connections table
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('pageshow', handleResume);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    if (!pendingAtStart) {
+      return () => {
+        window.removeEventListener('focus', handleResume);
+        window.removeEventListener('pageshow', handleResume);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      };
+    }
+
+    // Immediate check when pending link is active
+    checkAndTriggerActivation(true);
+
+    // Realtime subscription for instant updates
     const channel = supabase
-      .channel(`telegram_conn_${session.user.id}`)
+      .channel(`telegram_conn_${userId}`)
       .on(
         'postgres_changes',
         {
           event: '*',
           schema: 'public',
           table: 'telegram_connections',
-          filter: `user_id=eq.${session.user.id}`
+          filter: `user_id=eq.${userId}`,
         },
         async () => {
-          const isConnected = await checkAndTriggerActivation();
+          const isConnected = await checkAndTriggerActivation(true);
           if (isConnected) {
             supabase.removeChannel(channel);
           }
@@ -980,21 +1008,30 @@ export default function App() {
       )
       .subscribe();
 
-    // 3. Fallback polling interval (10s) only while pending
+    // Fast fallback polling (4s) for up to 15 minutes while awaiting /start confirmation
+    const startedAt = Date.now();
+    const maxPollMs = 15 * 60 * 1000;
     const interval = setInterval(async () => {
-      const isConnected = await checkAndTriggerActivation();
+      if (Date.now() - startedAt > maxPollMs) {
+        clearInterval(interval);
+        supabase.removeChannel(channel);
+        return;
+      }
+      const isConnected = await checkAndTriggerActivation(true);
       if (isConnected) {
         clearInterval(interval);
         supabase.removeChannel(channel);
       }
-    }, 10000);
+    }, 4000);
 
     return () => {
-      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('pageshow', handleResume);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearInterval(interval);
       supabase.removeChannel(channel);
     };
-  }, [session]);
+  }, [session?.user?.id, session?.access_token, telegramPendingLink?.deepLink]);
 
   // Load from LocalStorage if available
   useEffect(() => {
@@ -1506,16 +1543,34 @@ export default function App() {
     }
   };
 
-  const loadTelegramConnection = async (userId: string, showLoader = false) => {
+  const loadTelegramConnection = async (userId: string, showLoader = false, accessToken?: string): Promise<any> => {
     if (showLoader) {
       setIsTelegramLoading(true);
     }
     try {
+      const tokenToUse = accessToken || session?.access_token;
+      // Prefer authoritative server status endpoint (never exposes connection_token)
+      if (tokenToUse) {
+        const statusRes = await getTelegramStatus(userId, tokenToUse);
+        if (!statusRes.error && statusRes.data) {
+          setTelegramConnection(statusRes.data);
+          setProfileTelegram(Boolean(statusRes.data.connected));
+          if (statusRes.data.connected) {
+            setTelegramPendingLink(null);
+          }
+          return statusRes.data;
+        }
+      }
+
       const { data, error } = await getTelegramConnection(userId);
       if (!error) {
         setTelegramConnection(data || null);
         // Sync profileTelegram state with authoritative DB state
         setProfileTelegram(Boolean(data?.connected));
+        if (data?.connected) {
+          setTelegramPendingLink(null);
+        }
+        return data || null;
       } else {
         console.warn('Could not fetch Telegram connection:', error?.message || error);
       }
@@ -1525,6 +1580,26 @@ export default function App() {
       if (showLoader) {
         setIsTelegramLoading(false);
       }
+    }
+    return null;
+  };
+
+  const handleRefreshTelegramStatus = async () => {
+    if (!session?.user?.id) return;
+    setTelegramErrorMessage(null);
+    const conn = await loadTelegramConnection(session.user.id, true, session.access_token);
+    if (conn?.connected) {
+      try {
+        if (localStorage.getItem('gaks_pending_telegram_user') === session.user.id) {
+          localStorage.removeItem('gaks_pending_telegram_token');
+          localStorage.removeItem('gaks_pending_telegram_user');
+        }
+      } catch (_) {}
+      setTelegramPendingLink(null);
+      setTelegramSuccessMessage('Telegram is connected and ready for trading signals.');
+      triggerNotification('Telegram connection confirmed!', 'success');
+    } else {
+      triggerNotification('Telegram is not connected yet. Open @Gaksai_bot and tap Start.', 'info');
     }
   };
 
@@ -1834,7 +1909,8 @@ export default function App() {
     setTelegramSuccessMessage(null);
 
     try {
-      const { token, alreadyConnected, error } = await initiateTelegramConnection(session.user.id);
+      const { token, deepLink: serverDeepLink, expiresAt, alreadyConnected, error } =
+        await initiateTelegramConnection(session.user.id, session.access_token);
 
       if (error) {
         setTelegramErrorMessage(error.message || 'Failed to initialize Telegram connection.');
@@ -1843,28 +1919,30 @@ export default function App() {
       }
 
       if (alreadyConnected) {
+        setTelegramPendingLink(null);
+        await loadTelegramConnection(session.user.id, false, session.access_token);
         setTelegramSuccessMessage('Telegram is already connected.');
         triggerNotification('Telegram is already connected.', 'info');
         return;
       }
 
       if (token) {
-        setTelegramSuccessMessage('Deep link generated! Redirecting to Gaks AI Bot...');
-        triggerNotification('Deep link generated! Opening Telegram...', 'success');
-        
-        // Save pending details locally to auto-trigger simulation when returning
-        localStorage.setItem('gaks_pending_telegram_token', token);
-        localStorage.setItem('gaks_pending_telegram_user', session.user.id);
+        const deepLink = serverDeepLink || getTelegramDeepLink(token);
+        try {
+          localStorage.setItem('gaks_pending_telegram_token', token);
+          localStorage.setItem('gaks_pending_telegram_user', session.user.id);
+        } catch (_) {}
 
-        // Refresh local telegram connection record
-        await loadTelegramConnection(session.user.id, false);
+        // Store clickable deep link in UI so mobile users can open @Gaksai_bot even if popups are blocked
+        setTelegramPendingLink({ deepLink, expiresAt: expiresAt || null });
+        setTelegramSuccessMessage('Telegram link ready! Tap "Open @Gaksai_bot" if Telegram does not open automatically, then press Start.');
+        triggerNotification('Opening Telegram bot...', 'success');
 
-        const deepLink = getTelegramDeepLink(token);
-        
-        // Redirect after short delay so user can see success feedback
-        setTimeout(() => {
-          window.open(deepLink, '_blank');
-        }, 800);
+        // Launch synchronously (no setTimeout) so mobile Safari / Chrome do not block the popup
+        window.open(deepLink, '_blank', 'noopener,noreferrer');
+
+        // Refresh connection state in background
+        loadTelegramConnection(session.user.id, false, session.access_token);
       }
     } catch (err: any) {
       setTelegramErrorMessage(err.message || 'An unexpected error occurred during configuration.');
@@ -1897,10 +1975,13 @@ export default function App() {
         return;
       }
 
-      if (localStorage.getItem('gaks_pending_telegram_user') === session.user.id) {
-        localStorage.removeItem('gaks_pending_telegram_token');
-        localStorage.removeItem('gaks_pending_telegram_user');
-      }
+      try {
+        if (localStorage.getItem('gaks_pending_telegram_user') === session.user.id) {
+          localStorage.removeItem('gaks_pending_telegram_token');
+          localStorage.removeItem('gaks_pending_telegram_user');
+        }
+      } catch (_) {}
+      setTelegramPendingLink(null);
 
       // Immediately reflect disconnected state in UI
       setTelegramConnection((prev: any) =>
@@ -1910,8 +1991,12 @@ export default function App() {
               connected: false,
               connected_at: null,
               telegram_chat_id: null,
+              telegram_chat_id_masked: null,
               telegram_user_id: null,
+              telegram_user_id_masked: null,
               telegram_username: null,
+              token_pending: false,
+              token_expires_at: null,
             }
           : null
       );
@@ -1922,7 +2007,7 @@ export default function App() {
       setTelegramSuccessMessage('Telegram disconnected. You can connect a different account whenever you are ready.');
       triggerNotification('Telegram disconnected successfully. Notifications have been stopped.', 'success');
 
-      await loadTelegramConnection(session.user.id, false);
+      await loadTelegramConnection(session.user.id, false, session.access_token);
     } catch (err: any) {
       const message = err?.message || 'Failed to disconnect Telegram.';
       setTelegramErrorMessage(message);
@@ -3719,6 +3804,16 @@ export default function App() {
               handleDeleteGeminiKey={handleDeleteGeminiKey}
               geminiSaveError={geminiKeyError}
               geminiSaveSuccess={geminiKeySuccess}
+              telegramConnection={telegramConnection}
+              isTelegramLoading={isTelegramLoading}
+              isTelegramConnecting={isTelegramConnecting}
+              isTelegramDisconnecting={isTelegramDisconnecting}
+              telegramSuccessMessage={telegramSuccessMessage}
+              telegramErrorMessage={telegramErrorMessage}
+              telegramPendingLink={telegramPendingLink}
+              handleConnectTelegram={handleConnectTelegram}
+              handleDisconnectTelegram={handleDisconnectTelegram}
+              handleRefreshTelegramStatus={handleRefreshTelegramStatus}
             />
           )}
 
