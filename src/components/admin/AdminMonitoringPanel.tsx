@@ -447,7 +447,7 @@ export const AdminMonitoringPanel: React.FC<{
               <div className="p-3 rounded-xl bg-white dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800">
                 <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold">Bot Token</div>
                 <div className="font-mono font-bold mt-1 text-zinc-950 dark:text-white">
-                  {settings.telegramBotConfigured ? 'PRESENT (SERVER ENV)' : 'MISSING TELEGRAM_BOT_TOKEN'}
+                  {settings.telegramBotConfigured ? 'PRESENT (SERVER ENV)' : 'NOT CONFIGURED (SERVER)'}
                 </div>
               </div>
               <div className="p-3 rounded-xl bg-white dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800">

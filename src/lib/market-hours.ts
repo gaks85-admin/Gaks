@@ -1,5 +1,9 @@
 import { resolveInstrumentSpec } from './risk-engine.js';
-import { toCanonicalSymbol } from './market-data-gateway.js';
+import { toCanonicalSymbol as rawToCanonicalSymbol } from '../../lib/market-utils.js';
+
+function toCanonicalSymbol(symbol: string): string {
+  return rawToCanonicalSymbol(symbol) || 'EURUSD';
+}
 
 export type AssetClassType = 'Crypto' | 'Forex' | 'Gold' | 'Indices';
 
