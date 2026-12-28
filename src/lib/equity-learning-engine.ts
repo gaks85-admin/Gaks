@@ -1,5 +1,4 @@
 import { getSupabase } from '../../lib/supabase-server.js';
-const defaultSupabase = getSupabase();
 
 export interface EquityMetrics {
   totalTrades: number;
@@ -45,7 +44,7 @@ export interface EquityState {
  * and computes read-only equity & performance analytics safely.
  */
 export async function fetchUserCompletedTrades(supabase: any, userId: string): Promise<any[]> {
-  const client = supabase || defaultSupabase;
+  const client = supabase || getSupabase();
   if (!userId) return [];
 
   try {

@@ -1,5 +1,4 @@
 import { getSupabase } from '../../lib/supabase-server.js';
-const defaultSupabase = getSupabase();
 import { fetchUserCompletedTrades, computeEquityAnalytics, deriveEquityState } from './equity-learning-engine.js';
 import { filterValidCompletedTrades, computeMetricsForSubset } from './adaptive-learning-engine.js';
 import { evaluateRiskGovernor, GovernorStatus } from './risk-governor.js';
@@ -115,7 +114,7 @@ export async function getUserPerformanceSnapshot(
   options?: PerformanceSnapshotOptions
 ): Promise<PerformanceSnapshot> {
   const generatedAt = new Date().toISOString();
-  const supabase = options?.supabase || defaultSupabase;
+  const supabase = options?.supabase || getSupabase();
 
   console.log(`[PERFORMANCE SNAPSHOT] Generating snapshot for user: ${userId}`);
 

@@ -92,14 +92,15 @@ function parseRiskMode(raw: unknown): SignalBacktestRiskMode {
   return 'RECORDED';
 }
 
+import { applyStrictCorsHeaders } from '../../src/lib/security-http.js';
+
 export default async function signalBacktestHandler(
   req: any,
   res: any,
   depsOverride?: SignalBacktestApiDeps
 ) {
+  applyStrictCorsHeaders(req, res, 'GET, POST, OPTIONS');
   res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();

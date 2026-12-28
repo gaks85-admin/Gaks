@@ -1,6 +1,7 @@
 type VercelRequest = any;
 type VercelResponse = any;
 import { createClient } from '@supabase/supabase-js';
+import { z } from 'zod';
 import {
   verifyGeminiCredential,
   classifyCredentialFormat,
@@ -12,62 +13,27 @@ import {
 import { encryptGeminiKey, decryptGeminiKey } from '../../src/lib/gemini-key-crypto.js';
 import { computeKeyFingerprint, resolveUserGeminiKey } from '../../src/lib/gemini-key-resolver.js';
 import { redactSecretsInText, sanitizeErrorMessage } from '../../src/lib/secret-sanitizer.js';
-
-const DEFAULT_SUPABASE_URL = 'https://wkujrqmxivljnuvumfau.supabase.co';
-const DEFAULT_SUPABASE_ANON_KEY =
-  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6IndrdWpycW14aXZsam51dnVtZmF1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI2NTY5OTAsImV4cCI6MjA5ODIzMjk5MH0.XsQYwuH5KMcGPgEnyYZST2Qq4dd4c2sV8Zc3z7I5xrA';
-
-const ALLOWED_ORIGINS = [
-  'https://gaks-ai.vercel.app',
-  'http://localhost:5173',
-  'http://localhost:3000',
-];
+import {
+  applyStrictCorsHeaders,
+  geminiKeysRateLimiter,
+  getClientIp,
+} from '../../src/lib/security-http.js';
 
 const RECENT_VERIFIED_TTL_MS = 120_000;
 const recentVerificationCache = new Map<string, { result: GeminiVerificationResponse; expiresAt: number }>();
+
+const GeminiKeysPostSchema = z.object({
+  action: z.enum(['test', 'save', 'verify_saved']).default('test'),
+  apiKey: z.string().max(512).optional(),
+  forceVerify: z.boolean().optional(),
+});
 
 export interface GeminiKeysHandlerDeps {
   supabase?: any;
   verifyCredential?: typeof verifyGeminiCredential;
   encryptKey?: typeof encryptGeminiKey;
   decryptKey?: typeof decryptGeminiKey;
-}
-
-function isAllowedOrigin(origin: string | undefined, hostHeader?: string): boolean {
-  if (!origin) return false;
-  if (ALLOWED_ORIGINS.includes(origin)) return true;
-  if (
-    origin.endsWith('.vercel.app') ||
-    origin.endsWith('.run.app') ||
-    origin.endsWith('.googleusercontent.com') ||
-    origin.endsWith('.scf.usercontent.goog') ||
-    origin === 'https://aistudio.google.com'
-  ) {
-    return true;
-  }
-  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
-    return true;
-  }
-  if (hostHeader && (origin === `https://${hostHeader}` || origin === `http://${hostHeader}`)) {
-    return true;
-  }
-  return false;
-}
-
-function applyCorsHeaders(req: VercelRequest, res: VercelResponse) {
-  const origin = req?.headers?.origin;
-  const hostHeader = typeof req?.headers?.host === 'string' ? req.headers.host : undefined;
-  res.setHeader('Vary', 'Origin');
-
-  if (isAllowedOrigin(origin, hostHeader)) {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
-  } else if (!origin) {
-    res.setHeader('Access-Control-Allow-Origin', 'https://gaks-ai.vercel.app');
-  }
-
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  disableRateLimit?: boolean;
 }
 
 function extractBearerToken(req: VercelRequest): string {
@@ -76,33 +42,24 @@ function extractBearerToken(req: VercelRequest): string {
   return authHeader.slice(7).trim();
 }
 
-function getSupabaseServerClient(bearerToken?: string) {
+function getSupabaseServerClient() {
   const url =
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
     process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    DEFAULT_SUPABASE_URL;
+    '';
 
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  const anonKey =
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    DEFAULT_SUPABASE_ANON_KEY;
-
-  const key = serviceRoleKey || anonKey;
-  const headers: Record<string, string> = {};
-  if (!serviceRoleKey && bearerToken) {
-    headers['Authorization'] = `Bearer ${bearerToken}`;
+  if (!url || !serviceRoleKey) {
+    throw new Error(
+      'Server Supabase configuration missing (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required).'
+    );
   }
 
-  return createClient(url, key, {
+  return createClient(url, serviceRoleKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
-    },
-    global: {
-      headers,
     },
   });
 }
@@ -258,10 +215,21 @@ export async function handleGeminiKeysRequest(
   res: VercelResponse,
   deps: GeminiKeysHandlerDeps = {}
 ) {
-  applyCorsHeaders(req, res);
+  applyStrictCorsHeaders(req, res, 'GET, POST, DELETE, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
+  }
+
+  if (!deps.disableRateLimit) {
+    const ipRate = geminiKeysRateLimiter.check(`gemini-ip:${getClientIp(req)}`);
+    if (!ipRate.allowed) {
+      res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        error: 'Too many requests. Please try again shortly.',
+      });
+    }
   }
 
   const bearerToken = extractBearerToken(req);
@@ -272,7 +240,17 @@ export async function handleGeminiKeysRequest(
     });
   }
 
-  const supabase = deps.supabase || getSupabaseServerClient(bearerToken);
+  let supabase: any;
+  try {
+    supabase = deps.supabase || getSupabaseServerClient();
+  } catch (cfgErr: any) {
+    console.error('[Gemini Keys API] Config error:', sanitizeErrorMessage(cfgErr));
+    return res.status(500).json({
+      success: false,
+      error: 'Server configuration error while managing Gemini credentials.',
+    });
+  }
+
   const verifyFn = deps.verifyCredential || verifyGeminiCredential;
   const encryptFn = deps.encryptKey || encryptGeminiKey;
   const decryptFn = deps.decryptKey || decryptGeminiKey;
@@ -294,6 +272,17 @@ export async function handleGeminiKeysRequest(
       success: false,
       error: sanitizeErrorMessage(err, 'Authentication failed.'),
     });
+  }
+
+  if (!deps.disableRateLimit) {
+    const userRate = geminiKeysRateLimiter.check(`gemini-user:${userId}`);
+    if (!userRate.allowed) {
+      res.setHeader('Retry-After', String(userRate.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        error: 'Rate limit exceeded for Gemini credential operations. Please wait a moment.',
+      });
+    }
   }
 
   // ==================== GET: Masked status only (never exposes raw API key) ====================
@@ -416,9 +405,21 @@ export async function handleGeminiKeysRequest(
   }
 
   try {
-    const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const action = String(body.action || 'test').trim().toLowerCase();
-    const rawKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+    const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+    const parsedBody = GeminiKeysPostSchema.safeParse({
+      action: typeof rawBody.action === 'string' ? rawBody.action.trim().toLowerCase() : 'test',
+      apiKey: typeof rawBody.apiKey === 'string' ? rawBody.apiKey.trim() : undefined,
+      forceVerify: typeof rawBody.forceVerify === 'boolean' ? rawBody.forceVerify : undefined,
+    });
+    if (!parsedBody.success) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid request payload for Gemini credential operation.',
+      });
+    }
+    const { action, apiKey, forceVerify } = parsedBody.data;
+    const rawKey = apiKey || '';
+    const body = { ...rawBody, forceVerify };
 
     if (action === 'test') {
       if (!rawKey) {

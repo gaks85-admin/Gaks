@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { z } from 'zod';
 import { GoogleGenAI, Type } from '@google/genai';
 import { buildTelegramAlertMessage } from '../src/lib/telegram-formatter.js';
 import { dispatchTradeAlert } from '../src/lib/telegramWrapper.js';
@@ -10,6 +11,7 @@ import { marketDataGateway, toCanonicalSymbol } from '../src/lib/market-data-gat
 import { sendNotificationEmail } from '../src/lib/email-service.js';
 import { verifyAdminAuth } from '../src/lib/auth-admin.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
+import { applyStrictCorsHeaders, adminApiRateLimiter, getClientIp } from '../src/lib/security-http.js';
 import {
   authorizePropFirmRecoveryAsAdmin,
   enrichAdminUsers,
@@ -105,7 +107,7 @@ async function logHealthTest(service: string, status: string, responseTime: numb
 
 async function health_handler(req: any, res: any) {
   const supabase = getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ success: false, error: 'Method Not Allowed' });
@@ -175,23 +177,36 @@ async function saveSettingsToSupabaseAndFile(settings: any) {
       updated_at: new Date().toISOString()
     });
   } catch (e) {
-    console.warn("Failed to persist settings to Supabase table:", e);
+    console.warn("Failed to persist settings to Supabase table:", sanitizeErrorMessage(e));
   }
 }
 
+const AdminSettingsUpdateSchema = z.object({
+  defaultStrategy: z.string().trim().min(1).max(200).optional(),
+  defaultGeminiModel: z.string().trim().min(1).max(120).optional(),
+  scanInterval: z.number().int().min(1).max(1440).optional(),
+  maintenanceMode: z.boolean().optional(),
+  executionMode: z.enum(["HYBRID", "SERVER", "CLIENT", "MANUAL", "AUTO"]).optional()
+}).strict();
+
 async function settings_handler(req: any, res: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
+  if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'PUT' && req.method !== 'PATCH') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
 
   try {
     let appSettings = await loadSettingsFromSupabaseOrFile();
     if (req.method === 'GET') {
       return res.status(200).json({ success: true, settings: appSettings });
     } else {
-      const { settings } = req.body;
-      if (!settings) return res.status(400).json({ success: false, error: "Missing settings" });
-      appSettings = { ...appSettings, ...settings };
+      const parsed = AdminSettingsUpdateSchema.safeParse(req.body?.settings);
+      if (!parsed.success) {
+        return res.status(400).json({ success: false, error: "Invalid settings payload" });
+      }
+      appSettings = { ...appSettings, ...parsed.data };
       await saveSettingsToSupabaseAndFile(appSettings);
       return res.status(200).json({ success: true, message: "Settings saved successfully.", settings: appSettings });
     }
@@ -202,7 +217,7 @@ async function settings_handler(req: any, res: any) {
 
 async function signals_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
@@ -264,7 +279,7 @@ async function signals_handler(req: any, res: any, supabaseArg?: any) {
 
 async function stats_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   
@@ -320,7 +335,7 @@ async function stats_handler(req: any, res: any, supabaseArg?: any) {
 
 async function performance_handler(req: any, res: any) {
   const supabase = getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -377,7 +392,7 @@ async function performance_handler(req: any, res: any) {
 }
 
 async function users_action_handler(req: any, res: any, supabase: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method Not Allowed" });
@@ -472,6 +487,23 @@ async function users_action_handler(req: any, res: any, supabase: any) {
       if (delErr) {
         return res.status(500).json({ success: false, error: sanitizeErrorMessage(delErr) });
       }
+      try {
+        await supabase.from('system_health_logs').insert({
+          service: 'admin-watcher-control',
+          status: 'WATCHER_DELETED_BY_ADMIN',
+          response_time_ms: 0,
+          message: JSON.stringify({
+            adminUserId: adminCheck.userId,
+            adminEmail: adminCheck.email,
+            targetUserId: userId || null,
+            watcherId: watcherId || null,
+            deletedAt: new Date().toISOString(),
+          }),
+          error: null,
+        });
+      } catch {
+        // non-fatal audit log
+      }
       return res.status(200).json({ success: true, message: 'Watcher deleted by administrator.' });
     }
 
@@ -511,7 +543,7 @@ async function users_action_handler(req: any, res: any, supabase: any) {
 }
 
 async function prop_firm_recovery_handler(req: any, res: any, supabase: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -583,7 +615,7 @@ async function prop_firm_recovery_handler(req: any, res: any, supabase: any) {
 }
 
 async function users_handler(req: any, res: any, supabase: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
@@ -600,7 +632,7 @@ async function users_search_handler(req: any, res: any) {
 
 async function notifications_history_handler(req: any, res: any) {
   const supabase = getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
@@ -613,19 +645,23 @@ async function notifications_history_handler(req: any, res: any) {
 
 async function notifications_send_handler(req: any, res: any) {
   const supabase = getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
     const { userId, channel, message, broadcastToAll, tradePayload } = req.body || {};
-    
+
+    if (!tradePayload && (typeof message !== 'string' || !message.trim() || message.length > 4000)) {
+      return res.status(400).json({ success: false, error: 'Notification message must be a non-empty string up to 4000 characters.' });
+    }
+
     let targetChatIds: string[] = [];
 
-    if (broadcastToAll) {
+    if (broadcastToAll === true) {
       const { data: conns } = await supabase.from('telegram_connections').select('telegram_chat_id').eq('connected', true);
-      targetChatIds = (conns || []).map(c => c.telegram_chat_id).filter(Boolean);
-    } else if (userId) {
-      const { data: conn } = await supabase.from('telegram_connections').select('telegram_chat_id').eq('user_id', userId).eq('connected', true).maybeSingle();
+      targetChatIds = (conns || []).map((c: any) => c.telegram_chat_id).filter(Boolean);
+    } else if (typeof userId === 'string' && userId.trim()) {
+      const { data: conn } = await supabase.from('telegram_connections').select('telegram_chat_id').eq('user_id', userId.trim()).eq('connected', true).maybeSingle();
       if (conn?.telegram_chat_id) {
         targetChatIds.push(conn.telegram_chat_id);
       }
@@ -635,8 +671,8 @@ async function notifications_send_handler(req: any, res: any) {
       return res.status(400).json({ success: false, error: 'No connected Telegram chat ID found for recipient.' });
     }
 
-    let textToSend = message;
-    if (tradePayload) {
+    let textToSend = typeof message === 'string' ? message.trim() : '';
+    if (tradePayload && typeof tradePayload === 'object') {
       textToSend = buildTelegramAlertMessage(tradePayload);
     }
 
@@ -663,7 +699,7 @@ async function notifications_send_handler(req: any, res: any) {
 }
 
 async function watchers_action_handler(req: any, res: any, supabase: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method Not Allowed" });
@@ -870,6 +906,22 @@ async function watchers_action_handler(req: any, res: any, supabase: any) {
       if (delErr) {
         return res.status(500).json({ success: false, error: sanitizeErrorMessage(delErr) });
       }
+      try {
+        await supabase.from('system_health_logs').insert({
+          service: 'admin-watcher-control',
+          status: 'WATCHER_DELETED_BY_ADMIN',
+          response_time_ms: 0,
+          message: JSON.stringify({
+            adminUserId: adminCheck.userId,
+            adminEmail: adminCheck.email,
+            watcherId,
+            deletedAt: new Date().toISOString(),
+          }),
+          error: null,
+        });
+      } catch {
+        // non-fatal audit log
+      }
       return res.status(200).json({ success: true, message: 'Watcher deleted by administrator.' });
     }
 
@@ -910,7 +962,7 @@ async function watchers_action_handler(req: any, res: any, supabase: any) {
 
 async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1012,7 +1064,7 @@ async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
 }
 
 async function watchers_handler(req: any, res: any, supabase: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
@@ -1024,7 +1076,7 @@ async function watchers_handler(req: any, res: any, supabase: any) {
 }
 
 async function inspector_candles_handler(req: any, res: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1060,7 +1112,7 @@ async function inspector_candles_handler(req: any, res: any) {
 
 async function inspector_watcher_details_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1130,7 +1182,7 @@ async function inspector_watcher_details_handler(req: any, res: any, supabaseArg
 
 async function explainability_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1188,7 +1240,7 @@ async function explainability_handler(req: any, res: any, supabaseArg?: any) {
 
 async function system_health_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1279,7 +1331,7 @@ async function system_health_handler(req: any, res: any, supabaseArg?: any) {
 
 async function logs_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1362,7 +1414,7 @@ async function logs_handler(req: any, res: any, supabaseArg?: any) {
 
 async function send_test_alert_handler(req: any, res: any) {
   const supabase = getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   try {
@@ -1418,7 +1470,7 @@ async function send_test_alert_handler(req: any, res: any) {
 }
 
 async function sync_economic_events_handler(req: any, res: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1440,7 +1492,7 @@ async function sync_economic_events_handler(req: any, res: any) {
 }
 
 async function backtest_dataset_handler(req: any, res: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1468,7 +1520,10 @@ async function backtest_dataset_handler(req: any, res: any) {
 
     if (req.method === 'POST') {
       const { name, symbol, timeframe, sourceFilename, csvContent, parsedCandles } = req.body || {};
-      const userId = req.userId || 'admin';
+      const userId = req.userId;
+      if (!userId) {
+        return res.status(401).json({ success: false, error: 'Verified admin identity required.' });
+      }
 
       const result = await createBacktestDataset({
         userId,
@@ -1509,7 +1564,7 @@ async function backtest_dataset_handler(req: any, res: any) {
 }
 
 async function backtest_run_handler(req: any, res: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1538,7 +1593,10 @@ async function backtest_run_handler(req: any, res: any) {
       return res.status(400).json(result);
     }
 
-    const userId = req.userId || 'admin';
+    const userId = req.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Verified admin identity required.' });
+    }
     const saveRes = await saveBacktestRun({
       userId,
       engineResult: result,
@@ -1558,7 +1616,7 @@ async function backtest_run_handler(req: any, res: any) {
 }
 
 async function backtest_runs_handler(req: any, res: any) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
 
@@ -1607,7 +1665,7 @@ async function backtest_runs_handler(req: any, res: any) {
 
 async function reconciliation_run_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "POST") return res.status(405).json({ success: false, error: "Method Not Allowed" });
@@ -1651,7 +1709,7 @@ async function reconciliation_run_handler(req: any, res: any, supabaseArg?: any)
 
 async function reconciliation_report_handler(req: any, res: any, supabaseArg?: any) {
   const supabase = supabaseArg || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method !== "GET") return res.status(405).json({ success: false, error: "Method Not Allowed" });
@@ -1738,13 +1796,18 @@ async function reconciliation_report_handler(req: any, res: any, supabaseArg?: a
 
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
   // CORS configuration
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   res.setHeader("Content-Type", "application/json");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
+  }
+
+  const clientIp = getClientIp(req);
+  const ipRate = adminApiRateLimiter.check(`admin-ip:${clientIp}`);
+  if (!ipRate.allowed) {
+    res.setHeader('Retry-After', String(ipRate.retryAfterSeconds));
+    return res.status(429).json({ success: false, error: 'Too many requests. Please slow down.' });
   }
 
   const supabase = supabaseOverride || getSupabase();

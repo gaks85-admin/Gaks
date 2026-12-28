@@ -1,5 +1,4 @@
 import { getSupabase } from '../../lib/supabase-server.js';
-const defaultSupabase = getSupabase();
 
 export interface HistoricalProbabilityResult {
   sample_size: number;
@@ -42,7 +41,7 @@ export async function calculateHistoricalProbability(
   strategyMode?: string,
   matchedRules?: string[]
 ): Promise<HistoricalProbabilityResult> {
-  let client: any = defaultSupabase;
+  let client: any = null;
   let userId: string = '';
   let pair: string = '';
   let timeframe: string = '';
@@ -60,6 +59,7 @@ export async function calculateHistoricalProbability(
     matched_rules = matchedRules || [];
   } else {
     // Requested signature: (pair, timeframe, strategy_mode, matched_rules)
+    client = getSupabase();
     pair = supabaseOrPair || '';
     timeframe = userIdOrTimeframe || '';
     strategy_mode = pairOrStrategyMode || 'HYBRID';
@@ -154,7 +154,7 @@ export async function calculateHistoricalProbability(
  * Computes advanced analytics for rule combinations, pairs, and timeframes.
  */
 export async function calculateAdvancedLearningStats(supabase: any, userId: string) {
-  const client = supabase || defaultSupabase;
+  const client = supabase || getSupabase();
   
   try {
     const { data: records, error } = await client

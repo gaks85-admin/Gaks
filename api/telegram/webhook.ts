@@ -2,23 +2,30 @@ type VercelRequest = any;
 type VercelResponse = any;
 import { createClient } from '@supabase/supabase-js';
 import { maskTokenPrefix, redactSecretsInText, sanitizeErrorMessage } from '../../src/lib/secret-sanitizer.js';
+import {
+  applyStrictCorsHeaders,
+  constantTimeEqual,
+  getClientIp,
+  telegramWebhookRateLimiter,
+} from '../../src/lib/security-http.js';
 
 export interface TelegramWebhookDeps {
   supabase?: any;
   sendMessage?: (chatId: string | number, text: string) => Promise<void>;
   now?: () => string;
+  webhookSecret?: string;
 }
 
 /**
- * Self-contained Supabase client initialization.
+ * Self-contained Supabase client initialization (requires service_role in server runtime).
  */
 const getSupabase = () => {
   const url =
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
     process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    "";
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || "";
+    '';
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
   if (!url || !key) {
     throw new Error('Supabase configuration missing (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
@@ -27,8 +34,8 @@ const getSupabase = () => {
   return createClient(url, key, {
     auth: {
       persistSession: false,
-      autoRefreshToken: false
-    }
+      autoRefreshToken: false,
+    },
   });
 };
 
@@ -38,29 +45,32 @@ const getSupabase = () => {
 async function sendTelegramMessage(chatId: string | number, text: string) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) {
-    console.warn("TELEGRAM_BOT_TOKEN is not defined in environment variables.");
+    console.warn('TELEGRAM_BOT_TOKEN is not defined in environment variables.');
     return;
   }
 
   const url = `https://api.telegram.org/bot${token}/sendMessage`;
   try {
     const response = await fetch(url, {
-      method: "POST",
+      method: 'POST',
       headers: {
-        "Content-Type": "application/json"
+        'Content-Type': 'application/json',
       },
       body: JSON.stringify({
         chat_id: chatId,
         text: text,
-        parse_mode: "Markdown"
-      })
+        parse_mode: 'Markdown',
+      }),
     });
 
     if (!response.ok) {
-      console.error(`Telegram sendMessage failed with status ${response.status}:`, redactSecretsInText(await response.text()));
+      console.error(
+        `Telegram sendMessage failed with status ${response.status}:`,
+        redactSecretsInText(await response.text())
+      );
     }
   } catch (err) {
-    console.error("Error sending Telegram message:", sanitizeErrorMessage(err));
+    console.error('Error sending Telegram message:', sanitizeErrorMessage(err));
   }
 }
 
@@ -80,84 +90,117 @@ export async function handleTelegramWebhook(
   res: VercelResponse,
   deps: TelegramWebhookDeps = {}
 ) {
-  const supabase = deps.supabase || getSupabase();
-  const notify = deps.sendMessage || sendTelegramMessage;
-  const nowIso = (deps.now || (() => new Date().toISOString()))();
+  applyStrictCorsHeaders(req, res, 'GET, POST, OPTIONS', {
+    allowedHeaders: 'Content-Type, Authorization, X-Requested-With, X-Telegram-Bot-Api-Secret-Token',
+  });
 
-  // CORS Configuration
-  const origin = req.headers?.origin;
-  const allowedOrigins = [
-    "https://gaks-ai.vercel.app",
-    "http://localhost:5173",
-    "http://localhost:3000"
-  ];
-
-  if (origin && (allowedOrigins.includes(origin) || origin.endsWith(".vercel.app") || origin.endsWith(".run.app"))) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-  } else {
-    res.setHeader("Access-Control-Allow-Origin", "https://gaks-ai.vercel.app");
-  }
-
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
-  res.setHeader("Access-Control-Allow-Credentials", "true");
-
-  if (req.method === "OPTIONS") {
+  if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  // GET Handler: Health / Verification checks
-  if (req.method === "GET") {
+  const nowIso = (deps.now || (() => new Date().toISOString()))();
+
+  // GET Handler: Minimal liveness check (no internal architecture leaks)
+  if (req.method === 'GET') {
     return res.status(200).json({
-      status: "operational",
-      service: "Gaks AI Telegram Webhook Vercel API",
-      message: "Telegram Webhook endpoint is active and listening for POST requests.",
-      timestamp: nowIso
+      status: 'operational',
+      timestamp: nowIso,
     });
   }
 
+  if (req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // Per-IP rate limit on webhook ingress
+  const clientIp = getClientIp(req);
+  const rateCheck = telegramWebhookRateLimiter.check(`tg-webhook:${clientIp}`);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+    return res.status(429).json({ success: false, error: 'Too many requests.' });
+  }
+
+  // Enforce X-Telegram-Bot-Api-Secret-Token whenever configured or in production
+  const configuredSecret = (
+    deps.webhookSecret ??
+    process.env.TELEGRAM_WEBHOOK_SECRET ??
+    ''
+  ).trim();
+  const requireSecret = Boolean(configuredSecret) || (process.env.NODE_ENV === 'production' && !deps.supabase);
+  if (requireSecret) {
+    if (!configuredSecret) {
+      console.error('[Telegram Webhook] TELEGRAM_WEBHOOK_SECRET is missing in production.');
+      return res.status(500).json({ success: false, error: 'Webhook verification not configured.' });
+    }
+    const headerSecret = String(
+      req.headers?.['x-telegram-bot-api-secret-token'] ||
+        req.headers?.['X-Telegram-Bot-Api-Secret-Token'] ||
+        ''
+    ).trim();
+    if (!constantTimeEqual(headerSecret, configuredSecret)) {
+      return res.status(401).json({ success: false, error: 'Unauthorized webhook request.' });
+    }
+  }
+
+  let supabase: any;
+  try {
+    supabase = deps.supabase || getSupabase();
+  } catch (err: any) {
+    console.error('[Telegram Webhook] Server config error:', sanitizeErrorMessage(err));
+    return res.status(500).json({ success: false, error: 'Server configuration error.' });
+  }
+  const notify = deps.sendMessage || sendTelegramMessage;
+
   // POST Handler: Webhook core messaging update logic
-  if (req.method === "POST") {
-    try {
-      const body = req.body || {};
-      const message = body.message;
-      if (!message) {
-        // Return 200 for other update types (e.g., callback_query) to prevent Telegram from retrying
-        return res.status(200).json({ success: true, reason: "No message payload" });
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const message = body.message;
+    if (!message || typeof message !== 'object') {
+      // Return 200 for other update types (e.g., callback_query) to prevent Telegram from retrying
+      return res.status(200).json({ success: true, reason: 'No message payload' });
+    }
+
+    const chatId = message.chat?.id;
+    const telegramUserId = message.from?.id;
+    const telegramUsername =
+      typeof message.from?.username === 'string' ? message.from.username.slice(0, 64) : null;
+    const text = typeof message.text === 'string' ? message.text.slice(0, 512) : '';
+
+    if (chatId === undefined || chatId === null || !/^-?\d{1,24}$/.test(String(chatId))) {
+      return res.status(400).json({ success: false, error: 'Missing or invalid chat identifier' });
+    }
+
+    const chatIdStr = String(chatId);
+
+    // Process deep linking parameter: /start <connection_token>
+    if (text.startsWith('/start')) {
+      const parts = text.split(/\s+/);
+      const token = parts[1]?.trim();
+
+      if (!token) {
+        await notify(
+          chatId,
+          '❌ *Gaks AI Verification Required*\n\nPlease use the *Connect Telegram* button from your Gaks AI Settings dashboard to link this account.'
+        );
+        return res.status(200).json({ success: true, reason: 'Start command without token' });
       }
 
-      const chatId = message.chat?.id;
-      const telegramUserId = message.from?.id;
-      const telegramUsername = message.from?.username || null;
-      const text = message.text || "";
-
-      if (!chatId) {
-        return res.status(400).json({ success: false, error: "Missing chat identifier" });
+      if (!/^[a-zA-Z0-9_-]{12,128}$/.test(token)) {
+        await notify(
+          chatId,
+          '❌ *Verification Failed*\n\nThe connection token is invalid or has expired. Please return to the Gaks AI Dashboard, regenerate your link, and try again.'
+        );
+        return res.status(200).json({ success: true, reason: 'Invalid token' });
       }
 
-      const chatIdStr = String(chatId);
+      console.log(`[Telegram Webhook Vercel] Looking up token prefix: ${maskTokenPrefix(token)} for Chat ID: ${chatIdStr}`);
 
-      // Process deep linking parameter: /start <connection_token>
-      if (text.startsWith("/start")) {
-        const parts = text.split(" ");
-        const token = parts[1]?.trim();
-
-        if (!token) {
-          await notify(
-            chatId,
-            "❌ *Gaks AI Verification Required*\n\nPlease use the *Connect Telegram* button from your Gaks AI Settings dashboard to link this account."
-          );
-          return res.status(200).json({ success: true, reason: "Start command without token" });
-        }
-
-        console.log(`[Telegram Webhook Vercel] Looking up token prefix: ${maskTokenPrefix(token)} for Chat ID: ${chatIdStr}`);
-
-        // Query database for matching connection token
-        const { data: connection, error: selectError } = await supabase
-          .from("telegram_connections")
-          .select("*")
-          .eq("connection_token", token)
-          .maybeSingle();
+      // Query database for matching connection token
+      const { data: connection, error: selectError } = await supabase
+        .from('telegram_connections')
+        .select('*')
+        .eq('connection_token', token)
+        .maybeSingle();
 
         if (selectError || !connection) {
           console.error(`[Telegram Webhook Vercel] Connection token invalid or lookup failed:`, selectError ? sanitizeErrorMessage(selectError) : 'NOT_FOUND');
@@ -285,9 +328,6 @@ export async function handleTelegramWebhook(
       console.error("[Telegram Webhook Vercel] Unhandled exception:", safeErr);
       return res.status(500).json({ success: false, error: safeErr });
     }
-  }
-
-  return res.status(405).json({ error: "Method not allowed" });
 }
 
 /**

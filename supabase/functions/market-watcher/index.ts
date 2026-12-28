@@ -16,13 +16,33 @@ function redactSecrets(input: unknown): string {
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]');
 }
 
+function constantTimeEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 serve(async (req) => {
-  // 1. Verify Authorization Header (Supabase recommended auth)
-  const authHeader = req.headers.get('Authorization')
-  const expectedAuth = `Bearer ${Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || Deno.env.get('SERVICE_ROLE_KEY')}`
-  
-  if (authHeader !== expectedAuth) {
-    return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })
+  // 1. Verify Authorization Header (Fail-closed, constant-time comparison)
+  const expectedKey = (Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || Deno.env.get('SERVICE_ROLE_KEY') || '').trim();
+  if (!expectedKey) {
+    return new Response(JSON.stringify({ error: 'Server authentication misconfigured' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }
+
+  const authHeader = (req.headers.get('Authorization') || '').trim();
+  const expectedAuth = `Bearer ${expectedKey}`;
+
+  if (!constantTimeEqual(authHeader, expectedAuth)) {
+    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' },
+    });
   }
 
   try {

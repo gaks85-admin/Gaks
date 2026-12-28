@@ -1,6 +1,5 @@
 import { getSupabase } from '../../lib/supabase-server.js';
 import { recordFutureTradeOutcomeEvent } from './future-signal-tracker.js';
-const defaultSupabase = getSupabase();
 
 
 export interface TradeLearningRecord {
@@ -126,7 +125,7 @@ export async function recordCompletedTrade(
     outcome_source?: 'THEORETICAL' | 'BROKER_RECONCILIATION' | 'MANUAL' | 'DAILY_LOSS_EMERGENCY_CLOSE';
   }
 ): Promise<TradeLearningRecord | null> {
-  const client = supabase || defaultSupabase;
+  const client = supabase || getSupabase();
   const start = Date.now();
 
   try {
@@ -464,7 +463,7 @@ async function updateProfitGoalProgress(supabase: any, userId: string, trade: an
  * Fetches all trade learning records for a specific user.
  */
 async function fetchAllUserTrades(supabase: any, userId: string): Promise<TradeLearningRecord[]> {
-  const client = supabase || defaultSupabase;
+  const client = supabase || getSupabase();
   if (!userId) return [];
 
   const { data, error } = await client
@@ -729,7 +728,7 @@ export async function getUserWinRateStats(
   userId: string,
   pair?: string
 ): Promise<UserWinRateStats> {
-  const client = supabase || defaultSupabase;
+  const client = supabase || getSupabase();
   if (!userId) {
     return { totalTrades: 0, wins: 0, losses: 0, winRate: 0, pairTotalTrades: 0, pairWins: 0, pairWinRate: 0 };
   }

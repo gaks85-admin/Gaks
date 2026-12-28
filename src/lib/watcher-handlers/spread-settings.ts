@@ -6,10 +6,11 @@ import {
 } from '../spread-units.js';
 import { isMissingSpreadColumnsError } from '../preferences-persistence.js';
 import { sanitizeErrorMessage } from '../secret-sanitizer.js';
+import { applyStrictCorsHeaders } from '../security-http.js';
 
 const getSupabase = (token?: string) => {
-  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || 'https://wkujrqmxivljnuvumfau.supabase.co';
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
 
   if (!url || !key) {
     throw new Error('Supabase configuration missing');
@@ -32,9 +33,7 @@ const getSupabase = (token?: string) => {
 };
 
 export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  applyStrictCorsHeaders(req, res, 'GET, POST, PUT, PATCH, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();

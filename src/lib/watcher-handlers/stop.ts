@@ -2,18 +2,16 @@ import { createClient } from '@supabase/supabase-js';
 import { verifyAdminAuth } from '../auth-admin.js';
 import { stopWatcherAsAdmin } from '../admin-watcher-control.js';
 import { redactSecretsInText, sanitizeErrorMessage } from '../secret-sanitizer.js';
+import { applyStrictCorsHeaders } from '../security-http.js';
 
-const getSupabase = (token?: string) => {
-  const url = process.env.VITE_SUPABASE_URL || 'https://wkujrqmxivljnuvumfau.supabase.co';
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+const getSupabase = () => {
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const fallbackKey = process.env.NODE_ENV === 'production' ? '' : (process.env.VITE_SUPABASE_ANON_KEY || '');
+  const key = serviceRoleKey || fallbackKey;
 
   if (!url || !key) {
-    throw new Error('Supabase configuration missing (VITE_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
-  }
-
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+    throw new Error('Supabase configuration missing (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
   }
 
   return createClient(url, key, {
@@ -21,11 +19,11 @@ const getSupabase = (token?: string) => {
       persistSession: false,
       autoRefreshToken: false,
     },
-    global: { headers },
   });
 };
 
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
+  applyStrictCorsHeaders(req, res, 'POST, OPTIONS');
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }

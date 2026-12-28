@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import crypto from 'crypto';
 import { CronTimer } from '../../src/lib/cron-timer.js';
 import { redactSecretsInText, sanitizeErrorMessage, sanitizeUrl } from '../../src/lib/secret-sanitizer.js';
+import { applyStrictCorsHeaders } from '../../src/lib/security-http.js';
 import { WatcherLogContext, logWatcherEvent, logWatcherError, logWatcherWarn, resolveWatcherUserContext, logWatcherStart, logWatcherResult, isDebugMode, recordWatcherExecutionLog } from '../../src/lib/watcher-logger.js';
 import { GoogleGenAI, Type } from '@google/genai';
 import { analyzeMarket, Candle } from '../../src/lib/strategy-engine.js';
@@ -622,26 +623,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
     }
 
-    if (!supabaseOverride) {
-      if (!supabaseUrl) {
-        console.error("[CRON ERROR] SUPABASE_URL_MISSING: The Supabase URL (SUPABASE_URL or VITE_SUPABASE_URL) is not set.");
-        return res.status(500).json({ success: false, error: "SUPABASE_URL_MISSING" });
-      }
-      if (!supabaseKey) {
-        console.error("[CRON ERROR] SUPABASE_SERVICE_ROLE_KEY_MISSING: SUPABASE_SERVICE_ROLE_KEY is required for multi-user cron execution.");
-        return res.status(500).json({ success: false, error: "SUPABASE_SERVICE_ROLE_KEY_MISSING" });
-      }
-    }
-    
-    // 2. Initialize Core Services Early (Stage 8 Scope Safety)
-    const supabase = supabaseOverride || createClient(supabaseUrl, supabaseKey);
-    const brokerProvider = getBrokerProvider();
-
-    // Enforce JSON content type from the very beginning
+    // Enforce JSON content type and strict CORS from the very beginning
     res.setHeader("Content-Type", "application/json");
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+    applyStrictCorsHeaders(req, res, "GET, POST, OPTIONS");
 
     if (req.method === "OPTIONS") {
       return res.status(200).end();
@@ -650,58 +634,6 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     if (req.method !== 'POST' && req.method !== 'GET') {
       return res.status(405).json({ success: false, error: "Method Not Allowed. Use POST or GET." });
     }
-
-    // === STAGE 8: GLOBAL KILL SWITCH ===
-    if (process.env.GLOBAL_TRADING_ENABLED === 'false') {
-      console.warn('[Stage 8 Kill Switch] GLOBAL_TRADING_ENABLED is false. Halting all operations.');
-      return res.status(200).json({ success: true, message: "Global trading kill switch is ON. No operations performed." });
-    }
-
-    // === STAGE 8: RECONCILIATION HALT CHECK ===
-    let unresolvedAlerts: any[] = [];
-    try {
-      const { data: alerts } = await supabase
-        .from('reconciliation_alerts')
-        .select('id')
-        .eq('is_resolved', false)
-        .in('severity', ['CRITICAL', 'HIGH']);
-      unresolvedAlerts = alerts || [];
-    } catch (err) {
-      console.error('[CRON ERROR] Failed to fetch reconciliation alerts:', err);
-      // Fallback: Do not halt if query fails, but log the error
-    }
-
-    if (unresolvedAlerts.length > 0) {
-      console.error(`[Stage 8 Halt] Found ${unresolvedAlerts.length} unresolved high-severity reconciliation alerts. HALTING TRADING.`);
-      return res.status(200).json({ 
-        success: false, 
-        trading_state: 'RECONCILIATION_HALT',
-        error: "Trading halted due to unresolved reconciliation discrepancies. Manual intervention required." 
-      });
-    }
-
-    // Metrics trackers
-    let watchersProcessedCount = 0;
-    let watchersSkippedCount = 0;
-    let watchersSkippedWeekendCount = 0;
-    let signalsGeneratedCount = 0;
-    let telegramMessagesSentCount = 0;
-    let ruleEnginePassedCount = 0;
-    let ruleEngineFailedCount = 0;
-    let geminiCallsCount = 0;
-    let activeTradesCount = 0;
-    let cooldownTradesCount = 0;
-
-    let totalTwelveDataRequests = 0;
-    let requestsSavedThroughCachingCount = 0;
-    let watchersSkippedDueToRateLimitCount = 0;
-
-    const tdStats = {
-      get requests() { return totalTwelveDataRequests; },
-      set requests(val) { totalTwelveDataRequests = val; },
-      get cacheHits() { return requestsSavedThroughCachingCount; },
-      set cacheHits(val) { requestsSavedThroughCachingCount = val; }
-    };
 
     // Debug logging immediately before the authorization check (boolean presence only — never log raw headers or secrets)
     if (isDebugMode()) {
@@ -712,12 +644,10 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
     }
 
-    // Protect the endpoint using CRON_SECRET via headers only (Authorization: Bearer <secret> or X-Cron-Secret: <secret>)
+    // [Stage 2] Authenticate CRON_SECRET FIRST (before touching DB or returning kill-switch/config state)
     const authHeader = req.headers.authorization || req.headers['authorization'] || req.headers['x-cron-secret'] || null;
-    
     const cleanCronSecret = cronSecretRaw ? cronSecretRaw.trim().replace(/^['"]|['"]$/g, '').trim() : "";
 
-    // [Stage 2] Cron authentication verification (Fail-closed, constant-time comparison)
     if (!cleanCronSecret) {
       console.warn("[CRON SECURITY REJECTED] [Stage 2] CRON_SECRET environment variable is missing or empty on server.");
       return res.status(401).json({
@@ -764,6 +694,73 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
 
     console.log("[CRON STAGE 2 PASSED] Authentication verified via header.");
 
+    if (!supabaseOverride) {
+      if (!supabaseUrl) {
+        console.error("[CRON ERROR] SUPABASE_URL_MISSING: The Supabase URL (SUPABASE_URL or VITE_SUPABASE_URL) is not set.");
+        return res.status(500).json({ success: false, error: "SUPABASE_URL_MISSING" });
+      }
+      if (!supabaseKey) {
+        console.error("[CRON ERROR] SUPABASE_SERVICE_ROLE_KEY_MISSING: SUPABASE_SERVICE_ROLE_KEY is required for multi-user cron execution.");
+        return res.status(500).json({ success: false, error: "SUPABASE_SERVICE_ROLE_KEY_MISSING" });
+      }
+    }
+
+    // 2. Initialize Core Services Early (Stage 8 Scope Safety)
+    const supabase = supabaseOverride || createClient(supabaseUrl, supabaseKey);
+    const brokerProvider = getBrokerProvider();
+
+    // === STAGE 8: GLOBAL KILL SWITCH ===
+    if (process.env.GLOBAL_TRADING_ENABLED === 'false') {
+      console.warn('[Stage 8 Kill Switch] GLOBAL_TRADING_ENABLED is false. Halting all operations.');
+      return res.status(200).json({ success: true, message: "Global trading kill switch is ON. No operations performed." });
+    }
+
+    // === STAGE 8: RECONCILIATION HALT CHECK ===
+    let unresolvedAlerts: any[] = [];
+    try {
+      const { data: alerts } = await supabase
+        .from('reconciliation_alerts')
+        .select('id')
+        .eq('is_resolved', false)
+        .in('severity', ['CRITICAL', 'HIGH']);
+      unresolvedAlerts = alerts || [];
+    } catch (err) {
+      console.error('[CRON ERROR] Failed to fetch reconciliation alerts:', sanitizeErrorMessage(err));
+      // Fallback: Do not halt if query fails, but log the error
+    }
+
+    if (unresolvedAlerts.length > 0) {
+      console.error(`[Stage 8 Halt] Found ${unresolvedAlerts.length} unresolved high-severity reconciliation alerts. HALTING TRADING.`);
+      return res.status(200).json({ 
+        success: false, 
+        trading_state: 'RECONCILIATION_HALT',
+        error: "Trading halted due to unresolved reconciliation discrepancies. Manual intervention required." 
+      });
+    }
+
+    // Metrics trackers
+    let watchersProcessedCount = 0;
+    let watchersSkippedCount = 0;
+    let watchersSkippedWeekendCount = 0;
+    let signalsGeneratedCount = 0;
+    let telegramMessagesSentCount = 0;
+    let ruleEnginePassedCount = 0;
+    let ruleEngineFailedCount = 0;
+    let geminiCallsCount = 0;
+    let activeTradesCount = 0;
+    let cooldownTradesCount = 0;
+
+    let totalTwelveDataRequests = 0;
+    let requestsSavedThroughCachingCount = 0;
+    let watchersSkippedDueToRateLimitCount = 0;
+
+    const tdStats = {
+      get requests() { return totalTwelveDataRequests; },
+      set requests(val) { totalTwelveDataRequests = val; },
+      get cacheHits() { return requestsSavedThroughCachingCount; },
+      set cacheHits(val) { requestsSavedThroughCachingCount = val; }
+    };
+
     // [Stage 3] Environment variables validation
     if (!twelveDataKey) {
       console.warn("[CRON WARNING] [Stage 3] Global TWELVE_DATA_API_KEY environment variable is not set. Will resolve per-user credentials or use service fallbacks.");
@@ -778,7 +775,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     try {
       brokerAccount = await brokerProvider.getAccount();
     } catch (err) {
-      console.error('[CRON ERROR] Failed to fetch broker account:', err);
+      console.error('[CRON ERROR] Failed to fetch broker account:', sanitizeErrorMessage(err));
     }
     
     // Global Kill Switch Check

@@ -9,6 +9,7 @@ import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js
 import { computeTradeRealizedNetPnl, handleDailyLossPostEventCheck } from '../daily-loss-guard.js';
 import { recordPropFirmTradeClosure } from '../prop-firm-adaptive-risk.js';
 import { verifyAdminAuth } from '../auth-admin.js';
+import { applyStrictCorsHeaders } from '../security-http.js';
 
 async function sendTelegramMessage(chatId: string | number, text: string): Promise<boolean> {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -34,8 +35,10 @@ async function sendTelegramMessage(chatId: string | number, text: string): Promi
 }
 
 const getSupabase = () => {
-  const url = process.env.VITE_SUPABASE_URL || "https://wkujrqmxivljnuvumfau.supabase.co";
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const fallbackKey = process.env.NODE_ENV === 'production' ? '' : (process.env.VITE_SUPABASE_ANON_KEY || '');
+  const key = serviceRoleKey || fallbackKey;
   if (!url || !key) {
     throw new Error('Supabase configuration missing');
   }
@@ -45,10 +48,7 @@ const getSupabase = () => {
 };
 
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
-  const supabase = supabaseOverride || getSupabase();
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  applyStrictCorsHeaders(req, res, "POST, OPTIONS");
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
@@ -57,6 +57,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
+
+  const supabase = supabaseOverride || getSupabase();
 
   let authenticatedUserId: string | null = null;
   try {

@@ -595,9 +595,41 @@ export default function App() {
   ]);
 
   const ADMIN_EMAIL = "gaks6535@gmail.com";
+  const [isAppAdmin, setIsAppAdmin] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const checkAdminMembership = async () => {
+      const uid = session?.user?.id;
+      const email = session?.user?.email?.trim().toLowerCase();
+      if (!uid) {
+        if (active) setIsAppAdmin(false);
+        return;
+      }
+      if (email === ADMIN_EMAIL) {
+        if (active) setIsAppAdmin(true);
+        return;
+      }
+      try {
+        const { data } = await supabase
+          .from('app_admins')
+          .select('user_id')
+          .eq('user_id', uid)
+          .maybeSingle();
+        if (active) setIsAppAdmin(Boolean(data?.user_id));
+      } catch {
+        if (active) setIsAppAdmin(false);
+      }
+    };
+    void checkAdminMembership();
+    return () => {
+      active = false;
+    };
+  }, [session?.user?.id, session?.user?.email]);
+
   const isAdmin = useMemo(() => {
-    return userProfile?.role === "admin" || session?.user?.email?.trim().toLowerCase() === ADMIN_EMAIL;
-  }, [userProfile, session]);
+    return isAppAdmin || session?.user?.email?.trim().toLowerCase() === ADMIN_EMAIL;
+  }, [isAppAdmin, session]);
 
   // Enforce access control on admin-only & authenticated tabs
   useEffect(() => {
@@ -712,7 +744,7 @@ export default function App() {
         .select('*')
         .eq('user_id', userId)
         .eq('status', 'active');
-      console.log(`[WATCHER LIFECYCLE] WATCHER FETCHED (loadWatchlistFromSupabase): ${JSON.stringify(data)}`);
+      console.log(`[WATCHER LIFECYCLE] WATCHER FETCHED (loadWatchlistFromSupabase): count=${Array.isArray(data) ? data.length : 0}`);
 
       if (error) {
         console.warn("Could not load watchers from Supabase:", error.message);
@@ -779,24 +811,31 @@ export default function App() {
           setProfileAvatarUrl(profile.avatar_url || '');
           return profile;
         } else {
-          // Auto-provision profile with 'Free' plan state for new signups (Email, Google, OAuth)
-          const newProfile = {
+          // Auto-provision profile with safe cosmetic fields only; privileged defaults stay server-managed
+          const safeProfileInsert = {
             id: user.id,
-            email: user.email,
+            email: user.email || '',
             full_name: user.user_metadata?.full_name || user.email?.split('@')[0] || 'Gaks User',
-            subscription_plan: 'Free',
-            telegram_connected: false,
             avatar_url: user.user_metadata?.avatar_url || '',
-            created_at: new Date().toISOString(),
             updated_at: new Date().toISOString()
           };
-          await supabase.from('profiles').upsert(newProfile, { onConflict: 'id' });
-          setUserProfile(newProfile);
-          setProfileFullName(newProfile.full_name);
-          setProfilePlan('Free');
-          setProfileTelegram(false);
-          setProfileAvatarUrl(newProfile.avatar_url);
-          return newProfile;
+          const { data: createdProfile } = await supabase
+            .from('profiles')
+            .upsert(safeProfileInsert, { onConflict: 'id' })
+            .select('*')
+            .maybeSingle();
+          const hydratedProfile = createdProfile || {
+            ...safeProfileInsert,
+            email: user.email,
+            subscription_plan: 'Free',
+            telegram_connected: false,
+          };
+          setUserProfile(hydratedProfile);
+          setProfileFullName(hydratedProfile.full_name || '');
+          setProfilePlan(hydratedProfile.subscription_plan || 'Free');
+          setProfileTelegram(Boolean(hydratedProfile.telegram_connected));
+          setProfileAvatarUrl(hydratedProfile.avatar_url || '');
+          return hydratedProfile;
         }
       } catch (err) {
         console.error('Error fetching or creating profile:', err);
@@ -1433,13 +1472,12 @@ export default function App() {
     
     setIsProfileUpdating(true);
     try {
-      // NOTE: subscription_plan is intentionally EXCLUDED from client updates.
-      // Subscription plans must be updated authoritatively via trusted backend/Stripe webhooks.
-      const { data, error } = await supabase
+      // NOTE: role, subscription_plan, and telegram_connected are excluded from client updates.
+      // Privileged account and connection flags are managed authoritatively on the server.
+      const { error } = await supabase
         .from('profiles')
         .update({
           full_name: profileFullName,
-          telegram_connected: profileTelegram,
           avatar_url: profileAvatarUrl
         })
         .eq('id', session.user.id);
@@ -1452,7 +1490,6 @@ export default function App() {
       setUserProfile({
         ...userProfile,
         full_name: profileFullName,
-        telegram_connected: profileTelegram,
         avatar_url: profileAvatarUrl
       });
       triggerNotification("Profile details saved successfully!", "success");
@@ -1662,7 +1699,7 @@ export default function App() {
         .from('watchers')
         .select('id, status, selected_pair, selected_timeframe, trade_status, active_trade_id, direction, entry_price, stop_loss, take_profit, opened_at, cooldown_until, last_scan_at, last_analyzed_closed_candle_time, last_signal_data, zone_data, zone_status, zone_high, zone_low, zone_type, zone_invalidation_level')
         .eq('user_id', userId);
-      console.log(`[WATCHER LIFECYCLE] WATCHER FETCHED (loadWatcherStatus): ${JSON.stringify(data)}`);
+      console.log(`[WATCHER LIFECYCLE] WATCHER FETCHED (loadWatcherStatus): count=${Array.isArray(data) ? data.length : 0}`);
         
       if (data) {
         const anyActive = data.some(w => w.status === 'active');

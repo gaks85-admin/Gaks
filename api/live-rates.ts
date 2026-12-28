@@ -4,6 +4,10 @@ import { getSupabase } from '../lib/supabase-server.js';
 import { determineMarketBias, Candle } from '../src/lib/strategy-engine.js';
 import { toCanonicalSymbol, toDisplaySymbol } from '../lib/market-utils.js';
 import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
+import { applyStrictCorsHeaders, getClientIp, liveRatesRateLimiter } from '../src/lib/security-http.js';
+
+const ALLOWED_INTERVALS = new Set(['1m', '5m', '15m', '30m', '1h', '4h', '1d']);
+const ALLOWED_RANGES = new Set(['1d', '5d', '1mo', '3mo']);
 
 /**
  * Converts a canonical symbol to Yahoo Finance symbol format.
@@ -65,19 +69,57 @@ const liveRatesCacheMap = new Map<string, LiveRatesCache>();
 const CACHE_TTL_MS = 20 * 1000; // 20 seconds
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  // CORS & Cache Headers
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-  res.setHeader('Cache-Control', 'public, max-age=20, s-maxage=20, stale-while-revalidate=10');
+  applyStrictCorsHeaders(req, res, 'GET, OPTIONS');
+  res.setHeader('Cache-Control', 'private, max-age=20');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  const interval = (req.query.interval as string) || '1h';
-  const range = (req.query.range as string) || '5d';
-  const cacheKey = `${interval}_${range}`;
+  if (req.method !== 'GET') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+
+  const clientIp = getClientIp(req);
+  const rateCheck = liveRatesRateLimiter.check(`live-rates:${clientIp}`);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+    return res.status(429).json({ success: false, error: 'Too many requests. Please slow down.' });
+  }
+
+  const rawInterval = String(req.query?.interval || '1h').trim().toLowerCase();
+  const rawRange = String(req.query?.range || '5d').trim().toLowerCase();
+  const interval = ALLOWED_INTERVALS.has(rawInterval) ? rawInterval : '1h';
+  const range = ALLOWED_RANGES.has(rawRange) ? rawRange : '5d';
+
+  // Only enrich with the authenticated user's own active watcher symbols; never leak cross-user symbols
+  let authenticatedUserId: string | null = null;
+  let watcherSymbols: string[] = [];
+  const authHeader = String(req?.headers?.authorization || req?.headers?.Authorization || '');
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (bearerToken) {
+    try {
+      const supabase = getSupabase();
+      const { data: userRes } = await supabase.auth.getUser(bearerToken);
+      if (userRes?.user?.id) {
+        authenticatedUserId = userRes.user.id;
+        const { data: watchers } = await supabase
+          .from('watchers')
+          .select('selected_pair')
+          .eq('user_id', authenticatedUserId)
+          .eq('status', 'active');
+        if (watchers) {
+          watcherSymbols = watchers.map((w: any) => toCanonicalSymbol(w.selected_pair)).filter(Boolean);
+        }
+      }
+    } catch (dbErr) {
+      console.warn('[Live Rates] Could not resolve user watcher pairs:', sanitizeErrorMessage(dbErr));
+    }
+  }
+
+  const uniqueSymbols = Array.from(new Set([...DEFAULT_SYMBOLS, ...watcherSymbols])).filter(Boolean);
+  const cacheKey = `${interval}_${range}_${uniqueSymbols.slice().sort().join(',')}`;
 
   const now = Date.now();
   const cached = liveRatesCacheMap.get(cacheKey);
@@ -90,22 +132,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    let watcherSymbols: string[] = [];
-    try {
-      const supabase = getSupabase();
-      const { data: watchers } = await supabase
-        .from('watchers')
-        .select('selected_pair')
-        .eq('status', 'active');
-      if (watchers) {
-        watcherSymbols = watchers.map(w => toCanonicalSymbol(w.selected_pair));
-      }
-    } catch (dbErr) {
-      console.warn('[Live Rates] Could not fetch active watchers from Supabase:', sanitizeErrorMessage(dbErr));
-    }
-
-    const uniqueSymbols = Array.from(new Set([...DEFAULT_SYMBOLS, ...watcherSymbols])).filter(Boolean);
-
     // Fetch data from Yahoo Finance public chart endpoint
     const pairsData = await Promise.all(
       uniqueSymbols.map(async (sym) => {
@@ -114,7 +140,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const displaySymbol = toDisplaySymbol(sym);
 
         try {
-          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${interval}&range=${range}`;
+          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${encodeURIComponent(interval)}&range=${encodeURIComponent(range)}`;
           const fetchRes = await fetch(url, {
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'

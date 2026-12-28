@@ -58,6 +58,7 @@ import {
 } from "../daily-loss-guard.js";
 import { parseZoneBoundaryModeFromPrefs } from "../zone-settings.js";
 import { recordWatcherExecutionLog } from "../watcher-logger.js";
+import { applyStrictCorsHeaders } from "../security-http.js";
 
 // Set to null to honor user execution mode (default HYBRID with user-provided Gemini API key).
 const MARKET_WATCHER_DECISION_MODE_OVERRIDE: 'RULE_ONLY' | 'HYBRID' | 'AI_ONLY' | null = null;
@@ -72,11 +73,13 @@ const MARKET_WATCHER_DECISION_MODE_OVERRIDE: 'RULE_ONLY' | 'HYBRID' | 'AI_ONLY' 
  * Self-contained Supabase client initialization.
  */
 const getSupabase = () => {
-  const url = process.env.VITE_SUPABASE_URL || "https://wkujrqmxivljnuvumfau.supabase.co";
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const fallbackKey = process.env.NODE_ENV === 'production' ? '' : (process.env.VITE_SUPABASE_ANON_KEY || '');
+  const key = serviceRoleKey || fallbackKey;
   
   if (!url || !key) {
-    throw new Error('Supabase configuration missing (VITE_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
+    throw new Error('Supabase configuration missing (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
   }
 
   return createClient(url, key, {
@@ -206,11 +209,7 @@ function extractStrategyTextById(strategyTextRaw: string, strategyId?: string): 
 }
 
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
-  const supabase = supabaseOverride || getSupabase();
-  // CORS configuration
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+  applyStrictCorsHeaders(req, res, "POST, OPTIONS");
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
@@ -219,6 +218,8 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
   if (req.method !== 'POST') {
     return res.status(405).json({ success: false, error: 'Method Not Allowed' });
   }
+
+  const supabase = supabaseOverride || getSupabase();
 
   // 1. Load Environment Variables
   const twelveDataKey = process.env.TWELVE_DATA_API_KEY;
@@ -237,8 +238,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       }
     }
   } catch (err: any) {
-    console.error("Supabase connection/auth failed");
-    console.error(`Exception: ${err.message}`);
+    console.error("Supabase connection/auth failed:", sanitizeErrorMessage(err));
   }
 
   if (!authenticatedUserId) {
@@ -1939,7 +1939,7 @@ Fallback: NO_TRADE`.trim());
             };
           }
         } catch (gemErr: any) {
-          console.warn(`[Gemini Validation Error]: Rejecting trade due to Gemini failure:`, gemErr.message);
+          console.warn(`[Gemini Validation Error]: Rejecting trade due to Gemini failure:`, sanitizeErrorMessage(gemErr));
 
           const { profileStatus, diagnosticStatus, cleanErrorMessage } = classifyAndRedactGeminiError(gemErr);
 

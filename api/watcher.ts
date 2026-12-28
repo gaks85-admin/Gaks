@@ -8,41 +8,58 @@ import { sanitizeErrorMessage } from '../src/lib/secret-sanitizer.js';
 import { getSupabase } from '../lib/supabase-server.js';
 import { defaultMarketDataService } from '../src/lib/market-data-service.js';
 import { toCanonicalSymbol } from '../src/lib/market-data-gateway.js';
+import { verifyAdminAuth } from '../src/lib/auth-admin.js';
+import { applyStrictCorsHeaders, getClientIp, watcherApiRateLimiter } from '../src/lib/security-http.js';
+
+const ALLOWED_TIMEFRAMES = new Set(['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', '1M', '5M', '15M', '30M', '1H', '4H', 'DAILY']);
+
+function extractWatcherSubroute(req: any): string {
+  const rawUrl = String(req?.url || req?.path || '');
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    const stripped = pathname.replace(/^\/api\/watcher/i, '');
+    return stripped || '/';
+  } catch {
+    return rawUrl.split('?')[0].replace(/\/+$/, '') || '/';
+  }
+}
 
 export default async function handler(req: any, res: any) {
-  // CORS configuration - MUST be first to prevent "Failed to fetch" on preflight
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+  applyStrictCorsHeaders(req, res, 'GET, POST, OPTIONS, PUT, PATCH, DELETE');
 
-  // Handle preflight requests
-  if (req.method === "OPTIONS") {
+  if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  console.log(`[WATCHER API] Request received: ${req.method} ${req.url}`);
+  const clientIp = getClientIp(req);
+  const rateCheck = watcherApiRateLimiter.check(`watcher-ip:${clientIp}`);
+  if (!rateCheck.allowed) {
+    res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+    return res.status(429).json({ success: false, error: 'Too many requests. Please slow down.' });
+  }
 
-  const urlPath = req.url || req.path || '';
+  const subroute = extractWatcherSubroute(req);
 
-  if (urlPath.includes('/start') || urlPath.includes('/activate')) {
+  if (subroute === '/start' || subroute === '/activate') {
     return watcherStartHandler(req, res);
   }
-  if (urlPath.includes('/stop')) {
+  if (subroute === '/stop') {
     return watcherStopHandler(req, res);
   }
-  if (urlPath.includes('/scan')) {
+  if (subroute === '/scan') {
     return watcherScanHandler(req, res);
   }
-  if (urlPath.includes('/resolve-trade')) {
+  if (subroute === '/resolve-trade') {
     return watcherResolveTradeHandler(req, res);
   }
-  if (urlPath.includes('/replay')) {
+  if (subroute === '/replay') {
     return watcherReplayHandler(req, res);
   }
-  if (urlPath.includes('/spread-settings')) {
+  if (subroute === '/spread-settings') {
     return watcherSpreadSettingsHandler(req, res);
   }
-  if (urlPath.includes('/candles')) {
+  if (subroute === '/candles') {
     try {
       const authHeader = String(req.headers?.authorization || '');
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -55,10 +72,12 @@ export default async function handler(req: any, res: any) {
         return res.status(401).json({ success: false, error: 'Invalid session token.' });
       }
       const rawPair = String(req.query?.pair || req.query?.symbol || '').trim();
-      const timeframe = String(req.query?.timeframe || req.query?.tf || 'H1').trim().toUpperCase();
-      const limit = Math.min(160, Math.max(40, Number(req.query?.limit || 100)));
-      if (!rawPair) {
-        return res.status(400).json({ success: false, error: 'pair query parameter is required.' });
+      const rawTf = String(req.query?.timeframe || req.query?.tf || 'H1').trim().toUpperCase();
+      const timeframe = ALLOWED_TIMEFRAMES.has(rawTf) ? rawTf : 'H1';
+      const parsedLimit = Number(req.query?.limit || 100);
+      const limit = Number.isFinite(parsedLimit) ? Math.min(160, Math.max(40, Math.floor(parsedLimit))) : 100;
+      if (!rawPair || rawPair.length > 24 || !/^[A-Za-z0-9/_-]+$/.test(rawPair)) {
+        return res.status(400).json({ success: false, error: 'Valid pair query parameter is required.' });
       }
       const canonical = toCanonicalSymbol(rawPair);
       const mdRes = await defaultMarketDataService.getMarketData({
@@ -80,7 +99,7 @@ export default async function handler(req: any, res: any) {
       return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
     }
   }
-  if (urlPath.includes('/prop-firm-risk')) {
+  if (subroute === '/prop-firm-risk') {
     try {
       const authHeader = String(req.headers?.authorization || '');
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -135,8 +154,16 @@ export default async function handler(req: any, res: any) {
       return res.status(500).json({ success: false, error: sanitizeErrorMessage(err) });
     }
   }
-  if (urlPath.includes('/test-rule-consistency')) {
+  if (subroute === '/test-rule-consistency') {
     try {
+      const supabase = getSupabase();
+      const adminCheck = await verifyAdminAuth(req, supabase);
+      if (!adminCheck.isAdmin) {
+        return res.status(adminCheck.statusCode || 403).json({
+          success: false,
+          error: adminCheck.error || 'Forbidden'
+        });
+      }
       const { runRulePipelineConsistencyTestSuite } = await import('../src/lib/rule-pipeline-consistency-test-suite.js');
       const results = runRulePipelineConsistencyTestSuite();
       const allPassed = results.every((r: any) => r.passed);
@@ -151,5 +178,5 @@ export default async function handler(req: any, res: any) {
     }
   }
 
-  return res.status(404).json({ success: false, error: `Watcher sub-route not found: ${urlPath}` });
+  return res.status(404).json({ success: false, error: 'Watcher sub-route not found.' });
 }

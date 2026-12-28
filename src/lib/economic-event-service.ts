@@ -23,7 +23,7 @@ export class EconomicEventService {
   private provider: EconomicEventProvider | null = null;
   private preEventBlockMinutes = 60; // 1 hour before
   private postEventBlockMinutes = 30; // 30 minutes after
-  private supabaseClient: any;
+  private supabaseClient: any = null;
 
   constructor(providerOrClient?: EconomicEventProvider | any, supabaseClient?: any) {
     if (providerOrClient && typeof (providerOrClient as any).from === 'function' && !supabaseClient) {
@@ -32,19 +32,6 @@ export class EconomicEventService {
     } else {
       if (supabaseClient) {
         this.supabaseClient = supabaseClient;
-      } else {
-        // Server-side initialization check: use service role if available to bypass RLS for syncs
-        const isServer = typeof process !== 'undefined' && process.env;
-        const url = isServer ? (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL) : null;
-        const serviceKey = isServer ? process.env.SUPABASE_SERVICE_ROLE_KEY : null;
-
-        if (isServer && url && serviceKey) {
-          this.supabaseClient = createClient(url, serviceKey, {
-            auth: { persistSession: false, autoRefreshToken: false }
-          });
-        } else {
-          this.supabaseClient = getSupabase();
-        }
       }
 
       if (providerOrClient && typeof (providerOrClient as any).getUpcomingEvents === 'function') {
@@ -54,6 +41,24 @@ export class EconomicEventService {
         this.provider = new FinanceCalendarProvider();
       }
     }
+  }
+
+  private getClient(): any {
+    if (this.supabaseClient) {
+      return this.supabaseClient;
+    }
+    const isServer = typeof process !== 'undefined' && process.env;
+    const url = isServer ? (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL) : null;
+    const serviceKey = isServer ? process.env.SUPABASE_SERVICE_ROLE_KEY : null;
+
+    if (isServer && url && serviceKey) {
+      this.supabaseClient = createClient(url, serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false }
+      });
+    } else {
+      this.supabaseClient = getSupabase();
+    }
+    return this.supabaseClient;
   }
 
   setProvider(provider: EconomicEventProvider) {
@@ -112,7 +117,7 @@ export class EconomicEventService {
       records.forEach(r => uniqueRecordsMap.set(r.provider_event_id, r));
       const uniqueRecords = Array.from(uniqueRecordsMap.values());
 
-      const { error } = await this.supabaseClient
+      const { error } = await this.getClient()
         .from('economic_events')
         .upsert(uniqueRecords, { onConflict: 'provider_event_id' });
 
@@ -154,7 +159,7 @@ export class EconomicEventService {
     const windowEnd = new Date(now.getTime() + pre * 60000).toISOString();
 
     try {
-      const query: any = this.supabaseClient
+      const query: any = this.getClient()
         .from('economic_events')
         .select('*')
         .in('currency', currencies)

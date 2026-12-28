@@ -1,5 +1,4 @@
 import { getSupabase } from '../../lib/supabase-server.js';
-const defaultSupabase = getSupabase();
 
 export type LearningTier = 'INSUFFICIENT_DATA' | 'WEAK_SAMPLE' | 'ELIGIBLE' | 'STRONG_SAMPLE';
 export type PerformanceClassification = 'HEALTHY' | 'NEUTRAL' | 'DETERIORATING' | 'POOR' | 'INSUFFICIENT_DATA';
@@ -32,7 +31,7 @@ export interface AdaptiveLearningResult {
  * Fetches completed trades for adaptive learning, ensuring strict user isolation.
  */
 export async function fetchCompletedTradesForAdaptiveLearning(supabase: any, userId: string, preferredSource?: 'THEORETICAL' | 'PAPER' | 'LIVE'): Promise<any[]> {
-  const client = supabase || defaultSupabase;
+  const client = supabase || getSupabase();
   if (!userId) return [];
 
   const source = preferredSource || process.env.EXECUTION_MODE || 'THEORETICAL';

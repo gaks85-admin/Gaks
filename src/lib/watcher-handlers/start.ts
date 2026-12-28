@@ -21,31 +21,25 @@ import { resolveAuthoritativeAccountConfig } from '../account-config-resolver.js
 import { evaluateAndEnforceDailyLossGate } from '../daily-loss-guard.js';
 import { parseZoneBoundaryModeFromPrefs } from '../zone-settings.js';
 import { verifyAdminAuth } from '../auth-admin.js';
+import { applyStrictCorsHeaders } from '../security-http.js';
 
 /**
  * Self-contained Supabase client initialization.
- * Uses environment variables for URL and Service Role Key (or Anon Key as fallback).
  */
-const getSupabase = (token?: string) => {
-  const url = process.env.VITE_SUPABASE_URL || "https://wkujrqmxivljnuvumfau.supabase.co";
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY;
-  
-  if (!url || !key) {
-    throw new Error('Supabase configuration missing (VITE_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
-  }
+const getSupabase = () => {
+  const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "";
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+  const fallbackKey = process.env.NODE_ENV === 'production' ? '' : (process.env.VITE_SUPABASE_ANON_KEY || "");
+  const key = serviceRoleKey || fallbackKey;
 
-  const headers: Record<string, string> = {};
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+  if (!url || !key) {
+    throw new Error('Supabase configuration missing (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required)');
   }
 
   return createClient(url, key, {
     auth: {
       persistSession: false,
       autoRefreshToken: false
-    },
-    global: {
-      headers
     }
   });
 };
@@ -146,15 +140,13 @@ function extractActiveStrategyDetails(strategyText: string) {
 }
 
 export default async function handler(req: any, res: any, supabaseOverride?: any) {
-  let supabase = supabaseOverride || getSupabase();
-  // CORS configuration
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With");
+  applyStrictCorsHeaders(req, res, "POST, OPTIONS");
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
   }
+
+  let supabase = supabaseOverride || getSupabase();
 
   const requestedUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
   let selectedPair = req.body?.selectedPair;
@@ -377,9 +369,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       .maybeSingle();
 
     if (prefsError) {
-      console.warn("[Watcher Start] Trading preferences query error:", prefsError.message);
+      console.warn("[Watcher Start] Trading preferences query error:", sanitizeErrorMessage(prefsError));
     }
-    console.log("[Watcher Start] Trading preferences result:", JSON.stringify(prefsRecord, null, 2));
+    console.log("[Watcher Start] Trading preferences loaded:", {
+      found: Boolean(prefsRecord),
+      accountType: prefsRecord?.account_type || null,
+      hasStrategy: Boolean(prefsRecord?.strategy_text),
+    });
 
     const spreadSettings = normalizeSpreadProtectionSettings(prefsRecord);
     const pairUnitSpec = tryGetSpreadUnitSpec(selectedPair);
@@ -436,11 +432,12 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           console.log("[Watcher Start] Populated strategy_summary:", summary);
         }
       } catch (sumErr: any) {
-        console.error("[Watcher Start] Failed to populate strategy_summary:", sumErr.message);
+        const safeSumErr = sanitizeErrorMessage(sumErr);
+        console.error("[Watcher Start] Failed to populate strategy_summary:", safeSumErr);
         if (sumErr.errorType === 'INVALID_CREDENTIALS' || sumErr.errorType === 'QUOTA_EXHAUSTED' || sumErr.errorType === 'PERMISSION_ERROR') {
           return res.status(400).json({
             success: false,
-            error: `Gemini API Error (${sumErr.errorType}): ${sumErr.message}`,
+            error: `Gemini API Error (${sumErr.errorType}): ${safeSumErr}`,
             errorType: sumErr.errorType,
             failedAtStep: "Strategy Summarizer"
           });
@@ -477,8 +474,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
     }
 
-    // Limit standard users to only one active watcher, while allowing unlimited active watchers for admins.
-    const userRole = (profile?.role === 'admin' || profile?.email?.trim().toLowerCase() === 'gaks6535@gmail.com') ? 'admin' : 'user';
+    // Limit standard users to only one active watcher, while allowing unlimited active watchers for verified admins.
+    const adminAuthCheck = await verifyAdminAuth(req, supabase);
+    const userRole = adminAuthCheck.isAdmin ? 'admin' : 'user';
 
     console.log("[Watcher Start] Checking existing active watchers...");
     const { data: existingActiveWatchers, error: watchersFetchError } = await supabase
@@ -609,7 +607,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
           });
         }
       } catch (validationErr: any) {
-        console.warn("[Watcher Start] Warning during Twelve Data symbol validation check:", validationErr.message || validationErr);
+        console.warn("[Watcher Start] Warning during Twelve Data symbol validation check:", sanitizeErrorMessage(validationErr));
         // Continue anyway if it's a transient network/fetch error to avoid blocking the user
       }
     }
@@ -659,7 +657,13 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       last_scan_at: null,
       updated_at: nowString
     };
-    console.log("[Watcher Start] Watcher data payload:", JSON.stringify(watcherData, null, 2));
+    console.log("[Watcher Start] Watcher data payload:", JSON.stringify({
+      user_id: watcherData.user_id,
+      status: watcherData.status,
+      selected_pair: watcherData.selected_pair,
+      selected_timeframe: watcherData.selected_timeframe,
+      scan_interval_minutes: watcherData.scan_interval_minutes,
+    }));
 
     console.log("[Watcher Activation] Reached UPSERT");
     const { error: watchersError, data: insertData } = await supabase
@@ -668,19 +672,19 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       .select();
 
     if (watchersError) {
-      console.error("[Watcher Start] Failed to write to watchers table:", watchersError.message);
-      await sendTelegramMessage(telegramChatId, `❌ *Market Watcher Activation Failed*\n\nReason: Failed to write watcher state to DB: ${watchersError.message}`);
+      const safeDbErr = sanitizeErrorMessage(watchersError);
+      console.error("[Watcher Start] Failed to write to watchers table:", safeDbErr);
+      await sendTelegramMessage(telegramChatId, "❌ *Market Watcher Activation Failed*\n\nReason: Failed to persist watcher configuration. Please retry.");
       console.log("[Watcher Activation] FAILED at Step 12:", {
         step: 12,
-        reason: "Failed to write watcher state to DB: " + watchersError.message,
+        reason: safeDbErr,
         user_id: userId,
         selected_pair: selectedPair,
         selected_timeframe: finalTimeframe
       });
       return res.status(500).json({
         success: false,
-        error: "Failed to write watcher state to DB: " + watchersError.message,
-        details: watchersError
+        error: "Failed to write watcher state to DB: " + safeDbErr
       });
     }
     console.log("[Watcher Start] Watcher upsert successful.");

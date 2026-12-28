@@ -13,24 +13,31 @@ import telegramWebhookHandler from './api/telegram/webhook.ts';
 import signalBacktestHandler from './api/backtest/signals.ts';
 import geminiKeysHandler from './api/gemini/keys.ts';
 import { sanitizeErrorMessage } from './src/lib/secret-sanitizer.ts';
+import { applyStrictCorsHeaders } from './src/lib/security-http.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+  // Scoped higher payload limit solely for admin historical dataset CSV/candle uploads
+  const datasetJsonParser = express.json({ limit: '25mb' });
+  const defaultJsonParser = express.json({ limit: '1mb' });
+  const defaultUrlencodedParser = express.urlencoded({ extended: true, limit: '1mb' });
 
-  // Global CORS middleware (skip authenticated endpoints that enforce an explicit origin allowlist)
   app.use((req, res, next) => {
-    if (req.path.startsWith('/api/telegram/disconnect') || req.path.startsWith('/api/gemini/keys')) {
-      return next();
+    if (req.path.startsWith('/api/admin/backtest/datasets')) {
+      return datasetJsonParser(req, res, next);
     }
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS, PUT, PATCH, DELETE');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    return defaultJsonParser(req, res, next);
+  });
+  app.use(defaultUrlencodedParser);
+
+  // Strict origin-allowlisted CORS & standard HTTP security headers
+  app.use((req, res, next) => {
+    applyStrictCorsHeaders(req, res, 'GET, POST, OPTIONS, PUT, PATCH, DELETE');
     if (req.method === 'OPTIONS') {
       return res.status(200).end();
     }
