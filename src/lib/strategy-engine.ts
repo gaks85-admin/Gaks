@@ -1,4 +1,4 @@
-import { ParsedStrategy } from './strategy-parser.js';
+import type { ParsedStrategy } from './strategy-parser.js';
 
 export interface Candle {
   timestamp: number | string;

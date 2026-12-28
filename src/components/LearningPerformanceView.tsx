@@ -18,7 +18,7 @@ import {
   AlertOctagon,
   Target
 } from 'lucide-react';
-import { PerformanceSnapshot, PerformanceBreakdownItem } from '../lib/performance-snapshot';
+import type { PerformanceSnapshot, PerformanceBreakdownItem } from '../lib/performance-snapshot';
 import { LearningStatus } from '../lib/learning-status';
 
 export interface LearningPerformanceViewProps {

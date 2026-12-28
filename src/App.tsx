@@ -205,8 +205,10 @@ export default function App() {
   // Theme State
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
-      const saved = localStorage.getItem('gaks_theme');
-      if (saved === 'light' || saved === 'dark') return saved;
+      try {
+        const saved = localStorage.getItem('gaks_theme');
+        if (saved === 'light' || saved === 'dark') return saved;
+      } catch (_) {}
     }
     return 'dark';
   });
@@ -219,7 +221,9 @@ export default function App() {
       root.classList.remove('dark');
     }
     root.style.colorScheme = theme;
-    localStorage.setItem('gaks_theme', theme);
+    try {
+      localStorage.setItem('gaks_theme', theme);
+    } catch (_) {}
   }, [theme]);
 
   const toggleTheme = () => {
@@ -909,7 +913,9 @@ export default function App() {
         setTelegramSuccessMessage(null);
         setTelegramErrorMessage(null);
         setWatchlist([]);
-        localStorage.removeItem('gaks_watchlist');
+        try {
+          localStorage.removeItem('gaks_watchlist');
+        } catch (_) {}
       }
     });
 
