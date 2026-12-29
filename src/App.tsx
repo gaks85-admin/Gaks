@@ -3740,6 +3740,7 @@ export default function App() {
               handleDisconnectTelegram={handleDisconnectTelegram}
               telegramSuccessMessage={telegramSuccessMessage}
               telegramErrorMessage={telegramErrorMessage}
+              telegramPendingLink={telegramPendingLink}
               isWatcherActive={isWatcherActive}
               watcherTradeStatus={watcherTradeStatus}
               watcherSearch={watcherSearch}

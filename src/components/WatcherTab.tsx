@@ -45,7 +45,9 @@ export interface WatcherTabProps {
     connected: boolean;
     telegram_username?: string | null;
     telegram_user_id?: string | null;
+    telegram_user_id_masked?: string | null;
     telegram_chat_id?: string | null;
+    telegram_chat_id_masked?: string | null;
   } | null;
   isTelegramConnecting: boolean;
   isTelegramDisconnecting?: boolean;
@@ -53,6 +55,7 @@ export interface WatcherTabProps {
   handleDisconnectTelegram?: () => Promise<void> | void;
   telegramSuccessMessage?: string | null;
   telegramErrorMessage?: string | null;
+  telegramPendingLink?: { deepLink: string; expiresAt?: string | null } | null;
   isWatcherActive: boolean;
   watcherTradeStatus: string;
   watcherSearch: string;
@@ -112,6 +115,7 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
   handleDisconnectTelegram,
   telegramSuccessMessage = null,
   telegramErrorMessage = null,
+  telegramPendingLink = null,
   isWatcherActive,
   watcherTradeStatus,
   watcherSearch,
@@ -161,8 +165,14 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
     if (telegramConnection?.telegram_user_id) {
       return `ID: ${telegramConnection.telegram_user_id}`;
     }
+    if (telegramConnection?.telegram_user_id_masked) {
+      return `ID: ${telegramConnection.telegram_user_id_masked}`;
+    }
     if (telegramConnection?.telegram_chat_id) {
       return `Chat ID: ${telegramConnection.telegram_chat_id}`;
+    }
+    if (telegramConnection?.telegram_chat_id_masked) {
+      return `Chat ID: ${telegramConnection.telegram_chat_id_masked}`;
     }
     return null;
   }, [telegramConnection]);
@@ -324,21 +334,35 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={handleConnectTelegram}
-                disabled={isTelegramConnecting}
-                className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-full text-xs font-bold bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-50"
-              >
-                {isTelegramConnecting ? (
-                  <div className="w-3.5 h-3.5 rounded-full border-2 border-white dark:border-black border-t-transparent animate-spin"></div>
-                ) : (
-                  <>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+                {telegramPendingLink?.deepLink && (
+                  <a
+                    href={telegramPendingLink.deepLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-full text-xs font-bold border border-zinc-900 dark:border-zinc-100 bg-white dark:bg-zinc-900 text-zinc-950 dark:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 active:scale-95 transition-all flex items-center gap-1.5 whitespace-nowrap"
+                  >
                     <Send className="w-3.5 h-3.5" />
-                    <span>Connect Telegram</span>
-                  </>
+                    <span>Open @Gaksai_bot</span>
+                  </a>
                 )}
-              </button>
+
+                <button
+                  type="button"
+                  onClick={handleConnectTelegram}
+                  disabled={isTelegramConnecting}
+                  className="w-full sm:w-auto justify-center px-5 py-2.5 rounded-full text-xs font-bold bg-zinc-950 dark:bg-white text-white dark:text-black hover:bg-zinc-800 dark:hover:bg-zinc-200 active:scale-95 transition-all flex items-center gap-1.5 cursor-pointer shadow-md disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isTelegramConnecting ? (
+                    <div className="w-3.5 h-3.5 rounded-full border-2 border-white dark:border-black border-t-transparent animate-spin"></div>
+                  ) : (
+                    <>
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Connect Telegram</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         ) : (

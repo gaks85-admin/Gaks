@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS public.telegram_delivery_logs (
   telegram_message_id BIGINT NULL,
   http_status INTEGER NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
-  error_code INTEGER NULL,
+  error_code TEXT NULL,
   error_description TEXT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   delivered_at TIMESTAMPTZ NULL
@@ -100,6 +100,6 @@ CREATE POLICY "Users can read own telegram_delivery_logs"
   TO authenticated
   USING (auth.uid() = user_id OR public.is_admin());
 
-REVOKE ALL ON TABLE public.telegram_delivery_logs FROM anon;
+REVOKE ALL ON TABLE public.telegram_delivery_logs FROM anon, authenticated;
 GRANT SELECT ON TABLE public.telegram_delivery_logs TO authenticated;
 GRANT ALL ON TABLE public.telegram_delivery_logs TO service_role;
