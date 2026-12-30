@@ -9,7 +9,8 @@ import { toCanonicalSymbol, toDisplaySymbol } from '../market-data-gateway.js';
 import { compileStrategy } from '../strategy-compiler.js';
 import { extractMarketStructure } from '../market-structure-engine.js';
 import { resolveHigherTimeframeTrend } from '../htf-trend-engine.js';
-import { identifyMarkedZone, identifySupplyAndDemandZones, attachZoneDiscoveryContext } from '../zone-engine.js';
+import { identifyMarkedZone, identifySupplyAndDemandZones, attachZoneDiscoveryContext, normalizeCandleTimestamp } from '../zone-engine.js';
+import { persistDiscoveredZones, ensureDeterministicZoneKey } from '../market-zones-repository.js';
 import { redactSecretsInText, sanitizeErrorMessage, sanitizeObjectForLog } from '../secret-sanitizer.js';
 import {
   formatSpreadNumber,
@@ -745,19 +746,20 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       });
 
       if (candlesRes.isValid && candlesRes.candles && candlesRes.candles.length >= 10) {
+        const closedCandles = candlesRes.candles.length > 2 ? candlesRes.candles.slice(0, -1) : candlesRes.candles;
         const zoneBoundaryMode = parseZoneBoundaryModeFromPrefs(prefsRecord);
         const compiledStrategy = compileStrategy(strategyDetails.text);
         const marketStructure = extractMarketStructure(
-          candlesRes.candles,
+          closedCandles,
           compiledStrategy.blueprint || compiledStrategy.detector_validation?.supported_detectors,
-          { zoneBoundaryMode }
+          { zoneBoundaryMode, pair: canonicalSym, timeframe: finalTimeframe, hasFormingCandle: false }
         );
         marketStructure.pair = canonicalSym;
         marketStructure.timeframe = finalTimeframe;
         marketStructure.zoneBoundaryMode = zoneBoundaryMode;
         const htfTrendResult = await resolveHigherTimeframeTrend(
           canonicalSym,
-          candlesRes.candles,
+          closedCandles,
           finalTimeframe,
           { preferredHtf: compiledStrategy.compiled_rules?.preferred_htf || 'H4' }
         );
@@ -769,11 +771,65 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         marketStructure.htfCandles = htfTrendResult.htfCandles;
         marketStructure.htfMarketStructure = htfTrendResult.htfMarketStructure;
 
-        const latestCandle = candlesRes.candles[candlesRes.candles.length - 1];
-        const activePrice = latestCandle?.close || 0;
+        const latestClosedCandle = closedCandles[closedCandles.length - 1];
+        const activePrice = latestClosedCandle?.close || 0;
 
-        const zoneDiscovery = identifySupplyAndDemandZones(candlesRes.candles, marketStructure, compiledStrategy, activePrice, undefined, { zoneBoundaryMode });
+        const zoneDiscovery = identifySupplyAndDemandZones(
+          closedCandles,
+          marketStructure,
+          compiledStrategy,
+          activePrice,
+          [],
+          { zoneBoundaryMode, includeIneligible: true, hasFormingCandle: false }
+        );
         const markedZone = zoneDiscovery.primaryZone;
+
+        // Non-destructively classify and persist ALL discovered valid zones on watcher start
+        if (zoneDiscovery.allZones.length > 0) {
+          const allInitialZones = zoneDiscovery.allZones.map((z) => {
+            const key = ensureDeterministicZoneKey(z, canonicalSym, finalTimeframe);
+            const isCounterHtf =
+              htfTrendResult.confidence >= 70 && (
+                (htfTrendResult.trend === 'BEARISH' && z.direction === 'BUY') ||
+                (htfTrendResult.trend === 'BULLISH' && z.direction === 'SELL')
+              );
+            return {
+              ...z,
+              zoneKey: key,
+              symbol: canonicalSym,
+              timeframe: finalTimeframe,
+              htfTrend: htfTrendResult.trend,
+              htfAligned: !isCounterHtf,
+              tradeQualified: isCounterHtf ? false : z.tradeQualified,
+              tradeBlockReason: isCounterHtf
+                ? (z.tradeBlockReason || `Counter-HTF zone: ${htfTrendResult.timeframe} trend is ${htfTrendResult.trend}`)
+                : z.tradeBlockReason,
+              status: z.status || 'WAITING_FOR_TAP'
+            };
+          });
+          zoneDiscovery.allZones = allInitialZones;
+
+          const persistRes = await persistDiscoveredZones(
+            supabase,
+            savedWatcherRow.id,
+            userId,
+            allInitialZones,
+            {
+              symbol: canonicalSym,
+              timeframe: finalTimeframe,
+              htfTrend: htfTrendResult.trend,
+              candleTime: normalizeCandleTimestamp(latestClosedCandle?.timestamp),
+              priceAtTransition: Number(activePrice) || null,
+              reason: 'Initial watcher activation zone discovery'
+            }
+          );
+          if (!persistRes.ok) {
+            console.error(`[MARKET_ZONES START ERROR] Watcher ID ${savedWatcherRow.id}: ${persistRes.errors.join(' | ')}`);
+          } else {
+            console.log(`[MARKET_ZONES START] Watcher ID ${savedWatcherRow.id}: Persisted ${persistRes.persistedZones.length} independent zone(s).`);
+          }
+        }
+
         if (markedZone) {
           markedZone.status = 'WAITING_FOR_TAP';
           const enrichedZone = attachZoneDiscoveryContext(markedZone, zoneDiscovery);
@@ -790,7 +846,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
             updated_at: nowString
           }).eq("id", savedWatcherRow.id);
 
-          initialTrendNotice = `\n\n*HTF Trend:* ${htfTrendResult.timeframe} ${htfTrendResult.trend}\n*Marked Zone:* ${enrichedZone.type} [${enrichedZone.low} - ${enrichedZone.high}] (${enrichedZone.direction})\n*Status:* WAITING FOR RETEST 🎯 (Price: ${activePrice})`;
+          initialTrendNotice = `\n\n*HTF Trend:* ${htfTrendResult.timeframe} ${htfTrendResult.trend}\n*Marked Zone:* ${enrichedZone.type} [${enrichedZone.low} - ${enrichedZone.high}] (${enrichedZone.direction})\n*Status:* WAITING FOR RETEST 🎯 (Closed Price: ${activePrice})`;
           console.log(`[Watcher Activation Zone Markout] Watcher ID ${savedWatcherRow.id}: Immediately marked ${enrichedZone.type} [${enrichedZone.low} - ${enrichedZone.high}] (${enrichedZone.direction}) with ${zoneDiscovery.allZones.length} Supply/Demand zone(s).`);
         } else {
           if (htfTrendResult.trend === 'SIDEWAYS' || htfTrendResult.allowedDirection === 'NONE') {

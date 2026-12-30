@@ -12,10 +12,148 @@ export interface SupplyDemandChartProps {
   candles?: ChartCandleLike[];
   primaryZone?: (ChartZoneProjectionInput & { tradeBlockReason?: string | null }) | null;
   markedZones?: Array<ChartZoneProjectionInput & { tradeBlockReason?: string | null }>;
+  persistedZones?: Array<ChartZoneProjectionInput & { tradeBlockReason?: string | null }>;
   srLevels?: ChartZoneProjectionInput[];
   currentPrice?: number;
   loading?: boolean;
   height?: number;
+}
+
+interface ZoneVisualStyle {
+  label: string;
+  shortLabel: string;
+  stroke: string;
+  fill: string;
+  text: string;
+  fillOpacity: number;
+  strokeDash?: string;
+  badgeClass: string;
+  dotClass: string;
+}
+
+function getZoneVisualStyle(
+  displayState: string,
+  direction: 'BUY' | 'SELL',
+  isHighlighted: boolean
+): ZoneVisualStyle {
+  const isSupply = direction === 'SELL';
+  const baseHue = isSupply ? '#f43f5e' : '#10b981';
+  const baseText = isSupply ? '#e11d48' : '#059669';
+
+  switch (displayState) {
+    case 'FRESH':
+      return {
+        label: 'Fresh',
+        shortLabel: 'FRESH',
+        stroke: baseHue,
+        fill: baseHue,
+        text: baseText,
+        fillOpacity: isHighlighted ? 0.24 : 0.16,
+        badgeClass: isSupply
+          ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+          : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35',
+        dotClass: isSupply ? 'bg-rose-500' : 'bg-emerald-500'
+      };
+    case 'WAITING_FOR_TAP':
+      return {
+        label: 'Waiting for Tap',
+        shortLabel: 'WAITING',
+        stroke: baseHue,
+        fill: baseHue,
+        text: baseText,
+        fillOpacity: isHighlighted ? 0.20 : 0.12,
+        strokeDash: '5 2',
+        badgeClass: isSupply
+          ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/25'
+          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25',
+        dotClass: isSupply ? 'bg-rose-400' : 'bg-emerald-400'
+      };
+    case 'TOUCHED_MINIMAL':
+      return {
+        label: 'Minimally Touched',
+        shortLabel: 'TOUCHED',
+        stroke: '#0ea5e9',
+        fill: '#0ea5e9',
+        text: '#0284c7',
+        fillOpacity: isHighlighted ? 0.22 : 0.13,
+        badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+        dotClass: 'bg-sky-500'
+      };
+    case 'PARTIALLY_MITIGATED':
+      return {
+        label: 'Partially Mitigated',
+        shortLabel: 'PARTIAL',
+        stroke: '#f59e0b',
+        fill: '#f59e0b',
+        text: '#d97706',
+        fillOpacity: isHighlighted ? 0.20 : 0.12,
+        strokeDash: '4 3',
+        badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
+        dotClass: 'bg-amber-500'
+      };
+    case 'AWAITING_REJECTION':
+      return {
+        label: 'Awaiting Rejection',
+        shortLabel: 'AWAIT REJ',
+        stroke: '#8b5cf6',
+        fill: '#8b5cf6',
+        text: '#7c3aed',
+        fillOpacity: isHighlighted ? 0.22 : 0.13,
+        strokeDash: '3 2',
+        badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+        dotClass: 'bg-violet-500'
+      };
+    case 'CONFIRMED':
+      return {
+        label: 'Confirmed',
+        shortLabel: 'CONFIRMED',
+        stroke: isSupply ? '#be123c' : '#047857',
+        fill: isSupply ? '#f43f5e' : '#10b981',
+        text: isSupply ? '#be123c' : '#047857',
+        fillOpacity: isHighlighted ? 0.28 : 0.18,
+        badgeClass: isSupply
+          ? 'bg-rose-600/20 text-rose-800 dark:text-rose-200 border-rose-500/50'
+          : 'bg-emerald-600/20 text-emerald-800 dark:text-emerald-200 border-emerald-500/50',
+        dotClass: isSupply ? 'bg-rose-600' : 'bg-emerald-600'
+      };
+    case 'FULLY_MITIGATED':
+      return {
+        label: 'Fully Mitigated',
+        shortLabel: 'MITIGATED',
+        stroke: '#64748b',
+        fill: '#64748b',
+        text: '#475569',
+        fillOpacity: isHighlighted ? 0.14 : 0.07,
+        strokeDash: '2 4',
+        badgeClass: 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-400/30',
+        dotClass: 'bg-slate-400'
+      };
+    case 'INVALIDATED':
+      return {
+        label: 'Invalidated',
+        shortLabel: 'INVALID',
+        stroke: '#ef4444',
+        fill: '#7f1d1d',
+        text: '#b91c1c',
+        fillOpacity: isHighlighted ? 0.12 : 0.05,
+        strokeDash: '2 3',
+        badgeClass: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/25 line-through',
+        dotClass: 'bg-red-500'
+      };
+    case 'EXPIRED':
+    default:
+      return {
+        label: 'Expired',
+        shortLabel: 'EXPIRED',
+        stroke: '#71717a',
+        fill: '#71717a',
+        text: '#52525b',
+        fillOpacity: isHighlighted ? 0.10 : 0.05,
+        strokeDash: '1 4',
+        badgeClass: 'bg-zinc-500/10 text-zinc-500 dark:text-zinc-400 border-zinc-400/25',
+        dotClass: 'bg-zinc-400'
+      };
+  }
 }
 
 function formatAxisPrice(value: number, pair: string): string {
@@ -35,6 +173,7 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
   candles = [],
   primaryZone,
   markedZones,
+  persistedZones,
   srLevels = [],
   currentPrice,
   loading = false,
@@ -58,34 +197,33 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
     return valid.slice(-80);
   }, [candles]);
 
+  // Combine persistedZones (authoritative multi-zone source), markedZones, and primaryZone
+  // deduplicated strictly by deterministic zoneKey (or id) so duplicates never overlap.
   const combinedZones = useMemo(() => {
-    const list: Array<ChartZoneProjectionInput & { tradeBlockReason?: string | null }> = [];
-    if (Array.isArray(markedZones) && markedZones.length > 0) {
-      for (const z of markedZones) {
-        if (!z || typeof z.high !== 'number' || typeof z.low !== 'number') continue;
-        if (primaryZone && primaryZone.id && z.id === primaryZone.id) {
-          list.push({ ...z, ...primaryZone });
-        } else {
-          list.push(z);
-        }
+    const byKey = new Map<string, ChartZoneProjectionInput & { tradeBlockReason?: string | null }>();
+    const addZone = (z?: (ChartZoneProjectionInput & { tradeBlockReason?: string | null }) | null) => {
+      if (!z || typeof z.high !== 'number' || typeof z.low !== 'number') return;
+      const key = (z.zoneKey || z.id || `${z.direction || 'Z'}_${z.type || 'OB'}_${z.low}_${z.high}`).trim();
+      if (byKey.has(key)) {
+        const existing = byKey.get(key)!;
+        byKey.set(key, { ...existing, ...z, zoneKey: z.zoneKey || existing.zoneKey });
+      } else {
+        byKey.set(key, z);
       }
+    };
+
+    if (Array.isArray(markedZones)) {
+      markedZones.forEach(addZone);
     }
-    if (
-      primaryZone &&
-      typeof primaryZone.high === 'number' &&
-      typeof primaryZone.low === 'number' &&
-      !list.some(
-        (existing) =>
-          (existing.id && primaryZone.id && existing.id === primaryZone.id) ||
-          (existing.direction === primaryZone.direction &&
-            Math.abs(existing.high - primaryZone.high) < 1e-6 &&
-            Math.abs(existing.low - primaryZone.low) < 1e-6)
-      )
-    ) {
-      list.unshift(primaryZone);
+    if (Array.isArray(persistedZones)) {
+      persistedZones.forEach(addZone);
     }
-    return list;
-  }, [markedZones, primaryZone]);
+    if (primaryZone) {
+      addZone(primaryZone);
+    }
+
+    return Array.from(byKey.values());
+  }, [persistedZones, markedZones, primaryZone]);
 
   const projection = useMemo(
     () =>
@@ -131,23 +269,27 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
     return ticks;
   }, [projection.maxPrice, projection.plotTop, priceRange, plotHeight]);
 
+  const primaryKey = primaryZone?.zoneKey || primaryZone?.id || null;
+
   const activeZoneRect: ChartZoneRectProjection | null = useMemo(() => {
     if (selectedZoneId) {
-      const matched = projection.zoneRects.find((z) => z.id === selectedZoneId);
+      const matched = projection.zoneRects.find((z) => z.id === selectedZoneId || z.zoneKey === selectedZoneId);
       if (matched) return matched;
     }
-    if (primaryZone?.id) {
-      const matched = projection.zoneRects.find((z) => z.id === primaryZone.id);
+    if (primaryKey) {
+      const matched = projection.zoneRects.find((z) => z.id === primaryKey || z.zoneKey === primaryKey);
       if (matched) return matched;
     }
-    return projection.zoneRects[0] || null;
-  }, [projection.zoneRects, selectedZoneId, primaryZone]);
+    return projection.zoneRects.find((z) => !z.isTerminal) || projection.zoneRects[0] || null;
+  }, [projection.zoneRects, selectedZoneId, primaryKey]);
 
   const hoveredCandle =
     hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < displayCandles.length
       ? displayCandles[hoveredIndex]
       : null;
 
+  const activeCount = projection.zoneRects.filter((z) => !z.isTerminal).length;
+  const terminalCount = projection.zoneRects.filter((z) => z.isTerminal).length;
   const supplyCount = projection.zoneRects.filter((z) => z.direction === 'SELL').length;
   const demandCount = projection.zoneRects.filter((z) => z.direction === 'BUY').length;
 
@@ -155,8 +297,8 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
     <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/90 overflow-hidden shadow-xs">
       {/* Top Toolbar */}
       <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 bg-zinc-50/70 dark:bg-zinc-900/50">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-bold font-mono text-zinc-900 dark:text-white">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs font-bold font-mono text-zinc-900 dark:text-white mr-1">
             {pair} · {timeframe}
           </span>
           <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
@@ -165,9 +307,12 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
           <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
             Demand ({demandCount})
           </span>
+          <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-zinc-500/10 text-zinc-600 dark:text-zinc-300 border border-zinc-400/20">
+            Active {activeCount}{terminalCount > 0 ? ` · Closed ${terminalCount}` : ''}
+          </span>
           {projection.srLines.length > 0 && (
             <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20">
-              S/R Lines ({projection.srLines.length})
+              S/R ({projection.srLines.length})
             </span>
           )}
         </div>
@@ -179,10 +324,13 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
             </span>
           ) : activeZoneRect ? (
             <span>
-              Selected: [{formatAxisPrice(activeZoneRect.low, pair)} – {formatAxisPrice(activeZoneRect.high, pair)}] · {activeZoneRect.subTypeLabel}
+              [{formatAxisPrice(activeZoneRect.low, pair)} – {formatAxisPrice(activeZoneRect.high, pair)}] · {activeZoneRect.displayState.replace(/_/g, ' ')}
+              {typeof activeZoneRect.mitigationPct === 'number' && activeZoneRect.mitigationPct > 0
+                ? ` · ${Math.round(activeZoneRect.mitigationPct)}% mit.`
+                : ''}
             </span>
           ) : (
-            <span>Full-Candle Institutional Zones</span>
+            <span>Multi-Zone Institutional View</span>
           )}
         </div>
       </div>
@@ -261,7 +409,7 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
               Future
             </text>
 
-            {/* Support & Resistance Horizontal Lines (Visually Distinct from Supply/Demand Rectangles) */}
+            {/* Support & Resistance Horizontal Lines */}
             {projection.srLines.map((sr) => (
               <g key={sr.id}>
                 <line
@@ -286,15 +434,17 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
               </g>
             ))}
 
-            {/* Supply & Demand Rectangles (Origin Candle -> Future Extension) */}
+            {/* Multiple Persisted Supply & Demand Rectangles (Terminal zones stop at last candle, never projected into future) */}
             {projection.zoneRects.map((z) => {
               const isSupply = z.direction === 'SELL';
-              const isPrimary = primaryZone && (z.id === primaryZone.id || (z.high === primaryZone.high && z.low === primaryZone.low));
+              const isPrimary = Boolean(primaryKey && (z.id === primaryKey || z.zoneKey === primaryKey));
               const isSelected = activeZoneRect?.id === z.id;
-              const strokeColor = isSupply ? '#f43f5e' : '#10b981';
-              const fillColor = isSupply ? '#f43f5e' : '#10b981';
-              const fillOpacity = isPrimary || isSelected ? 0.22 : 0.12;
+              const style = getZoneVisualStyle(z.displayState, z.direction, isPrimary || isSelected);
               const labelY = Math.max(projection.plotTop + 10, z.y + 10);
+              const flags: string[] = [style.shortLabel];
+              if (!z.htfAligned && !z.isTerminal) flags.push('cHTF');
+              if (!z.strategyEligible && !z.isTerminal) flags.push('DISP');
+              if (!z.isTerminal && !z.tradeQualified && z.htfAligned && z.strategyEligible) flags.push('<75%');
 
               return (
                 <g
@@ -307,30 +457,31 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
                     y={z.y}
                     width={z.width}
                     height={z.height}
-                    fill={fillColor}
-                    fillOpacity={fillOpacity}
-                    stroke={strokeColor}
+                    fill={style.fill}
+                    fillOpacity={style.fillOpacity}
+                    stroke={style.stroke}
                     strokeWidth={isPrimary || isSelected ? '1.35' : '0.9'}
-                    strokeOpacity={isPrimary || isSelected ? 0.95 : 0.65}
+                    strokeOpacity={z.isTerminal ? 0.55 : isPrimary || isSelected ? 0.95 : 0.72}
+                    strokeDasharray={style.strokeDash}
                     rx="2"
                   />
                   {/* Origin candle anchor dot */}
                   <circle
                     cx={z.xStart}
                     cy={z.y + z.height / 2}
-                    r="2.8"
-                    fill={strokeColor}
+                    r={isPrimary || isSelected ? '3' : '2.4'}
+                    fill={style.stroke}
+                    fillOpacity={z.isTerminal ? 0.55 : 0.95}
                   />
-                  {/* Zone label inside or at top boundary */}
                   <text
-                    x={Math.min(z.xStart + 6, projection.candlePlotRight - 115)}
+                    x={Math.min(z.xStart + 6, projection.candlePlotRight - 140)}
                     y={labelY}
-                    fontSize="8.5"
-                    fill={isSupply ? '#e11d48' : '#059669'}
+                    fontSize="8"
+                    fill={style.text}
+                    fillOpacity={z.isTerminal ? 0.75 : 1}
                     className="font-mono font-bold"
                   >
-                    {isSupply ? 'SUPPLY' : 'DEMAND'} · {z.subTypeLabel}
-                    {!z.tradeQualified ? ' · Watch (<75%)' : ''}
+                    {isSupply ? 'SUPPLY' : 'DEMAND'} · {flags.join(' · ')}
                   </text>
                 </g>
               );
@@ -432,32 +583,33 @@ export const SupplyDemandChart: React.FC<SupplyDemandChartProps> = ({
         )}
       </div>
 
-      {/* Bottom Zone Strip (Lists All Marked Supply/Demand Zones) */}
+      {/* Bottom Zone Selector Strip (Independent Multi-Zone List with Lifecycle State Badges) */}
       {projection.zoneRects.length > 0 && (
-        <div className="px-3.5 py-2.5 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-900/30 flex flex-wrap items-center gap-2">
+        <div className="px-3.5 py-2.5 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/50 dark:bg-zinc-900/30 flex flex-wrap items-center gap-1.5 max-h-28 overflow-y-auto">
           {projection.zoneRects.map((z) => {
             const isSupply = z.direction === 'SELL';
             const isSelected = activeZoneRect?.id === z.id;
+            const style = getZoneVisualStyle(z.displayState, z.direction, isSelected);
             return (
               <button
                 key={z.id}
                 type="button"
                 onClick={() => setSelectedZoneId(z.id)}
-                className={`px-2.5 py-1 rounded-lg text-[10px] font-mono border transition-all flex items-center gap-1.5 cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-[10px] font-mono border transition-all flex items-center gap-1.5 cursor-pointer ${
                   isSelected
-                    ? isSupply
-                      ? 'bg-rose-500/15 border-rose-500/40 text-rose-700 dark:text-rose-300 font-bold'
-                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-bold'
+                    ? style.badgeClass + ' font-bold ring-1 ring-current/25'
                     : 'bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:border-zinc-400'
                 }`}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${isSupply ? 'bg-rose-500' : 'bg-emerald-500'}`} />
-                <span>{isSupply ? 'Supply' : 'Demand'}</span>
+                <span className={`w-1.5 h-1.5 rounded-full ${style.dotClass}`} />
+                <span>{isSupply ? 'S' : 'D'}</span>
                 <span>[{formatAxisPrice(z.low, pair)}–{formatAxisPrice(z.high, pair)}]</span>
-                {!z.tradeQualified && (
-                  <span className="px-1 py-0.2 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-semibold">
-                    Marked Only
-                  </span>
+                <span className="text-[9px] font-semibold opacity-80">{style.shortLabel}</span>
+                {!z.htfAligned && !z.isTerminal && (
+                  <span className="px-1 rounded bg-zinc-500/15 text-zinc-600 dark:text-zinc-300 text-[9px]">cHTF</span>
+                )}
+                {!z.strategyEligible && !z.isTerminal && (
+                  <span className="px-1 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[9px]">Display</span>
                 )}
               </button>
             );

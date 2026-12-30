@@ -6,6 +6,11 @@ import {
   normalizeZoneBoundaryMode,
   ZoneBoundaryMode
 } from './zone-settings.js';
+import { computeFvgFillPercentage } from './strategy-modules/fair-value-gap.js';
+import {
+  evaluateOrderBlockOrigin,
+  evaluateStructuralDisplacement
+} from './strategy-modules/order-block.js';
 
 export type ZoneType =
   | 'SUPPORT'
@@ -26,6 +31,9 @@ export type ZoneStatus =
   | 'WAITING_FOR_RETEST'
   | 'WAITING_FOR_TAP'
   | 'ZONE_TAPPED'
+  | 'AWAITING_REJECTION'
+  | 'PARTIALLY_MITIGATED'
+  | 'FULLY_MITIGATED'
   | 'CONFIRMED'
   | 'MITIGATED'
   | 'EXPIRED_WITHOUT_ENTRY'
@@ -33,6 +41,13 @@ export type ZoneStatus =
   | 'EXPIRED'
   | 'ARCHIVED'
   | 'NO_ZONE';
+
+export type MitigationStatus =
+  | 'FRESH'
+  | 'TOUCHED_MINIMAL'
+  | 'PARTIALLY_MITIGATED'
+  | 'FULLY_MITIGATED'
+  | 'INVALIDATED';
 
 export type ZoneCategory = 'SUPPLY_DEMAND' | 'SUPPORT_RESISTANCE' | 'LIQUIDITY' | 'FVG';
 
@@ -46,8 +61,61 @@ export type ZoneSubType =
   | 'RESISTANCE_LEVEL'
   | 'LIQUIDITY_POOL';
 
+export interface ZoneMitigationMetrics {
+  mitigationStatus: MitigationStatus;
+  mitigationPct: number; // 0..100
+  maxWickPenetrationPct: number; // 0..100
+  maxBodyPenetrationPct: number; // 0..100
+  filledPercentage?: number; // 0..1 (FVGs)
+  firstTapTime: string | null;
+  lastTapTime: string | null;
+  tapCount: number;
+  firstTapIndex: number;
+  barsSinceTap: number;
+  barsSinceOrigin: number;
+  closedBeyondMidpoint: boolean;
+  closedBeyondInvalidation: boolean;
+  invalidationTime: string | null;
+  invalidationPrice: number | null;
+  isMitigated: boolean;
+  isInvalidated: boolean;
+}
+
+export interface ZoneEvaluationOptions {
+  maxDepartureAtrMultiplier?: number;
+  maxDepartureMinPips?: number;
+  maxWaitingBarsAfterTap?: number;
+  timeframe?: string;
+  pair?: string;
+  hasFormingCandle?: boolean;
+}
+
+export const ZONE_LIFECYCLE_DEFAULTS = {
+  maxDepartureAtrMultiplier: 3.0,
+  maxDepartureMinPips: 30,
+  defaultMaxWaitingBarsAfterTap: 12,
+  obPartialWickPct: 25,
+  obPartialBodyPct: 20,
+  obFullBodyPct: 85,
+  obFullWickPct: 100,
+  obFullMidpointBodyPct: 65,
+  obFullTapCountThreshold: 3,
+  obFullTapMitigationPct: 60,
+  fvgPartialFillRatio: 0.25,
+  fvgFullFillRatio: 0.85,
+  liquidityPartialWickPct: 35,
+  liquidityFullWickPct: 100,
+  liquidityFullBodyPct: 75,
+  srPartialTapCount: 2,
+  srPartialBodyPct: 40,
+  srFullTapCount: 4,
+  srFullBodyPct: 90
+} as const;
+
 export interface MarkedZone {
   id: string;
+  zoneKey?: string;
+  symbol?: string;
   type: ZoneType;
   direction: 'BUY' | 'SELL';
   high: number;
@@ -56,11 +124,29 @@ export interface MarkedZone {
   strength: number; // 0 to 100
   createdAt: string;
   createdCandleTime?: string;
+  originCandleTime?: string;
   displacementCandleTime?: string;
   displacementIndex?: number;
   tappedAt?: string | null;
+  firstTapTime?: string | null;
+  lastTapTime?: string | null;
   tapCount: number;
   status: ZoneStatus;
+  mitigationStatus?: MitigationStatus;
+  mitigationPct?: number;
+  maxWickPenetrationPct?: number;
+  maxBodyPenetrationPct?: number;
+  filledPercentage?: number;
+  closedBeyondMidpoint?: boolean;
+  closedBeyondInvalidation?: boolean;
+  barsSinceTap?: number;
+  barsSinceOrigin?: number;
+  isMitigated?: boolean;
+  isInvalidated?: boolean;
+  expiredAt?: string | null;
+  expirationReason?: string | null;
+  invalidatedAt?: string | null;
+  invalidationReason?: string | null;
   reasoning: string;
   candleIndex?: number;
   timeframe?: string;
@@ -82,6 +168,36 @@ export interface MarkedZone {
   tradeQualified?: boolean;
   tradeQualityScore?: number;
   tradeBlockReason?: string | null;
+  htfAligned?: boolean;
+  strategyEligible?: boolean;
+  isTerminal?: boolean;
+  terminalAt?: string | null;
+  terminalReason?: string | null;
+  lastSeenAt?: string;
+  lifecycleVersion?: number;
+  originType?: 'OPPOSING_CANDLE' | 'SMALL_BODY_PIVOT' | 'CONSOLIDATION_BASE' | 'REJECTED';
+  createdFvg?: boolean;
+  displacementQuality?: {
+    bodyToRangeRatio: number;
+    closePositionPct: number;
+    directionalConsistency: number;
+    consecutiveDirectionalBars: number;
+    displacementAtrRatio: number;
+    hasStructuralBreak: boolean;
+    causedBos: boolean;
+    causedChoch: boolean;
+    createdFvg: boolean;
+  };
+  geminiValidation?: {
+    valid: boolean;
+    qualityAssessment: 'STRONG' | 'MODERATE' | 'WEAK' | 'INVALID' | 'UNAVAILABLE';
+    confidenceDelta: number;
+    reasoning: string;
+    redFlags: string[];
+    evidenceHash: string;
+    usedCache: boolean;
+    validatedAt: string;
+  };
   markedZones?: MarkedZone[];
   srLevels?: MarkedZone[];
 }
@@ -119,6 +235,7 @@ export interface ZoneEvaluationResult {
 }
 
 export interface RejectedZoneRecord {
+  id?: string;
   low: number;
   high: number;
   direction?: 'BUY' | 'SELL';
@@ -174,13 +291,507 @@ export function clearRejectedZones(watcherId: string): void {
 }
 
 /**
- * Generates a unique zone identifier.
+ * Normalizes a market candle timestamp into canonical UTC ISO-8601 format.
+ * Returns null if missing or unparseable (never substitutes server scan time).
  */
-export function generateZoneId(pair: string, type: ZoneType, direction: string): string {
-  const cleanPair = (pair || 'ZONE').replace(/[^a-zA-Z0-9]/g, '');
-  const timestamp = Date.now().toString(36);
-  const randomSuffix = Math.random().toString(36).substring(2, 6);
-  return `zone_${cleanPair}_${direction.toLowerCase()}_${timestamp}_${randomSuffix}`;
+export function normalizeCandleTimestamp(raw?: string | number | Date | null): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : raw.toISOString();
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  // Twelve Data returns "YYYY-MM-DD HH:mm:ss" in UTC without 'T' or 'Z'
+  const twelveDataMatch = str.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})$/);
+  const candidate = twelveDataMatch ? `${twelveDataMatch[1]}T${twelveDataMatch[2]}Z` : str;
+  const parsed = new Date(candidate);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+function getTimestampMs(raw?: string | number | Date | null): number {
+  const iso = normalizeCandleTimestamp(raw);
+  if (!iso) return NaN;
+  return new Date(iso).getTime();
+}
+
+/**
+ * Returns timeframe-aware maximum number of fully closed candles a tapped zone may wait
+ * for valid price-action rejection before expiring.
+ */
+export function getMaxWaitingBarsAfterTap(timeframe?: string): number {
+  const tf = normalizeZoneTimeframe(timeframe);
+  switch (tf) {
+    case 'M1':
+      return 20;
+    case 'M5':
+      return 12;
+    case 'M15':
+      return 10;
+    case 'M30':
+      return 8;
+    case 'H1':
+      return 8;
+    case 'H4':
+      return 6;
+    case 'D1':
+      return 5;
+    case 'W1':
+      return 4;
+    default:
+      return ZONE_LIFECYCLE_DEFAULTS.defaultMaxWaitingBarsAfterTap;
+  }
+}
+
+export function isTerminalZoneStatus(status?: ZoneStatus | string | null): boolean {
+  if (!status) return false;
+  return (
+    status === 'INVALIDATED' ||
+    status === 'EXPIRED' ||
+    status === 'EXPIRED_WITHOUT_ENTRY' ||
+    status === 'FULLY_MITIGATED' ||
+    status === 'MITIGATED' ||
+    status === 'ARCHIVED'
+  );
+}
+
+function resolveZonePipSize(pairOrId: string, refPrice: number): number {
+  const zPair = (pairOrId || '').toUpperCase();
+  const isIdxOrBigCrypto =
+    zPair.includes('NAS') ||
+    zPair.includes('US30') ||
+    zPair.includes('SPX') ||
+    zPair.includes('GER') ||
+    zPair.includes('UK100') ||
+    zPair.includes('BTC') ||
+    refPrice >= 1000;
+  if (isIdxOrBigCrypto) return 1.0;
+  if (zPair.includes('JPY') || zPair.includes('XAU') || zPair.includes('GOLD') || zPair.includes('XAG') || zPair.includes('SILVER')) {
+    return 0.01;
+  }
+  return refPrice > 10 ? 0.01 : 0.0001;
+}
+
+/**
+ * Checks whether a single historical closed candle touches/overlaps the zone strictly
+ * using that candle's own OHLC values (never live currentPrice).
+ */
+export function isCandleTouchingZone(
+  zone: Pick<MarkedZone, 'low' | 'high' | 'direction' | 'invalidationLevel'>,
+  candle: Candle
+): boolean {
+  if (!zone || !candle) return false;
+  const upper = Math.max(Number(zone.high), Number(zone.low));
+  const lower = Math.min(Number(zone.high), Number(zone.low));
+  const cHigh = Number(candle.high);
+  const cLow = Number(candle.low);
+  if (!Number.isFinite(cHigh) || !Number.isFinite(cLow)) return false;
+
+  if (zone.direction === 'SELL') {
+    return cHigh >= lower;
+  }
+  if (zone.direction === 'BUY') {
+    return cLow <= upper;
+  }
+  return cLow <= upper && cHigh >= lower;
+}
+
+/**
+ * Builds a deterministic canonical zone identity key from symbol, timeframe, direction,
+ * zone type, and actual origin candle timestamp.
+ */
+export function buildDeterministicZoneKey(
+  symbol: string,
+  timeframe: string,
+  direction: string,
+  type: ZoneType,
+  originCandleTime?: string | number | null
+): string {
+  const cleanSym = (symbol || 'MARKET').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const cleanTf = normalizeZoneTimeframe(timeframe) || 'M5';
+  const cleanDir = (direction || 'BUY').toUpperCase().trim();
+  const cleanType = (type || 'KEY_LEVEL').toUpperCase().trim();
+  const originIso = normalizeCandleTimestamp(originCandleTime) || 'UNKNOWN_ORIGIN';
+  return `${cleanSym}|${cleanTf}|${cleanDir}|${cleanType}|${originIso}`;
+}
+
+/**
+ * Generates a deterministic zone identifier (no Date.now() or Math.random()).
+ */
+export function generateZoneId(
+  pair: string,
+  type: ZoneType,
+  direction: string,
+  timeframe?: string,
+  originCandleTime?: string | number | null
+): string {
+  const cleanPair = (pair || 'MARKET').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const cleanTf = normalizeZoneTimeframe(timeframe) || 'M5';
+  const cleanDir = (direction || 'BUY').toLowerCase().replace(/[^a-z]/g, '');
+  const cleanType = (type || 'zone').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const originIso = normalizeCandleTimestamp(originCandleTime);
+  const originSlug = originIso
+    ? originIso.replace(/[-:.]/g, '').replace('T', '_').replace('Z', 'Z')
+    : 'origin_unknown';
+  return `zone_${cleanPair}_${cleanTf}_${cleanDir}_${cleanType}_${originSlug}`;
+}
+
+/**
+ * Computes 1D price-interval Intersection-over-Union (IoU) between two zones.
+ * Returns 0 when disjoint and 1 when boundaries are identical.
+ */
+export function computeZoneIoU(
+  a: Pick<MarkedZone, 'low' | 'high'>,
+  b: Pick<MarkedZone, 'low' | 'high'>
+): number {
+  const aLow = Math.min(Number(a.low), Number(a.high));
+  const aHigh = Math.max(Number(a.low), Number(a.high));
+  const bLow = Math.min(Number(b.low), Number(b.high));
+  const bHigh = Math.max(Number(b.low), Number(b.high));
+
+  const intersection = Math.max(0, Math.min(aHigh, bHigh) - Math.max(aLow, bLow));
+  if (intersection <= 0) return 0;
+  const union = Math.max(aHigh, bHigh) - Math.min(aLow, bLow);
+  if (union <= 0) return 0;
+  return Number((intersection / union).toFixed(4));
+}
+
+/**
+ * Strict zone duplicate detection:
+ * 1. Exact deterministic zoneKey match is always a duplicate.
+ * 2. Never merges bullish and bearish zones, different zone types, different timeframes,
+ *    or different origin candles.
+ * 3. Geometric overlap requires high IoU (>= 0.70) AND compatible identity so nearby
+ *    distinct M5 zones (even a few pips apart) remain independently preserved.
+ */
+export function areZonesDuplicates(
+  a: MarkedZone,
+  b: MarkedZone,
+  iouThreshold: number = 0.70
+): boolean {
+  if (!a || !b) return false;
+  if (a.zoneKey && b.zoneKey && a.zoneKey === b.zoneKey) return true;
+  if (a.direction !== b.direction) return false;
+  if (a.type !== b.type) return false;
+
+  const tfA = normalizeZoneTimeframe(a.timeframe);
+  const tfB = normalizeZoneTimeframe(b.timeframe);
+  if (tfA && tfB && tfA !== tfB) return false;
+
+  const originA = normalizeCandleTimestamp(a.originCandleTime || a.createdCandleTime || a.originCandle);
+  const originB = normalizeCandleTimestamp(b.originCandleTime || b.createdCandleTime || b.originCandle);
+  if (originA && originB && originA !== originB) {
+    // Distinct origin candles represent separate institutional zones even when close together
+    return false;
+  }
+
+  return computeZoneIoU(a, b) >= iouThreshold;
+}
+
+/**
+ * Computes zone-type-specific mitigation metrics strictly from chronologically ordered
+ * closed post-origin candles using each candle's own OHLC values.
+ */
+export function computeZoneMitigation(
+  zone: Pick<
+    MarkedZone,
+    | 'type'
+    | 'direction'
+    | 'high'
+    | 'low'
+    | 'invalidationLevel'
+    | 'originCandleTime'
+    | 'createdCandleTime'
+    | 'originCandle'
+    | 'displacementCandleTime'
+    | 'firstTapTime'
+    | 'lastTapTime'
+    | 'tappedAt'
+    | 'tapCount'
+    | 'maxWickPenetrationPct'
+    | 'maxBodyPenetrationPct'
+    | 'mitigationPct'
+    | 'filledPercentage'
+    | 'closedBeyondMidpoint'
+    | 'closedBeyondInvalidation'
+    | 'mitigationStatus'
+    | 'invalidatedAt'
+  >,
+  closedCandles: Candle[]
+): ZoneMitigationMetrics {
+  const upper = Math.max(Number(zone.high), Number(zone.low));
+  const lower = Math.min(Number(zone.high), Number(zone.low));
+  const zoneHeight = Math.max(0.000001, upper - lower);
+  const midpoint = lower + zoneHeight * 0.5;
+  const invLevel =
+    zone.invalidationLevel !== undefined &&
+    zone.invalidationLevel !== null &&
+    Number.isFinite(Number(zone.invalidationLevel))
+      ? Number(zone.invalidationLevel)
+      : zone.direction === 'BUY'
+      ? lower - zoneHeight * 0.5
+      : upper + zoneHeight * 0.5;
+
+  const sortedClosed = [...(closedCandles || [])].sort(
+    (a, b) => getTimestampMs(a.timestamp) - getTimestampMs(b.timestamp)
+  );
+
+  // Use displacementCandleTime (when available) so the origin & displacement bars do not self-tap;
+  // otherwise use originCandleTime / createdCandleTime.
+  const refOriginIso = normalizeCandleTimestamp(
+    zone.displacementCandleTime || zone.originCandleTime || zone.createdCandleTime || zone.originCandle
+  );
+  const refOriginMs = refOriginIso ? new Date(refOriginIso).getTime() : NaN;
+
+  const originStartIso = normalizeCandleTimestamp(
+    zone.originCandleTime || zone.createdCandleTime || zone.originCandle || zone.displacementCandleTime
+  );
+  const originStartMs = originStartIso ? new Date(originStartIso).getTime() : NaN;
+
+  const postCandles: Candle[] = [];
+  let barsSinceOrigin = 0;
+
+  for (const c of sortedClosed) {
+    const cMs = getTimestampMs(c.timestamp);
+    if (!Number.isNaN(originStartMs) && !Number.isNaN(cMs) && cMs > originStartMs) {
+      barsSinceOrigin++;
+    }
+    if (!Number.isNaN(refOriginMs) && !Number.isNaN(cMs) && cMs <= refOriginMs) {
+      continue;
+    }
+    postCandles.push(c);
+  }
+
+  // Carry forward previously persisted maxima monotonically (a consumed zone never resets to FRESH)
+  let maxWickPenetrationPct = Math.max(0, Math.min(100, Number(zone.maxWickPenetrationPct ?? 0)));
+  let maxBodyPenetrationPct = Math.max(0, Math.min(100, Number(zone.maxBodyPenetrationPct ?? 0)));
+  let closedBeyondMidpoint = Boolean(zone.closedBeyondMidpoint);
+  let closedBeyondInvalidation = Boolean(zone.closedBeyondInvalidation);
+  let invalidationTime: string | null = normalizeCandleTimestamp(zone.invalidatedAt);
+  let invalidationPrice: number | null = null;
+  let firstTapTime: string | null = normalizeCandleTimestamp(zone.firstTapTime || zone.tappedAt);
+  let lastTapTime: string | null = normalizeCandleTimestamp(zone.lastTapTime || zone.tappedAt);
+  let tapCount = 0;
+  let firstTapIndex = -1;
+  let lastTapIndex = -1;
+  let filledPercentage: number | undefined =
+    typeof zone.filledPercentage === 'number' ? Math.max(0, Math.min(1, zone.filledPercentage)) : undefined;
+
+  const isFvg = zone.type === 'BULLISH_FVG' || zone.type === 'BEARISH_FVG';
+  const isLiquidity = zone.type === 'SWING_LOW_LIQUIDITY' || zone.type === 'SWING_HIGH_LIQUIDITY';
+  const isSr = zone.type === 'SUPPORT' || zone.type === 'RESISTANCE' || zone.type === 'KEY_LEVEL';
+
+  if (isFvg) {
+    const fvgFill = computeFvgFillPercentage(
+      zone.type === 'BULLISH_FVG' ? 'BULLISH_FVG' : 'BEARISH_FVG',
+      upper,
+      lower,
+      postCandles
+    );
+    filledPercentage = Math.max(filledPercentage ?? 0, fvgFill.filledPercentage);
+    maxWickPenetrationPct = Math.max(maxWickPenetrationPct, filledPercentage * 100);
+    if (fvgFill.tapCount > 0) {
+      tapCount = fvgFill.tapCount;
+      firstTapIndex = fvgFill.firstTapIndex;
+      const fvgFirstIso = normalizeCandleTimestamp(fvgFill.firstTapTime);
+      const fvgLastIso = normalizeCandleTimestamp(fvgFill.lastTapTime);
+      if (fvgFirstIso && (!firstTapTime || getTimestampMs(fvgFirstIso) < getTimestampMs(firstTapTime))) {
+        firstTapTime = fvgFirstIso;
+      }
+      if (fvgLastIso && (!lastTapTime || getTimestampMs(fvgLastIso) > getTimestampMs(lastTapTime))) {
+        lastTapTime = fvgLastIso;
+      }
+    }
+  }
+
+  for (let i = 0; i < postCandles.length; i++) {
+    const c = postCandles[i];
+    const cOpen = Number(c.open);
+    const cHigh = Number(c.high);
+    const cLow = Number(c.low);
+    const cClose = Number(c.close);
+    const cIso = normalizeCandleTimestamp(c.timestamp);
+
+    if (zone.direction === 'BUY') {
+      if (cClose < invLevel && !closedBeyondInvalidation) {
+        closedBeyondInvalidation = true;
+        invalidationTime = cIso;
+        invalidationPrice = cClose;
+      }
+      if (cLow <= upper) {
+        if (!isFvg) {
+          tapCount++;
+          if (firstTapIndex === -1) firstTapIndex = i;
+          lastTapIndex = i;
+          if (cIso && (!firstTapTime || getTimestampMs(cIso) < getTimestampMs(firstTapTime))) {
+            firstTapTime = cIso;
+          }
+          if (cIso && (!lastTapTime || getTimestampMs(cIso) > getTimestampMs(lastTapTime))) {
+            lastTapTime = cIso;
+          }
+        } else {
+          lastTapIndex = i;
+        }
+        const bodyLow = Math.min(cOpen, cClose);
+        const wickPct = Math.max(0, Math.min(100, ((upper - cLow) / zoneHeight) * 100));
+        const bodyPct = Math.max(0, Math.min(100, ((upper - bodyLow) / zoneHeight) * 100));
+        maxWickPenetrationPct = Math.max(maxWickPenetrationPct, wickPct);
+        maxBodyPenetrationPct = Math.max(maxBodyPenetrationPct, bodyPct);
+        if (cClose < midpoint) closedBeyondMidpoint = true;
+      }
+    } else {
+      if (cClose > invLevel && !closedBeyondInvalidation) {
+        closedBeyondInvalidation = true;
+        invalidationTime = cIso;
+        invalidationPrice = cClose;
+      }
+      if (cHigh >= lower) {
+        if (!isFvg) {
+          tapCount++;
+          if (firstTapIndex === -1) firstTapIndex = i;
+          lastTapIndex = i;
+          if (cIso && (!firstTapTime || getTimestampMs(cIso) < getTimestampMs(firstTapTime))) {
+            firstTapTime = cIso;
+          }
+          if (cIso && (!lastTapTime || getTimestampMs(cIso) > getTimestampMs(lastTapTime))) {
+            lastTapTime = cIso;
+          }
+        } else {
+          lastTapIndex = i;
+        }
+        const bodyHigh = Math.max(cOpen, cClose);
+        const wickPct = Math.max(0, Math.min(100, ((cHigh - lower) / zoneHeight) * 100));
+        const bodyPct = Math.max(0, Math.min(100, ((bodyHigh - lower) / zoneHeight) * 100));
+        maxWickPenetrationPct = Math.max(maxWickPenetrationPct, wickPct);
+        maxBodyPenetrationPct = Math.max(maxBodyPenetrationPct, bodyPct);
+        if (cClose > midpoint) closedBeyondMidpoint = true;
+      }
+    }
+  }
+
+  // Ensure historical tapCount from persisted record never shrinks if older bars scroll out
+  tapCount = Math.max(tapCount, Number(zone.tapCount || 0));
+
+  let barsSinceTap = 0;
+  if (firstTapTime) {
+    const firstTapMs = getTimestampMs(firstTapTime);
+    if (!Number.isNaN(firstTapMs)) {
+      barsSinceTap = postCandles.filter(c => {
+        const cm = getTimestampMs(c.timestamp);
+        return !Number.isNaN(cm) && cm > firstTapMs;
+      }).length;
+    } else if (firstTapIndex >= 0) {
+      barsSinceTap = Math.max(0, postCandles.length - 1 - firstTapIndex);
+    }
+  } else if (firstTapIndex >= 0) {
+    barsSinceTap = Math.max(0, postCandles.length - 1 - firstTapIndex);
+  }
+
+  // Also ensure barsSinceOrigin fallback when origin timestamp is absent
+  if (Number.isNaN(originStartMs)) {
+    barsSinceOrigin = postCandles.length;
+  }
+
+  const prevMitigationPct = Math.max(0, Math.min(100, Number(zone.mitigationPct ?? 0)));
+  const mitigationPct = Number(
+    Math.max(
+      prevMitigationPct,
+      isFvg ? (filledPercentage ?? 0) * 100 : Math.max(maxWickPenetrationPct, maxBodyPenetrationPct)
+    ).toFixed(2)
+  );
+
+  // Per-zone-type mitigation classification (no universal threshold)
+  let mitigationStatus: MitigationStatus = 'FRESH';
+
+  if (closedBeyondInvalidation || zone.mitigationStatus === 'INVALIDATED') {
+    mitigationStatus = 'INVALIDATED';
+  } else if (isFvg) {
+    const fillRatio = filledPercentage ?? mitigationPct / 100;
+    if (fillRatio >= ZONE_LIFECYCLE_DEFAULTS.fvgFullFillRatio || zone.mitigationStatus === 'FULLY_MITIGATED') {
+      mitigationStatus = 'FULLY_MITIGATED';
+    } else if (fillRatio >= ZONE_LIFECYCLE_DEFAULTS.fvgPartialFillRatio || zone.mitigationStatus === 'PARTIALLY_MITIGATED') {
+      mitigationStatus = 'PARTIALLY_MITIGATED';
+    } else if (fillRatio > 0 || tapCount > 0 || zone.mitigationStatus === 'TOUCHED_MINIMAL') {
+      mitigationStatus = 'TOUCHED_MINIMAL';
+    }
+  } else if (isLiquidity) {
+    if (
+      maxWickPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.liquidityFullWickPct ||
+      maxBodyPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.liquidityFullBodyPct ||
+      zone.mitigationStatus === 'FULLY_MITIGATED'
+    ) {
+      mitigationStatus = 'FULLY_MITIGATED';
+    } else if (
+      maxWickPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.liquidityPartialWickPct ||
+      tapCount >= 2 ||
+      zone.mitigationStatus === 'PARTIALLY_MITIGATED'
+    ) {
+      mitigationStatus = 'PARTIALLY_MITIGATED';
+    } else if (tapCount > 0 || zone.mitigationStatus === 'TOUCHED_MINIMAL') {
+      mitigationStatus = 'TOUCHED_MINIMAL';
+    }
+  } else if (isSr) {
+    if (
+      tapCount >= ZONE_LIFECYCLE_DEFAULTS.srFullTapCount ||
+      maxBodyPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.srFullBodyPct ||
+      zone.mitigationStatus === 'FULLY_MITIGATED'
+    ) {
+      mitigationStatus = 'FULLY_MITIGATED';
+    } else if (
+      tapCount >= ZONE_LIFECYCLE_DEFAULTS.srPartialTapCount ||
+      maxBodyPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.srPartialBodyPct ||
+      zone.mitigationStatus === 'PARTIALLY_MITIGATED'
+    ) {
+      mitigationStatus = 'PARTIALLY_MITIGATED';
+    } else if (tapCount > 0 || zone.mitigationStatus === 'TOUCHED_MINIMAL') {
+      mitigationStatus = 'TOUCHED_MINIMAL';
+    }
+  } else {
+    // Order Blocks / Supply / Demand
+    if (
+      maxBodyPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.obFullBodyPct ||
+      maxWickPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.obFullWickPct ||
+      (closedBeyondMidpoint && maxBodyPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.obFullMidpointBodyPct) ||
+      (tapCount >= ZONE_LIFECYCLE_DEFAULTS.obFullTapCountThreshold && mitigationPct >= ZONE_LIFECYCLE_DEFAULTS.obFullTapMitigationPct) ||
+      zone.mitigationStatus === 'FULLY_MITIGATED'
+    ) {
+      mitigationStatus = 'FULLY_MITIGATED';
+    } else if (
+      maxWickPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.obPartialWickPct ||
+      maxBodyPenetrationPct >= ZONE_LIFECYCLE_DEFAULTS.obPartialBodyPct ||
+      closedBeyondMidpoint ||
+      tapCount >= 2 ||
+      zone.mitigationStatus === 'PARTIALLY_MITIGATED'
+    ) {
+      mitigationStatus = 'PARTIALLY_MITIGATED';
+    } else if (tapCount > 0 || zone.mitigationStatus === 'TOUCHED_MINIMAL') {
+      mitigationStatus = 'TOUCHED_MINIMAL';
+    }
+  }
+
+  return {
+    mitigationStatus,
+    mitigationPct,
+    maxWickPenetrationPct: Number(maxWickPenetrationPct.toFixed(2)),
+    maxBodyPenetrationPct: Number(maxBodyPenetrationPct.toFixed(2)),
+    filledPercentage: filledPercentage !== undefined ? Number(filledPercentage.toFixed(4)) : undefined,
+    firstTapTime,
+    lastTapTime,
+    tapCount,
+    firstTapIndex,
+    barsSinceTap,
+    barsSinceOrigin,
+    closedBeyondMidpoint,
+    closedBeyondInvalidation,
+    invalidationTime,
+    invalidationPrice,
+    isMitigated: mitigationStatus === 'FULLY_MITIGATED',
+    isInvalidated: mitigationStatus === 'INVALIDATED'
+  };
 }
 
 /**
@@ -341,21 +952,25 @@ export function identifyCandidateZones(
   compiledStrategy?: CompilerOutput | null,
   currentPrice?: number,
   rejectedZones?: RejectedZoneRecord[],
-  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
+  options?: { zoneBoundaryMode?: ZoneBoundaryMode; includeIneligible?: boolean; hasFormingCandle?: boolean }
 ): MarkedZone[] {
   if (!candles || candles.length < 2) return [];
 
   const sortedCandles = [...candles].sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
-  const latestCandle = sortedCandles[sortedCandles.length - 1];
+  const hasFormingCandle = Boolean(options?.hasFormingCandle ?? marketStructure?.hasFormingCandle);
+  const effectiveEnd = hasFormingCandle && sortedCandles.length > 1 ? sortedCandles.length - 1 : sortedCandles.length;
+  const closedCandlesView = effectiveEnd === sortedCandles.length ? sortedCandles : sortedCandles.slice(0, effectiveEnd);
+  const latestCandle = closedCandlesView[closedCandlesView.length - 1] || sortedCandles[sortedCandles.length - 1];
   const activePrice = (currentPrice && currentPrice > 0) ? currentPrice : latestCandle.close;
   const trend = marketStructure?.trend || 'SIDEWAYS';
   const pair = marketStructure?.pair || 'MARKET';
-  const { atr, buffer } = calculateBuffer(sortedCandles, activePrice, pair);
+  const { atr, buffer } = calculateBuffer(closedCandlesView, activePrice, pair);
   const zoneBoundaryMode = normalizeZoneBoundaryMode(
     options?.zoneBoundaryMode ?? marketStructure?.zoneBoundaryMode
   );
+  const includeIneligible = options?.includeIneligible === true;
 
-  // Strategy preference filtering: 100% align with user's configured rules
+  // Strategy preference classification: preserve ineligible zones when includeIneligible is true
   const rules = compiledStrategy?.compiled_rules;
   const hasOrderBlockPreference = !!(rules?.order_block || rules?.supply_demand || rules?.unmitigated_zone);
   const hasFvgPreference = !!rules?.fair_value_gap;
@@ -363,341 +978,303 @@ export function identifyCandidateZones(
   const hasLiquidityPreference = !!rules?.liquidity_sweep;
 
   const isStrategyFiltered = hasOrderBlockPreference || hasFvgPreference || hasSrPreference || hasLiquidityPreference;
-  const allowFvg = isStrategyFiltered ? hasFvgPreference : true;
-  const allowOrderBlocks = isStrategyFiltered ? hasOrderBlockPreference : true;
-  const allowLiquidity = isStrategyFiltered ? hasLiquidityPreference : true;
-  const allowSr = isStrategyFiltered ? hasSrPreference : true;
-  const enforceUnmitigated = rules?.unmitigated_zone !== false; // Default true for quality order blocks
+  const strategyAllowsFvg = isStrategyFiltered ? hasFvgPreference : true;
+  const strategyAllowsOrderBlocks = isStrategyFiltered ? hasOrderBlockPreference : true;
+  const strategyAllowsLiquidity = isStrategyFiltered ? hasLiquidityPreference : true;
+  const strategyAllowsSr = isStrategyFiltered ? hasSrPreference : true;
+  const allowFvg = includeIneligible ? true : strategyAllowsFvg;
+  const allowOrderBlocks = includeIneligible ? true : strategyAllowsOrderBlocks;
+  const allowLiquidity = includeIneligible ? true : strategyAllowsLiquidity;
+  const allowSr = includeIneligible ? true : strategyAllowsSr;
+  const enforceUnmitigated = includeIneligible ? false : rules?.unmitigated_zone !== false; // Default true for execution candidates
 
   const candidateZones: MarkedZone[] = [];
 
+  const zoneTimeframe = normalizeZoneTimeframe(marketStructure?.timeframe) || 'M5';
+
   // =========================================================================
-  // 1. FAIR VALUE GAPS (FVG) - Top structural POI priority when present
+  // 1. FAIR VALUE GAPS (FVG) - Uses actual filledPercentage from FVG module
   // =========================================================================
   if (allowFvg && marketStructure?.fairValueGaps && marketStructure.fairValueGaps.length > 0) {
-    // Unfilled or partially filled FVGs
     for (const fvg of marketStructure.fairValueGaps) {
-      if (fvg.isFilled) continue;
       // Do not select ancient FVGs from dozens of candles ago (recency limit matching order blocks)
       if (fvg.candleIndex !== undefined && fvg.candleIndex < sortedCandles.length - 45) continue;
-      // Discard FVGs that have already been mitigated or significantly filled (>20%)
-      if (fvg.filledPercentage !== undefined && fvg.filledPercentage > 0.20) continue;
 
-      if (fvg.type === 'BULLISH_FVG' && fvg.bottom <= activePrice) {
-        // Ensure no subsequent candle has already mitigated the gap (low <= fvg.top)
-        if (fvg.candleIndex !== undefined) {
-          let gapMitigated = false;
-          for (let k = fvg.candleIndex + 1; k < sortedCandles.length; k++) {
-            if (sortedCandles[k].low <= fvg.top) {
-              gapMitigated = true;
-              break;
-            }
-          }
-          if (gapMitigated) continue;
-        }
+      const fvgOriginCandle =
+        fvg.candleIndex !== undefined && sortedCandles[fvg.candleIndex]
+          ? sortedCandles[fvg.candleIndex]
+          : latestCandle;
+      const fvgOriginIso =
+        normalizeCandleTimestamp(fvgOriginCandle?.timestamp) ||
+        normalizeCandleTimestamp(latestCandle?.timestamp) ||
+        '';
+      const postGapCandles =
+        fvg.candleIndex !== undefined ? sortedCandles.slice(fvg.candleIndex + 1) : [];
 
-        // Bullish Demand FVG below or at current price (price pulls down into demand to buy)
-        const low = Number(fvg.bottom.toFixed(5));
-        const high = Number(fvg.top.toFixed(5));
-        const invalidation = Number((low - buffer).toFixed(5));
-        
-        const distanceRatio = Math.abs(activePrice - high) / activePrice;
-        const proximityScore = Math.max(0, 100 - (distanceRatio * 1000));
-        const strength = Math.round(proximityScore * (trend === 'BULLISH' ? 1.0 : 0.8));
+      const low = Number(Math.min(fvg.bottom, fvg.top).toFixed(5));
+      const high = Number(Math.max(fvg.bottom, fvg.top).toFixed(5));
+      const isBullishFvg = fvg.type === 'BULLISH_FVG';
+      const dir: 'BUY' | 'SELL' = isBullishFvg ? 'BUY' : 'SELL';
+      const invalidation = Number((isBullishFvg ? low - buffer : high + buffer).toFixed(5));
 
-        candidateZones.push({
-          id: generateZoneId(pair, 'BULLISH_FVG', 'BUY'),
-          type: 'BULLISH_FVG',
-          direction: 'BUY',
+      if (isBullishFvg && low > activePrice) continue;
+      if (!isBullishFvg && high < activePrice) continue;
+
+      // Reuse shared FVG fill calculation & combine with detector's filledPercentage
+      const fillMetrics = computeFvgFillPercentage(fvg.type, high, low, postGapCandles);
+      const effectiveFilledPct = Math.max(
+        typeof fvg.filledPercentage === 'number' ? fvg.filledPercentage : 0,
+        fillMetrics.filledPercentage
+      );
+      const fvgMit = computeZoneMitigation(
+        {
+          type: fvg.type,
+          direction: dir,
           high,
           low,
           invalidationLevel: invalidation,
-          strength,
-          createdAt: new Date().toISOString(),
-          createdCandleTime: String(latestCandle.timestamp),
-          tappedAt: null,
-          tapCount: 0,
-          status: 'WAITING_FOR_TAP',
-          timeframe: marketStructure?.timeframe || 'M5',
-          originCandle: String(latestCandle.timestamp),
-          evidence: [`Bullish Fair Value Gap [${low} - ${high}]`],
-          reasoning: `Fresh Unmitigated Bullish Fair Value Gap [${low} - ${high}].`,
-          candleIndex: fvg.candleIndex,
-          zoneCategory: 'FVG'
-        });
-      } else if (fvg.type === 'BEARISH_FVG' && fvg.top >= activePrice) {
-        // Ensure no subsequent candle has already mitigated the gap (high >= fvg.bottom)
-        if (fvg.candleIndex !== undefined) {
-          let gapMitigated = false;
-          for (let k = fvg.candleIndex + 1; k < sortedCandles.length; k++) {
-            if (sortedCandles[k].high >= fvg.bottom) {
-              gapMitigated = true;
-              break;
-            }
-          }
-          if (gapMitigated) continue;
-        }
+          originCandleTime: fvgOriginIso,
+          createdCandleTime: fvgOriginIso,
+          filledPercentage: effectiveFilledPct,
+          tapCount: 0
+        },
+        sortedCandles
+      );
 
-        // Bearish Supply FVG above or at current price (price rallies up into supply to sell)
-        const low = Number(fvg.bottom.toFixed(5));
-        const high = Number(fvg.top.toFixed(5));
-        const invalidation = Number((high + buffer).toFixed(5));
+      // Exclude fully mitigated or structurally invalidated FVGs from active candidates
+      if (fvg.isFilled || fvgMit.isInvalidated || fvgMit.mitigationStatus === 'FULLY_MITIGATED') continue;
 
-        const distanceRatio = Math.abs(low - activePrice) / activePrice;
-        const proximityScore = Math.max(0, 100 - (distanceRatio * 1000));
-        const strength = Math.round(proximityScore * (trend === 'BEARISH' ? 1.0 : 0.8));
+      const distanceRatio = isBullishFvg
+        ? Math.abs(activePrice - high) / Math.max(0.00001, activePrice)
+        : Math.abs(low - activePrice) / Math.max(0.00001, activePrice);
+      const proximityScore = Math.max(0, 80 - distanceRatio * 1000);
+      const freshnessBonus =
+        fvgMit.mitigationStatus === 'FRESH'
+          ? 20
+          : fvgMit.mitigationStatus === 'TOUCHED_MINIMAL'
+          ? 8
+          : 0;
+      const trendAligned = (isBullishFvg && trend === 'BULLISH') || (!isBullishFvg && trend === 'BEARISH');
+      const strength = Math.round(
+        Math.min(100, (proximityScore + freshnessBonus) * (trendAligned ? 1.0 : 0.85))
+      );
 
-        candidateZones.push({
-          id: generateZoneId(pair, 'BEARISH_FVG', 'SELL'),
-          type: 'BEARISH_FVG',
-          direction: 'SELL',
-          high,
-          low,
-          invalidationLevel: invalidation,
-          strength,
-          createdAt: new Date().toISOString(),
-          createdCandleTime: String(latestCandle.timestamp),
-          tappedAt: null,
-          tapCount: 0,
-          status: 'WAITING_FOR_TAP',
-          timeframe: marketStructure?.timeframe || 'M5',
-          originCandle: String(latestCandle.timestamp),
-          evidence: [`Bearish Fair Value Gap [${low} - ${high}]`],
-          reasoning: `Fresh Unmitigated Bearish Fair Value Gap [${low} - ${high}].`,
-          candleIndex: fvg.candleIndex,
-          zoneCategory: 'FVG'
-        });
-      }
+      const zoneKey = buildDeterministicZoneKey(pair, zoneTimeframe, dir, fvg.type, fvgOriginIso);
+      const fvgStatus: ZoneStatus =
+        fvgMit.mitigationStatus === 'PARTIALLY_MITIGATED'
+          ? 'PARTIALLY_MITIGATED'
+          : fvgMit.tapCount > 0
+          ? 'ZONE_TAPPED'
+          : 'WAITING_FOR_TAP';
+
+      candidateZones.push({
+        id: generateZoneId(pair, fvg.type, dir, zoneTimeframe, fvgOriginIso),
+        zoneKey,
+        symbol: pair,
+        type: fvg.type,
+        direction: dir,
+        high,
+        low,
+        invalidationLevel: invalidation,
+        strength,
+        createdAt: fvgOriginIso || new Date().toISOString(),
+        createdCandleTime: fvgOriginIso || undefined,
+        originCandleTime: fvgOriginIso || undefined,
+        originCandle: fvgOriginIso || undefined,
+        tappedAt: fvgMit.firstTapTime,
+        firstTapTime: fvgMit.firstTapTime,
+        lastTapTime: fvgMit.lastTapTime,
+        tapCount: fvgMit.tapCount,
+        status: fvgStatus,
+        mitigationStatus: fvgMit.mitigationStatus,
+        mitigationPct: fvgMit.mitigationPct,
+        maxWickPenetrationPct: fvgMit.maxWickPenetrationPct,
+        maxBodyPenetrationPct: fvgMit.maxBodyPenetrationPct,
+        filledPercentage: fvgMit.filledPercentage ?? Number(effectiveFilledPct.toFixed(4)),
+        closedBeyondMidpoint: fvgMit.closedBeyondMidpoint,
+        closedBeyondInvalidation: fvgMit.closedBeyondInvalidation,
+        barsSinceTap: fvgMit.barsSinceTap,
+        barsSinceOrigin: fvgMit.barsSinceOrigin,
+        isFresh: fvgMit.mitigationStatus === 'FRESH',
+        isMitigated: false,
+        isInvalidated: false,
+        timeframe: zoneTimeframe,
+        evidence: [
+          `${isBullishFvg ? 'Bullish' : 'Bearish'} Fair Value Gap [${low} - ${high}] (${Math.round(effectiveFilledPct * 100)}% filled)`
+        ],
+        reasoning: `${fvgMit.mitigationStatus === 'FRESH' ? 'Fresh Unmitigated' : fvgMit.mitigationStatus === 'PARTIALLY_MITIGATED' ? 'Partially Mitigated' : 'Touched'} ${isBullishFvg ? 'Bullish' : 'Bearish'} Fair Value Gap [${low} - ${high}] (${Math.round(effectiveFilledPct * 100)}% filled).`,
+        candleIndex: fvg.candleIndex,
+        zoneCategory: 'FVG'
+      });
     }
   }
 
   // =========================================================================
-  // 2. ORDER BLOCKS & SUPPLY / DEMAND (Strict Unmitigated Discovery)
+  // 2. ORDER BLOCKS & SUPPLY / DEMAND (Shared Stage 3 Origin & Displacement Engine)
   // =========================================================================
   if (allowOrderBlocks) {
-    // Scan historical candles for fresh, unmitigated supply/demand zones across recent swing & continuation structure (up to 160 candles)
-    for (let i = sortedCandles.length - 2; i >= Math.max(0, sortedCandles.length - 160); i--) {
+    const minZoneHeight = Math.max(atr * 0.04, 0.00001);
+    const startIdx = Math.max(0, effectiveEnd - 160);
+
+    for (let i = effectiveEnd - 2; i >= startIdx; i--) {
       const c = sortedCandles[i];
-      const body = Math.abs(c.close - c.open);
       const zoneHeight = c.high - c.low;
       // Do not reject compact, precise zones (e.g. 3-cent zones on SOLUSD like 89.62 - 89.65)
-      const minZoneHeight = Math.max(atr * 0.04, 0.00001);
       if (zoneHeight < minZoneHeight) continue;
 
-      // Consolidation base recognition (2-5 compact overlapping candles before displacement)
-      let baseCount = 1;
-      let baseHigh = c.high;
-      let baseLow = c.low;
-      let baseStartIdx = i;
-      const cBullish = c.close >= c.open;
-      let hasOppositeOrSmallBody = body <= atr * 0.35;
-      let allSameDirection = true;
-      if (zoneHeight <= atr * 1.45) {
-        for (let b = i - 1; b >= Math.max(0, i - 4); b--) {
-          const bc = sortedCandles[b];
-          const bRange = Math.max(0.00001, bc.high - bc.low);
-          const bBody = Math.abs(bc.close - bc.open);
-          const bBullish = bc.close >= bc.open;
-          const nextHigh = Math.max(baseHigh, bc.high);
-          const nextLow = Math.min(baseLow, bc.low);
-          const overlapsCluster = bc.high >= baseLow - atr * 0.15 && bc.low <= baseHigh + atr * 0.15;
-          if (bRange <= atr * 1.25 && overlapsCluster && nextHigh - nextLow <= atr * 1.85) {
-            baseHigh = nextHigh;
-            baseLow = nextLow;
-            baseCount++;
-            baseStartIdx = b;
-            if (bBody <= atr * 0.35 || bBullish !== cBullish) {
-              hasOppositeOrSmallBody = true;
-            }
-            if (bBullish !== cBullish) {
-              allSameDirection = false;
-            }
-          } else {
-            break;
-          }
-        }
-      }
-      const baseNetDrift = Math.abs(c.close - (sortedCandles[baseStartIdx]?.open ?? c.open));
-      const baseClusterRange = Math.max(0.00001, baseHigh - baseLow);
-      const isConsolidationBase =
-        baseCount >= 2 &&
-        (hasOppositeOrSmallBody || !allSameDirection || baseNetDrift <= Math.max(atr * 0.55, baseClusterRange * 0.55));
-      const baseStartTimestamp = String(sortedCandles[baseStartIdx]?.timestamp || c.timestamp);
-
       // --- BULLISH ORDER BLOCK (DEMAND / BUY) ---
-      const isDownCandle = c.close <= c.open || (c.close > c.open && body <= atr * 0.25);
-      const isSwingLow = (marketStructure?.swingLows || []).some(
-        sl => Math.abs(sl.index - i) <= 2 || (c.low <= sl.price && Math.abs(sl.index - i) <= 5)
-      );
-      let isLocalValley = true;
-      for (let w = Math.max(0, i - 3); w <= Math.min(sortedCandles.length - 1, i + 3); w++) {
-        if (sortedCandles[w].low < c.low) {
-          isLocalValley = false;
-          break;
-        }
-      }
-      const isOriginLow = isSwingLow || isLocalValley;
-      const isLowerWickRejection = zoneHeight > 0 && ((Math.min(c.open, c.close) - c.low) / zoneHeight) >= 0.25;
-      let priorLowestLow = c.low;
-      for (let p = Math.max(0, i - 16); p < i; p++) {
-        if (sortedCandles[p].low < priorLowestLow) priorLowestLow = sortedCandles[p].low;
-      }
-      const priorBullishLeg = (c.low - priorLowestLow) >= atr * 0.75;
-      const hasPriorBullBos = (marketStructure?.BOS || []).some(
-        b => b.type === 'BULLISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25)
-      );
-      const qualifiesDemand = isDownCandle || isOriginLow || isLowerWickRejection || isConsolidationBase;
+      const demandOrigin = evaluateOrderBlockOrigin(sortedCandles, i, 'BUY', {
+        atr,
+        swingHighs: marketStructure?.swingHighs || [],
+        swingLows: marketStructure?.swingLows || [],
+        hasFormingCandle
+      });
 
-      if (qualifiesDemand) {
+      if (demandOrigin.valid) {
         const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'BUY', zoneBoundaryMode, minZoneHeight);
         const invalidation = Number((obLow - buffer).toFixed(5));
+        const disp = evaluateStructuralDisplacement(sortedCandles, i, obHigh, obLow, invalidation, 'BUY', {
+          atr,
+          buffer,
+          swingHighs: marketStructure?.swingHighs || [],
+          swingLows: marketStructure?.swingLows || [],
+          fairValueGaps: marketStructure?.fairValueGaps || [],
+          bosList: marketStructure?.BOS || [],
+          chochList: marketStructure?.CHOCH || [],
+          hasFormingCandle
+        });
 
-        // Upward institutional displacement check (up to 24 bars; stops if invalidated before displacement)
-        let displacementIdx = -1;
-        let hasStructuralBreak = false;
-        let causedBos = false;
-        let causedChoch = false;
-        let highestHigh = obHigh;
-        const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
-        const dispLimit = Math.min(sortedCandles.length, i + 24);
-
-        for (let d = i + 1; d < dispLimit; d++) {
-          const dispCandle = sortedCandles[d];
-          if (dispCandle.close < invalidation) {
-            break;
-          }
-          if (dispCandle.high > highestHigh) {
-            highestHigh = dispCandle.high;
-          }
-          const dispExpansion = dispCandle.close - obHigh;
-          const dispBody = dispCandle.close - dispCandle.open;
-
-          const hasDecisiveExpansion =
-            (dispExpansion >= Math.max(atr * 0.65, buffer * 1.2) && dispBody >= atr * 0.25) ||
-            dispExpansion >= atr * 0.9;
-
-          const brokeSwingHigh = (marketStructure?.swingHighs || []).some(
-            sh => sh.index < d && sh.index >= Math.max(0, i - 30) && dispCandle.close > sh.price
-          );
-          const matchBos = (marketStructure?.BOS || []).some(
-            b => b.type === 'BULLISH_BOS' && b.candleIndex >= i && b.candleIndex <= d
-          );
-          const matchChoch = (marketStructure?.CHOCH || []).some(
-            ch => ch.type === 'BULLISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d
-          );
-          const createdFvg = (marketStructure?.fairValueGaps || []).some(
-            f => f.type === 'BULLISH_FVG' && f.candleIndex >= i && f.candleIndex <= d
+        if (disp.valid) {
+          const originIso = normalizeCandleTimestamp(c.timestamp) || String(c.timestamp);
+          const dispIso = normalizeCandleTimestamp(sortedCandles[disp.displacementIdx].timestamp) || String(sortedCandles[disp.displacementIdx].timestamp);
+          const mit = computeZoneMitigation(
+            {
+              type: 'BULLISH_ORDER_BLOCK',
+              direction: 'BUY',
+              high: obHigh,
+              low: obLow,
+              invalidationLevel: invalidation,
+              originCandleTime: originIso,
+              createdCandleTime: originIso,
+              displacementCandleTime: dispIso,
+              tapCount: 0
+            },
+            closedCandlesView
           );
 
-          if (matchBos || brokeSwingHigh) causedBos = true;
-          if (matchChoch) causedChoch = true;
-
-          if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingHigh || matchBos || matchChoch || createdFvg)) {
-            displacementIdx = d;
-            hasStructuralBreak = brokeSwingHigh || matchBos || matchChoch || createdFvg;
-          } else if (brokeSwingHigh || matchBos || matchChoch || createdFvg) {
-            hasStructuralBreak = true;
+          let priorLowestLow = c.low;
+          for (let p = Math.max(0, i - 16); p < i; p++) {
+            if (sortedCandles[p].low < priorLowestLow) priorLowestLow = sortedCandles[p].low;
           }
-        }
-
-        for (let d = dispLimit; d < sortedCandles.length; d++) {
-          if (sortedCandles[d].close < invalidation) break;
-          if (sortedCandles[d].high > highestHigh) {
-            highestHigh = sortedCandles[d].high;
-          }
-        }
-
-        const maxDisplacement = highestHigh - obHigh;
-        if (displacementIdx === -1 && maxDisplacement >= Math.max(atr * 0.95, zoneRange * 1.2)) {
-          displacementIdx = i + 1;
-        }
-
-        const hasMeaningfulDeparture = hasStructuralBreak
-          ? maxDisplacement >= Math.max(atr * 0.55, zoneRange * 0.9)
-          : maxDisplacement >= Math.max(atr * 0.85, zoneRange * 1.15);
-
-        if (displacementIdx !== -1 && hasMeaningfulDeparture) {
-          let isInvalidated = false;
-          let tapCount = 0;
-          let priorTapCount = 0;
-          for (let k = displacementIdx + 1; k < sortedCandles.length; k++) {
-            // Invalidation: Candle closed below invalidation level
-            if (sortedCandles[k].close < invalidation) {
-              isInvalidated = true;
-              break;
-            }
-            // Retest tap
-            if (sortedCandles[k].low <= obHigh) {
-              tapCount++;
-              if (k < sortedCandles.length - 2) {
-                priorTapCount++;
-              }
-            }
-          }
-
-          // Mitigated if price chopped/tapped zone multiple times prior to latest price action
-          const isMitigated = priorTapCount >= 2 || tapCount >= 3;
-          const isContinuation = !isOriginLow && (priorBullishLeg || (hasPriorBullBos && causedBos));
-          const zoneSubType: ZoneSubType = causedChoch
+          const priorBullishLeg = (c.low - priorLowestLow) >= atr * 0.75;
+          const hasPriorBullBos = (marketStructure?.BOS || []).some(
+            b => b.type === 'BULLISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25)
+          );
+          const isContinuation = !demandOrigin.isOriginSwing && (priorBullishLeg || (hasPriorBullBos && disp.causedBos));
+          const zoneSubType: ZoneSubType = disp.causedChoch
             ? 'CHOCH_ORIGIN'
-            : causedBos
+            : disp.causedBos
             ? 'BOS_ORIGIN'
-            : isOriginLow
+            : demandOrigin.isOriginSwing
             ? 'REVERSAL_ORIGIN'
             : isContinuation
             ? 'CONTINUATION'
-            : isConsolidationBase
+            : demandOrigin.baseInfo.isBase
             ? 'CONSOLIDATION_BASE'
             : 'REVERSAL_ORIGIN';
 
-          if (!isInvalidated && (!enforceUnmitigated || !isMitigated)) {
-            // Price position check: For a demand setup, active price must be above or inside demand
+          if (!mit.isInvalidated && (!enforceUnmitigated || !mit.isMitigated)) {
             if (activePrice >= obLow - buffer * 0.5) {
               const isCurrentlyInZone = activePrice <= obHigh && activePrice >= obLow;
-              const zoneStatus: ZoneStatus = isCurrentlyInZone ? 'ZONE_TAPPED' : (tapCount > 0 ? 'WAITING_FOR_RETEST' : 'WAITING_FOR_TAP');
-              const isTrueOppositeCandle = c.close <= c.open;
-              const displacementInAtr = maxDisplacement / Math.max(0.0001, atr);
-              const displacementScore = Math.min(35, Math.round(displacementInAtr * 8));
-              const originBonus = (isOriginLow ? 30 : (isContinuation ? 22 : (isConsolidationBase ? 20 : 0))) + (isTrueOppositeCandle ? 8 : 0);
-              const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
-              const freshnessBonus = tapCount === 0 ? 15 : 10;
+              const zoneStatus: ZoneStatus =
+                mit.mitigationStatus === 'PARTIALLY_MITIGATED'
+                  ? 'PARTIALLY_MITIGATED'
+                  : isCurrentlyInZone || mit.tapCount > 0
+                  ? 'ZONE_TAPPED'
+                  : 'WAITING_FOR_TAP';
+              const displacementScore = Math.min(35, Math.round(displacementAtrRatioClamp(disp.displacementAtrRatio) * 8));
+              const originBonus = (demandOrigin.isOriginSwing ? 30 : (isContinuation ? 22 : (demandOrigin.baseInfo.isBase ? 20 : 0))) + (demandOrigin.isOppositeCandle ? 8 : 0);
+              const structuralBonus = disp.causedChoch ? 24 : (disp.hasStructuralBreak ? 20 : 0);
+              const freshnessBonus =
+                mit.mitigationStatus === 'FRESH'
+                  ? 20
+                  : mit.mitigationStatus === 'TOUCHED_MINIMAL'
+                  ? 8
+                  : 0;
               const distanceInAtr = Math.abs(activePrice - obHigh) / Math.max(0.0001, atr);
               const proximityScore = Math.max(0, 15 - distanceInAtr * 1.0);
 
-              const strength = Math.round(Math.min(100, (displacementScore + originBonus + structuralBonus + freshnessBonus + proximityScore) * (trend === 'BULLISH' ? 1.0 : 0.85)));
+              const strength = Math.round(
+                Math.min(
+                  100,
+                  (displacementScore + originBonus + structuralBonus + freshnessBonus + proximityScore) *
+                    (trend === 'BULLISH' ? 1.0 : 0.85)
+                )
+              );
 
+              const zoneKey = buildDeterministicZoneKey(pair, zoneTimeframe, 'BUY', 'BULLISH_ORDER_BLOCK', originIso);
               candidateZones.push({
-                id: generateZoneId(pair, 'BULLISH_ORDER_BLOCK', 'BUY'),
+                id: generateZoneId(pair, 'BULLISH_ORDER_BLOCK', 'BUY', zoneTimeframe, originIso),
+                zoneKey,
+                symbol: pair,
                 type: 'BULLISH_ORDER_BLOCK',
                 direction: 'BUY',
                 high: obHigh,
                 low: obLow,
                 invalidationLevel: invalidation,
                 strength,
-                createdAt: new Date().toISOString(),
-                createdCandleTime: String(c.timestamp),
-                displacementCandleTime: String(sortedCandles[displacementIdx].timestamp),
-                displacementIndex: displacementIdx,
-                tappedAt: tapCount > 0 ? new Date().toISOString() : null,
-                tapCount,
+                createdAt: originIso,
+                createdCandleTime: originIso,
+                originCandleTime: originIso,
+                displacementCandleTime: dispIso,
+                displacementIndex: disp.displacementIdx,
+                tappedAt: mit.firstTapTime,
+                firstTapTime: mit.firstTapTime,
+                lastTapTime: mit.lastTapTime,
+                tapCount: mit.tapCount,
                 status: zoneStatus,
-                timeframe: marketStructure?.timeframe || 'M5',
-                originCandle: String(c.timestamp),
+                mitigationStatus: mit.mitigationStatus,
+                mitigationPct: mit.mitigationPct,
+                maxWickPenetrationPct: mit.maxWickPenetrationPct,
+                maxBodyPenetrationPct: mit.maxBodyPenetrationPct,
+                closedBeyondMidpoint: mit.closedBeyondMidpoint,
+                closedBeyondInvalidation: mit.closedBeyondInvalidation,
+                barsSinceTap: mit.barsSinceTap,
+                barsSinceOrigin: mit.barsSinceOrigin,
+                isMitigated: mit.isMitigated,
+                isInvalidated: mit.isInvalidated,
+                timeframe: zoneTimeframe,
+                originCandle: originIso,
                 zoneCategory: 'SUPPLY_DEMAND',
                 zoneSubType,
-                causedBos,
-                causedChoch,
+                causedBos: disp.causedBos,
+                causedChoch: disp.causedChoch,
                 isContinuation,
-                isFresh: tapCount === 0,
-                originBaseCount: baseCount,
-                originBaseStartTimestamp: baseStartTimestamp,
+                isFresh: mit.mitigationStatus === 'FRESH',
+                originBaseCount: demandOrigin.baseInfo.baseCount,
+                originBaseStartTimestamp: demandOrigin.baseInfo.baseStartTimestamp
+                  ? normalizeCandleTimestamp(String(demandOrigin.baseInfo.baseStartTimestamp)) || String(demandOrigin.baseInfo.baseStartTimestamp)
+                  : originIso,
+                originType: demandOrigin.originType,
+                createdFvg: disp.createdFvg,
+                displacementQuality: {
+                  bodyToRangeRatio: disp.bodyToRangeRatio,
+                  closePositionPct: disp.closePositionPct,
+                  directionalConsistency: disp.directionalConsistency,
+                  consecutiveDirectionalBars: disp.consecutiveDirectionalBars,
+                  displacementAtrRatio: disp.displacementAtrRatio,
+                  hasStructuralBreak: disp.hasStructuralBreak,
+                  causedBos: disp.causedBos,
+                  causedChoch: disp.causedChoch,
+                  createdFvg: disp.createdFvg
+                },
                 evidence: [
                   `Institutional Demand Zone [${obLow} - ${obHigh}] (${zoneSubType})`,
-                  causedChoch ? 'CHOCH Origin Break' : causedBos ? 'BOS / Swing High Broken' : (isContinuation ? 'Bullish Continuation Demand' : 'Structural Expansion'),
-                  isOriginLow ? 'Origin Swing Low' : (isConsolidationBase ? `Consolidation Base (${baseCount} bars)` : 'Continuation Base'),
-                  `Displacement: +${maxDisplacement.toFixed(4)}`
+                  ...disp.evidence,
+                  demandOrigin.isOriginSwing ? 'Origin Swing Low' : (demandOrigin.baseInfo.isBase ? `Consolidation Base (${demandOrigin.baseInfo.baseCount} bars)` : `Origin: ${demandOrigin.originType}`),
+                  `Mitigation: ${mit.mitigationStatus} (${mit.mitigationPct}% max, ${mit.tapCount} tap(s))`
                 ],
-                reasoning: `Institutional Demand Zone [${obLow} - ${obHigh}] (${zoneSubType}) confirmed with structural displacement.${causedChoch ? ' (CHOCH Origin)' : causedBos ? ' (BOS / Swing High Broken)' : ''}${isOriginLow ? ' [Origin Swing Low]' : isContinuation ? ' [Continuation Demand]' : ''}`,
+                reasoning: `Institutional Demand Zone [${obLow} - ${obHigh}] (${zoneSubType}) confirmed with objective OHLC displacement.${disp.causedChoch ? ' (CHOCH Origin)' : disp.causedBos ? ' (BOS / Swing High Broken)' : ''}${demandOrigin.isOriginSwing ? ' [Origin Swing Low]' : isContinuation ? ' [Continuation Demand]' : ''} [${mit.mitigationStatus}]`,
                 candleIndex: i,
                 zoneBoundaryMode
               });
@@ -707,179 +1284,158 @@ export function identifyCandidateZones(
       }
 
       // --- BEARISH ORDER BLOCK (SUPPLY / SELL) ---
-      const isUpCandle = c.close >= c.open || (c.close < c.open && body <= atr * 0.25);
-      const isSwingHigh = (marketStructure?.swingHighs || []).some(
-        sh => Math.abs(sh.index - i) <= 2 || (c.high >= sh.price && Math.abs(sh.index - i) <= 5)
-      );
-      let isLocalPeak = true;
-      for (let w = Math.max(0, i - 3); w <= Math.min(sortedCandles.length - 1, i + 3); w++) {
-        if (sortedCandles[w].high > c.high) {
-          isLocalPeak = false;
-          break;
-        }
-      }
-      const isOriginHigh = isSwingHigh || isLocalPeak;
-      const isUpperWickRejection = zoneHeight > 0 && ((c.high - Math.max(c.open, c.close)) / zoneHeight) >= 0.25;
-      let priorHighestHigh = c.high;
-      for (let p = Math.max(0, i - 16); p < i; p++) {
-        if (sortedCandles[p].high > priorHighestHigh) priorHighestHigh = sortedCandles[p].high;
-      }
-      const priorBearishLeg = (priorHighestHigh - c.high) >= atr * 0.75;
-      const hasPriorBearBos = (marketStructure?.BOS || []).some(
-        b => b.type === 'BEARISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25)
-      );
-      const qualifiesSupply = isUpCandle || isOriginHigh || isUpperWickRejection || isConsolidationBase;
+      const supplyOrigin = evaluateOrderBlockOrigin(sortedCandles, i, 'SELL', {
+        atr,
+        swingHighs: marketStructure?.swingHighs || [],
+        swingLows: marketStructure?.swingLows || [],
+        hasFormingCandle
+      });
 
-      if (qualifiesSupply) {
+      if (supplyOrigin.valid) {
         const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'SELL', zoneBoundaryMode, minZoneHeight);
         const invalidation = Number((obHigh + buffer).toFixed(5));
+        const disp = evaluateStructuralDisplacement(sortedCandles, i, obHigh, obLow, invalidation, 'SELL', {
+          atr,
+          buffer,
+          swingHighs: marketStructure?.swingHighs || [],
+          swingLows: marketStructure?.swingLows || [],
+          fairValueGaps: marketStructure?.fairValueGaps || [],
+          bosList: marketStructure?.BOS || [],
+          chochList: marketStructure?.CHOCH || [],
+          hasFormingCandle
+        });
 
-        // Downward institutional displacement check (up to 24 bars; stops if invalidated before displacement)
-        let displacementIdx = -1;
-        let hasStructuralBreak = false;
-        let causedBos = false;
-        let causedChoch = false;
-        let lowestLow = obLow;
-        const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
-        const dispLimit = Math.min(sortedCandles.length, i + 24);
-
-        for (let d = i + 1; d < dispLimit; d++) {
-          const dispCandle = sortedCandles[d];
-          if (dispCandle.close > invalidation) {
-            break;
-          }
-          if (dispCandle.low < lowestLow) {
-            lowestLow = dispCandle.low;
-          }
-          const dispExpansion = obLow - dispCandle.close;
-          const dispBody = dispCandle.open - dispCandle.close;
-
-          const hasDecisiveExpansion =
-            (dispExpansion >= Math.max(atr * 0.65, buffer * 1.2) && dispBody >= atr * 0.25) ||
-            dispExpansion >= atr * 0.9;
-
-          const brokeSwingLow = (marketStructure?.swingLows || []).some(
-            sl => sl.index < d && sl.index >= Math.max(0, i - 30) && dispCandle.close < sl.price
-          );
-          const matchBos = (marketStructure?.BOS || []).some(
-            b => b.type === 'BEARISH_BOS' && b.candleIndex >= i && b.candleIndex <= d
-          );
-          const matchChoch = (marketStructure?.CHOCH || []).some(
-            ch => ch.type === 'BEARISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d
-          );
-          const createdFvg = (marketStructure?.fairValueGaps || []).some(
-            f => f.type === 'BEARISH_FVG' && f.candleIndex >= i && f.candleIndex <= d
+        if (disp.valid) {
+          const originIso = normalizeCandleTimestamp(c.timestamp) || String(c.timestamp);
+          const dispIso = normalizeCandleTimestamp(sortedCandles[disp.displacementIdx].timestamp) || String(sortedCandles[disp.displacementIdx].timestamp);
+          const mit = computeZoneMitigation(
+            {
+              type: 'BEARISH_ORDER_BLOCK',
+              direction: 'SELL',
+              high: obHigh,
+              low: obLow,
+              invalidationLevel: invalidation,
+              originCandleTime: originIso,
+              createdCandleTime: originIso,
+              displacementCandleTime: dispIso,
+              tapCount: 0
+            },
+            closedCandlesView
           );
 
-          if (matchBos || brokeSwingLow) causedBos = true;
-          if (matchChoch) causedChoch = true;
-
-          if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingLow || matchBos || matchChoch || createdFvg)) {
-            displacementIdx = d;
-            hasStructuralBreak = brokeSwingLow || matchBos || matchChoch || createdFvg;
-          } else if (brokeSwingLow || matchBos || matchChoch || createdFvg) {
-            hasStructuralBreak = true;
+          let priorHighestHigh = c.high;
+          for (let p = Math.max(0, i - 16); p < i; p++) {
+            if (sortedCandles[p].high > priorHighestHigh) priorHighestHigh = sortedCandles[p].high;
           }
-        }
-
-        for (let d = dispLimit; d < sortedCandles.length; d++) {
-          if (sortedCandles[d].close > invalidation) break;
-          if (sortedCandles[d].low < lowestLow) {
-            lowestLow = sortedCandles[d].low;
-          }
-        }
-
-        const maxDisplacement = obLow - lowestLow;
-        if (displacementIdx === -1 && maxDisplacement >= Math.max(atr * 0.95, zoneRange * 1.2)) {
-          displacementIdx = i + 1;
-        }
-
-        const hasMeaningfulDeparture = hasStructuralBreak
-          ? maxDisplacement >= Math.max(atr * 0.55, zoneRange * 0.9)
-          : maxDisplacement >= Math.max(atr * 0.85, zoneRange * 1.15);
-
-        if (displacementIdx !== -1 && hasMeaningfulDeparture) {
-          let isInvalidated = false;
-          let tapCount = 0;
-          let priorTapCount = 0;
-          for (let k = displacementIdx + 1; k < sortedCandles.length; k++) {
-            // Invalidation: Candle closed above invalidation level
-            if (sortedCandles[k].close > invalidation) {
-              isInvalidated = true;
-              break;
-            }
-            // Retest tap
-            if (sortedCandles[k].high >= obLow) {
-              tapCount++;
-              if (k < sortedCandles.length - 2) {
-                priorTapCount++;
-              }
-            }
-          }
-
-          // Mitigated if price chopped/tapped zone multiple times prior to latest price action
-          const isMitigated = priorTapCount >= 2 || tapCount >= 3;
-          const isContinuation = !isOriginHigh && (priorBearishLeg || (hasPriorBearBos && causedBos));
-          const zoneSubType: ZoneSubType = causedChoch
+          const priorBearishLeg = (priorHighestHigh - c.high) >= atr * 0.75;
+          const hasPriorBearBos = (marketStructure?.BOS || []).some(
+            b => b.type === 'BEARISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25)
+          );
+          const isContinuation = !supplyOrigin.isOriginSwing && (priorBearishLeg || (hasPriorBearBos && disp.causedBos));
+          const zoneSubType: ZoneSubType = disp.causedChoch
             ? 'CHOCH_ORIGIN'
-            : causedBos
+            : disp.causedBos
             ? 'BOS_ORIGIN'
-            : isOriginHigh
+            : supplyOrigin.isOriginSwing
             ? 'REVERSAL_ORIGIN'
             : isContinuation
             ? 'CONTINUATION'
-            : isConsolidationBase
+            : supplyOrigin.baseInfo.isBase
             ? 'CONSOLIDATION_BASE'
             : 'REVERSAL_ORIGIN';
 
-          if (!isInvalidated && (!enforceUnmitigated || !isMitigated)) {
-            // Price position check: For a supply setup, active price must sit at or below supply top (obHigh)
+          if (!mit.isInvalidated && (!enforceUnmitigated || !mit.isMitigated)) {
             if (activePrice <= obHigh + buffer * 0.5) {
               const isCurrentlyInZone = activePrice >= obLow && activePrice <= obHigh;
-              const zoneStatus: ZoneStatus = isCurrentlyInZone ? 'ZONE_TAPPED' : (tapCount > 0 ? 'WAITING_FOR_RETEST' : 'WAITING_FOR_TAP');
-              const isTrueOppositeCandle = c.close >= c.open;
-              const displacementInAtr = maxDisplacement / Math.max(0.0001, atr);
-              const displacementScore = Math.min(35, Math.round(displacementInAtr * 8));
-              const originBonus = (isOriginHigh ? 30 : (isContinuation ? 22 : (isConsolidationBase ? 20 : 0))) + (isTrueOppositeCandle ? 8 : 0);
-              const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
-              const freshnessBonus = tapCount === 0 ? 15 : 10;
+              const zoneStatus: ZoneStatus =
+                mit.mitigationStatus === 'PARTIALLY_MITIGATED'
+                  ? 'PARTIALLY_MITIGATED'
+                  : isCurrentlyInZone || mit.tapCount > 0
+                  ? 'ZONE_TAPPED'
+                  : 'WAITING_FOR_TAP';
+              const displacementScore = Math.min(35, Math.round(displacementAtrRatioClamp(disp.displacementAtrRatio) * 8));
+              const originBonus = (supplyOrigin.isOriginSwing ? 30 : (isContinuation ? 22 : (supplyOrigin.baseInfo.isBase ? 20 : 0))) + (supplyOrigin.isOppositeCandle ? 8 : 0);
+              const structuralBonus = disp.causedChoch ? 24 : (disp.hasStructuralBreak ? 20 : 0);
+              const freshnessBonus =
+                mit.mitigationStatus === 'FRESH'
+                  ? 20
+                  : mit.mitigationStatus === 'TOUCHED_MINIMAL'
+                  ? 8
+                  : 0;
               const distanceInAtr = Math.abs(obLow - activePrice) / Math.max(0.0001, atr);
               const proximityScore = Math.max(0, 15 - distanceInAtr * 1.0);
 
-              const strength = Math.round(Math.min(100, (displacementScore + originBonus + structuralBonus + freshnessBonus + proximityScore) * (trend === 'BEARISH' ? 1.0 : 0.85)));
+              const strength = Math.round(
+                Math.min(
+                  100,
+                  (displacementScore + originBonus + structuralBonus + freshnessBonus + proximityScore) *
+                    (trend === 'BEARISH' ? 1.0 : 0.85)
+                )
+              );
 
+              const zoneKey = buildDeterministicZoneKey(pair, zoneTimeframe, 'SELL', 'BEARISH_ORDER_BLOCK', originIso);
               candidateZones.push({
-                id: generateZoneId(pair, 'BEARISH_ORDER_BLOCK', 'SELL'),
+                id: generateZoneId(pair, 'BEARISH_ORDER_BLOCK', 'SELL', zoneTimeframe, originIso),
+                zoneKey,
+                symbol: pair,
                 type: 'BEARISH_ORDER_BLOCK',
                 direction: 'SELL',
                 high: obHigh,
                 low: obLow,
                 invalidationLevel: invalidation,
                 strength,
-                createdAt: new Date().toISOString(),
-                createdCandleTime: String(c.timestamp),
-                displacementCandleTime: String(sortedCandles[displacementIdx].timestamp),
-                displacementIndex: displacementIdx,
-                tappedAt: tapCount > 0 ? new Date().toISOString() : null,
-                tapCount,
+                createdAt: originIso,
+                createdCandleTime: originIso,
+                originCandleTime: originIso,
+                displacementCandleTime: dispIso,
+                displacementIndex: disp.displacementIdx,
+                tappedAt: mit.firstTapTime,
+                firstTapTime: mit.firstTapTime,
+                lastTapTime: mit.lastTapTime,
+                tapCount: mit.tapCount,
                 status: zoneStatus,
-                timeframe: marketStructure?.timeframe || 'M5',
-                originCandle: String(c.timestamp),
+                mitigationStatus: mit.mitigationStatus,
+                mitigationPct: mit.mitigationPct,
+                maxWickPenetrationPct: mit.maxWickPenetrationPct,
+                maxBodyPenetrationPct: mit.maxBodyPenetrationPct,
+                closedBeyondMidpoint: mit.closedBeyondMidpoint,
+                closedBeyondInvalidation: mit.closedBeyondInvalidation,
+                barsSinceTap: mit.barsSinceTap,
+                barsSinceOrigin: mit.barsSinceOrigin,
+                isMitigated: mit.isMitigated,
+                isInvalidated: mit.isInvalidated,
+                timeframe: zoneTimeframe,
+                originCandle: originIso,
                 zoneCategory: 'SUPPLY_DEMAND',
                 zoneSubType,
-                causedBos,
-                causedChoch,
+                causedBos: disp.causedBos,
+                causedChoch: disp.causedChoch,
                 isContinuation,
-                isFresh: tapCount === 0,
-                originBaseCount: baseCount,
-                originBaseStartTimestamp: baseStartTimestamp,
+                isFresh: mit.mitigationStatus === 'FRESH',
+                originBaseCount: supplyOrigin.baseInfo.baseCount,
+                originBaseStartTimestamp: supplyOrigin.baseInfo.baseStartTimestamp
+                  ? normalizeCandleTimestamp(String(supplyOrigin.baseInfo.baseStartTimestamp)) || String(supplyOrigin.baseInfo.baseStartTimestamp)
+                  : originIso,
+                originType: supplyOrigin.originType,
+                createdFvg: disp.createdFvg,
+                displacementQuality: {
+                  bodyToRangeRatio: disp.bodyToRangeRatio,
+                  closePositionPct: disp.closePositionPct,
+                  directionalConsistency: disp.directionalConsistency,
+                  consecutiveDirectionalBars: disp.consecutiveDirectionalBars,
+                  displacementAtrRatio: disp.displacementAtrRatio,
+                  hasStructuralBreak: disp.hasStructuralBreak,
+                  causedBos: disp.causedBos,
+                  causedChoch: disp.causedChoch,
+                  createdFvg: disp.createdFvg
+                },
                 evidence: [
                   `Institutional Supply Zone [${obLow} - ${obHigh}] (${zoneSubType})`,
-                  causedChoch ? 'CHOCH Origin Break' : causedBos ? 'BOS / Swing Low Broken' : (isContinuation ? 'Bearish Continuation Supply' : 'Structural Expansion'),
-                  isOriginHigh ? 'Origin Swing High' : (isConsolidationBase ? `Consolidation Base (${baseCount} bars)` : 'Continuation Base'),
-                  `Displacement: -${maxDisplacement.toFixed(4)}`
+                  ...disp.evidence,
+                  supplyOrigin.isOriginSwing ? 'Origin Swing High' : (supplyOrigin.baseInfo.isBase ? `Consolidation Base (${supplyOrigin.baseInfo.baseCount} bars)` : `Origin: ${supplyOrigin.originType}`),
+                  `Mitigation: ${mit.mitigationStatus} (${mit.mitigationPct}% max, ${mit.tapCount} tap(s))`
                 ],
-                reasoning: `Institutional Supply Zone [${obLow} - ${obHigh}] (${zoneSubType}) confirmed with structural displacement.${causedChoch ? ' (CHOCH Origin)' : causedBos ? ' (BOS / Swing Low Broken)' : ''}${isOriginHigh ? ' [Origin Swing High]' : isContinuation ? ' [Continuation Supply]' : ''}`,
+                reasoning: `Institutional Supply Zone [${obLow} - ${obHigh}] (${zoneSubType}) confirmed with objective OHLC displacement.${disp.causedChoch ? ' (CHOCH Origin)' : disp.causedBos ? ' (BOS / Swing Low Broken)' : ''}${supplyOrigin.isOriginSwing ? ' [Origin Swing High]' : isContinuation ? ' [Continuation Supply]' : ''} [${mit.mitigationStatus}]`,
                 candleIndex: i,
                 zoneBoundaryMode
               });
@@ -904,27 +1460,55 @@ export function identifyCandidateZones(
       const distanceRatio = Math.abs(activePrice - zoneHigh) / activePrice;
       const strength = Math.round(Math.max(0, 85 - (distanceRatio * 1000)));
 
-      candidateZones.push({
-        id: generateZoneId(pair, 'SWING_LOW_LIQUIDITY', 'BUY'),
-        type: 'SWING_LOW_LIQUIDITY',
-        direction: 'BUY',
-        high: zoneHigh,
-        low: lowPrice,
-        invalidationLevel: invalidation,
-        strength,
-        createdAt: new Date().toISOString(),
-        createdCandleTime: String(nearestLow.timestamp),
-        tappedAt: null,
-        tapCount: 0,
-        status: 'WAITING_FOR_TAP',
-        timeframe: marketStructure?.timeframe || 'M5',
-        originCandle: String(nearestLow.timestamp),
-        evidence: [`Protected Swing Low at ${lowPrice}`],
-        reasoning: `Protected Swing Low liquidity zone at price ${lowPrice}.`,
-        candleIndex: nearestLow.index,
-        zoneCategory: 'LIQUIDITY',
-        zoneSubType: 'LIQUIDITY_POOL'
-      });
+      const originIso = normalizeCandleTimestamp(nearestLow.timestamp) || String(nearestLow.timestamp);
+      const liqMit = computeZoneMitigation(
+        {
+          type: 'SWING_LOW_LIQUIDITY',
+          direction: 'BUY',
+          high: zoneHigh,
+          low: lowPrice,
+          invalidationLevel: invalidation,
+          originCandleTime: originIso,
+          createdCandleTime: originIso,
+          tapCount: 0
+        },
+        sortedCandles
+      );
+      if (!liqMit.isInvalidated && !liqMit.isMitigated) {
+        candidateZones.push({
+          id: generateZoneId(pair, 'SWING_LOW_LIQUIDITY', 'BUY', zoneTimeframe, originIso),
+          zoneKey: buildDeterministicZoneKey(pair, zoneTimeframe, 'BUY', 'SWING_LOW_LIQUIDITY', originIso),
+          symbol: pair,
+          type: 'SWING_LOW_LIQUIDITY',
+          direction: 'BUY',
+          high: zoneHigh,
+          low: lowPrice,
+          invalidationLevel: invalidation,
+          strength,
+          createdAt: originIso,
+          createdCandleTime: originIso,
+          originCandleTime: originIso,
+          tappedAt: liqMit.firstTapTime,
+          firstTapTime: liqMit.firstTapTime,
+          lastTapTime: liqMit.lastTapTime,
+          tapCount: liqMit.tapCount,
+          status: liqMit.mitigationStatus === 'PARTIALLY_MITIGATED' ? 'PARTIALLY_MITIGATED' : (liqMit.tapCount > 0 ? 'ZONE_TAPPED' : 'WAITING_FOR_TAP'),
+          mitigationStatus: liqMit.mitigationStatus,
+          mitigationPct: liqMit.mitigationPct,
+          maxWickPenetrationPct: liqMit.maxWickPenetrationPct,
+          maxBodyPenetrationPct: liqMit.maxBodyPenetrationPct,
+          isFresh: liqMit.mitigationStatus === 'FRESH',
+          isMitigated: false,
+          isInvalidated: false,
+          timeframe: zoneTimeframe,
+          originCandle: originIso,
+          evidence: [`Protected Swing Low at ${lowPrice}`],
+          reasoning: `Protected Swing Low liquidity zone at price ${lowPrice}.`,
+          candleIndex: nearestLow.index,
+          zoneCategory: 'LIQUIDITY',
+          zoneSubType: 'LIQUIDITY_POOL'
+        });
+      }
     }
   }
 
@@ -938,28 +1522,55 @@ export function identifyCandidateZones(
 
       const distanceRatio = Math.abs(zoneLow - activePrice) / activePrice;
       const strength = Math.round(Math.max(0, 85 - (distanceRatio * 1000)));
-
-      candidateZones.push({
-        id: generateZoneId(pair, 'SWING_HIGH_LIQUIDITY', 'SELL'),
-        type: 'SWING_HIGH_LIQUIDITY',
-        direction: 'SELL',
-        high: highPrice,
-        low: zoneLow,
-        invalidationLevel: invalidation,
-        strength,
-        createdAt: new Date().toISOString(),
-        createdCandleTime: String(nearestHigh.timestamp),
-        tappedAt: null,
-        tapCount: 0,
-        status: 'WAITING_FOR_TAP',
-        timeframe: marketStructure?.timeframe || 'M5',
-        originCandle: String(nearestHigh.timestamp),
-        evidence: [`Protected Swing High at ${highPrice}`],
-        reasoning: `Protected Swing High liquidity zone at price ${highPrice}.`,
-        candleIndex: nearestHigh.index,
-        zoneCategory: 'LIQUIDITY',
-        zoneSubType: 'LIQUIDITY_POOL'
-      });
+      const originIso = normalizeCandleTimestamp(nearestHigh.timestamp) || String(nearestHigh.timestamp);
+      const liqMit = computeZoneMitigation(
+        {
+          type: 'SWING_HIGH_LIQUIDITY',
+          direction: 'SELL',
+          high: highPrice,
+          low: zoneLow,
+          invalidationLevel: invalidation,
+          originCandleTime: originIso,
+          createdCandleTime: originIso,
+          tapCount: 0
+        },
+        sortedCandles
+      );
+      if (!liqMit.isInvalidated && !liqMit.isMitigated) {
+        candidateZones.push({
+          id: generateZoneId(pair, 'SWING_HIGH_LIQUIDITY', 'SELL', zoneTimeframe, originIso),
+          zoneKey: buildDeterministicZoneKey(pair, zoneTimeframe, 'SELL', 'SWING_HIGH_LIQUIDITY', originIso),
+          symbol: pair,
+          type: 'SWING_HIGH_LIQUIDITY',
+          direction: 'SELL',
+          high: highPrice,
+          low: zoneLow,
+          invalidationLevel: invalidation,
+          strength,
+          createdAt: originIso,
+          createdCandleTime: originIso,
+          originCandleTime: originIso,
+          tappedAt: liqMit.firstTapTime,
+          firstTapTime: liqMit.firstTapTime,
+          lastTapTime: liqMit.lastTapTime,
+          tapCount: liqMit.tapCount,
+          status: liqMit.mitigationStatus === 'PARTIALLY_MITIGATED' ? 'PARTIALLY_MITIGATED' : (liqMit.tapCount > 0 ? 'ZONE_TAPPED' : 'WAITING_FOR_TAP'),
+          mitigationStatus: liqMit.mitigationStatus,
+          mitigationPct: liqMit.mitigationPct,
+          maxWickPenetrationPct: liqMit.maxWickPenetrationPct,
+          maxBodyPenetrationPct: liqMit.maxBodyPenetrationPct,
+          isFresh: liqMit.mitigationStatus === 'FRESH',
+          isMitigated: false,
+          isInvalidated: false,
+          timeframe: zoneTimeframe,
+          originCandle: originIso,
+          evidence: [`Protected Swing High at ${highPrice}`],
+          reasoning: `Protected Swing High liquidity zone at price ${highPrice}.`,
+          candleIndex: nearestHigh.index,
+          zoneCategory: 'LIQUIDITY',
+          zoneSubType: 'LIQUIDITY_POOL'
+        });
+      }
     }
   }
 
@@ -967,26 +1578,38 @@ export function identifyCandidateZones(
   // 4. STRUCTURAL SUPPORT / RESISTANCE ZONES - Only if allowed
   // =========================================================================
   if (allowSr && marketStructure?.supportZones && marketStructure.supportZones.length > 0) {
+    const latestIso = normalizeCandleTimestamp(latestCandle.timestamp) || String(latestCandle.timestamp);
     for (const sz of marketStructure.supportZones) {
       if (sz.priceMin < activePrice) {
         const low = Number(sz.priceMin.toFixed(5));
         const high = Number(sz.priceMax.toFixed(5));
         const invalidation = Number((low - buffer).toFixed(5));
+        const srKeyId = `sr_${low.toFixed(5)}_${high.toFixed(5)}`;
 
         candidateZones.push({
-          id: generateZoneId(pair, 'SUPPORT', 'BUY'),
+          id: generateZoneId(pair, 'SUPPORT', 'BUY', zoneTimeframe, srKeyId),
+          zoneKey: buildDeterministicZoneKey(pair, zoneTimeframe, 'BUY', 'SUPPORT', srKeyId),
+          symbol: pair,
           type: 'SUPPORT',
           direction: 'BUY',
           high,
           low,
           invalidationLevel: invalidation,
           strength: Math.min(100, (sz.strength || 1) * 20),
-          createdAt: new Date().toISOString(),
-          createdCandleTime: String(latestCandle.timestamp),
+          createdAt: latestIso,
+          createdCandleTime: latestIso,
+          originCandleTime: latestIso,
           tappedAt: null,
+          firstTapTime: null,
+          lastTapTime: null,
           tapCount: 0,
           status: 'WAITING_FOR_TAP',
-          timeframe: marketStructure?.timeframe || 'M5',
+          mitigationStatus: 'FRESH',
+          mitigationPct: 0,
+          isFresh: true,
+          isMitigated: false,
+          isInvalidated: false,
+          timeframe: zoneTimeframe,
           reasoning: `Structural Support Zone [${low} - ${high}].`,
           zoneCategory: 'SUPPORT_RESISTANCE',
           zoneSubType: 'SUPPORT_LEVEL'
@@ -996,26 +1619,38 @@ export function identifyCandidateZones(
   }
 
   if (allowSr && marketStructure?.resistanceZones && marketStructure.resistanceZones.length > 0) {
+    const latestIso = normalizeCandleTimestamp(latestCandle.timestamp) || String(latestCandle.timestamp);
     for (const rz of marketStructure.resistanceZones) {
       if (rz.priceMax > activePrice) {
         const low = Number(rz.priceMin.toFixed(5));
         const high = Number(rz.priceMax.toFixed(5));
         const invalidation = Number((high + buffer).toFixed(5));
+        const srKeyId = `sr_${low.toFixed(5)}_${high.toFixed(5)}`;
 
         candidateZones.push({
-          id: generateZoneId(pair, 'RESISTANCE', 'SELL'),
+          id: generateZoneId(pair, 'RESISTANCE', 'SELL', zoneTimeframe, srKeyId),
+          zoneKey: buildDeterministicZoneKey(pair, zoneTimeframe, 'SELL', 'RESISTANCE', srKeyId),
+          symbol: pair,
           type: 'RESISTANCE',
           direction: 'SELL',
           high,
           low,
           invalidationLevel: invalidation,
           strength: Math.min(100, (rz.strength || 1) * 20),
-          createdAt: new Date().toISOString(),
-          createdCandleTime: String(latestCandle.timestamp),
+          createdAt: latestIso,
+          createdCandleTime: latestIso,
+          originCandleTime: latestIso,
           tappedAt: null,
+          firstTapTime: null,
+          lastTapTime: null,
           tapCount: 0,
           status: 'WAITING_FOR_TAP',
-          timeframe: marketStructure?.timeframe || 'M5',
+          mitigationStatus: 'FRESH',
+          mitigationPct: 0,
+          isFresh: true,
+          isMitigated: false,
+          isInvalidated: false,
+          timeframe: zoneTimeframe,
           reasoning: `Structural Resistance Zone [${low} - ${high}].`,
           zoneCategory: 'SUPPORT_RESISTANCE',
           zoneSubType: 'RESISTANCE_LEVEL'
@@ -1035,36 +1670,74 @@ export function identifyCandidateZones(
     return [];
   }
 
-  // Enforce Higher Timeframe (HTF) trend-following zone markout when HTF trend is directional.
-  // When HTF trend is SIDEWAYS / transitional, allow both supply and demand candidates.
+  // Classify HTF alignment & strategy eligibility non-destructively on every candidate
   const htfTrend = marketStructure?.htfTrend || 'SIDEWAYS';
   const htfTimeframe = marketStructure?.htfTimeframe || 'H4';
   const htfAllowedDir = marketStructure?.htfAllowedDirection;
+
+  for (const z of candidateZones) {
+    const isHtfAligned =
+      htfTrend === 'SIDEWAYS' ||
+      htfAllowedDir === 'BOTH' ||
+      (htfTrend === 'BULLISH' && z.direction === 'BUY') ||
+      (htfTrend === 'BEARISH' && z.direction === 'SELL') ||
+      (htfAllowedDir === 'BUY' && z.direction === 'BUY') ||
+      (htfAllowedDir === 'SELL' && z.direction === 'SELL');
+
+    const isStrategyMatch =
+      z.zoneCategory === 'FVG' || z.type === 'BULLISH_FVG' || z.type === 'BEARISH_FVG'
+        ? strategyAllowsFvg
+        : z.zoneCategory === 'LIQUIDITY' || z.type === 'SWING_LOW_LIQUIDITY' || z.type === 'SWING_HIGH_LIQUIDITY'
+        ? strategyAllowsLiquidity
+        : z.zoneCategory === 'SUPPORT_RESISTANCE' || z.type === 'SUPPORT' || z.type === 'RESISTANCE'
+        ? strategyAllowsSr
+        : strategyAllowsOrderBlocks;
+
+    z.htfAligned = isHtfAligned;
+    z.strategyEligible = isStrategyMatch;
+    z.htfTrend = htfTrend || 'SIDEWAYS';
+    z.htfTimeframe = htfTimeframe;
+    z.htfReason = marketStructure?.htfReason;
+    if (!isHtfAligned) {
+      z.tradeQualified = false;
+      if (!z.tradeBlockReason) {
+        z.tradeBlockReason = `Counter-HTF (${htfTimeframe} ${htfTrend} vs ${z.direction}); preserved for chart display.`;
+      }
+    } else if (!isStrategyMatch) {
+      z.tradeQualified = false;
+      if (!z.tradeBlockReason) {
+        z.tradeBlockReason = `Zone type ${z.type} is outside active strategy rules; preserved for chart display.`;
+      }
+    }
+  }
+
   let filteredCandidates = candidateZones;
 
-  if (htfTrend === 'BULLISH' || htfAllowedDir === 'BUY') {
-    filteredCandidates = candidateZones.filter(z => z.direction === 'BUY');
-  } else if (htfTrend === 'BEARISH' || htfAllowedDir === 'SELL') {
-    filteredCandidates = candidateZones.filter(z => z.direction === 'SELL');
+  // For active execution candidates, keep HTF and strategy execution restrictions intact.
+  // When includeIneligible is true (multi-zone persistence/display), retain all valid zones.
+  if (!includeIneligible) {
+    if (htfTrend === 'BULLISH' || htfAllowedDir === 'BUY') {
+      filteredCandidates = filteredCandidates.filter(z => z.direction === 'BUY');
+    } else if (htfTrend === 'BEARISH' || htfAllowedDir === 'SELL') {
+      filteredCandidates = filteredCandidates.filter(z => z.direction === 'SELL');
+    }
+    filteredCandidates = filteredCandidates.filter(z => z.strategyEligible !== false);
   }
 
   if (filteredCandidates.length === 0) {
     return [];
   }
 
-  // Filter out any candidate zones that were previously rejected by quality control features
-  // (Prevents repeatedly dwelling on or re-marking the same rejected zone)
-  if (Array.isArray(rejectedZones) && rejectedZones.length > 0 && filteredCandidates.length > 0) {
+  // Filter out previously rejected candidate zones ONLY for active trade candidate selection.
+  // Never erase them from multi-zone display/persistence when includeIneligible is true.
+  if (!includeIneligible && Array.isArray(rejectedZones) && rejectedZones.length > 0 && filteredCandidates.length > 0) {
     const originalCount = filteredCandidates.length;
     filteredCandidates = filteredCandidates.filter(candidate => {
       const isRejected = rejectedZones.some(rz => {
-        // Overlap or near-identical price boundary check
-        const overlaps = Math.max(candidate.low, rz.low) <= Math.min(candidate.high, rz.high);
-        const nearIdentical =
-          Math.abs(candidate.low - rz.low) / (candidate.low || 1) < 0.0015 &&
-          Math.abs(candidate.high - rz.high) / (candidate.high || 1) < 0.0015;
-        const sameDirection = !rz.direction || rz.direction === candidate.direction;
-        return (overlaps || nearIdentical) && sameDirection;
+        if (rz.id && candidate.zoneKey && rz.id === candidate.zoneKey) return true;
+        if (rz.id && candidate.id && rz.id === candidate.id) return true;
+        if (rz.direction && rz.direction !== candidate.direction) return false;
+        return computeZoneIoU(candidate, rz) >= 0.70;
       });
       return !isRejected;
     });
@@ -1075,6 +1748,20 @@ export function identifyCandidateZones(
     }
   }
 
+  // Exclude fully mitigated, invalidated, and expired zones from active trade candidates
+  if (!includeIneligible) {
+    filteredCandidates = filteredCandidates.filter(z => {
+      if (isTerminalZoneStatus(z.status)) return false;
+      if (z.mitigationStatus === 'FULLY_MITIGATED' || z.mitigationStatus === 'INVALIDATED') return false;
+      if (z.isMitigated === true || z.isInvalidated === true) return false;
+      return true;
+    });
+  }
+
+  if (filteredCandidates.length === 0) {
+    return [];
+  }
+
   const getZoneTier = (type: ZoneType): number => {
     if (type === 'BULLISH_ORDER_BLOCK' || type === 'BEARISH_ORDER_BLOCK') return 3;
     if (type === 'BULLISH_FVG' || type === 'BEARISH_FVG') return 2;
@@ -1082,19 +1769,34 @@ export function identifyCandidateZones(
     return 0;
   };
 
-  const computeRankScore = (z: MarkedZone): number => {
-    const dist = Math.abs((z.direction === 'SELL' ? z.low : z.high) - activePrice);
-    const tappedBonus = z.status === 'ZONE_TAPPED' ? 25 : 0;
-    const proximityBonus = dist <= atr * 2.0 ? 15 : 0;
-    return z.strength + tappedBonus + proximityBonus;
+  const getFreshnessTier = (z: MarkedZone): number => {
+    if (
+      z.mitigationStatus === 'FRESH' ||
+      (z.isFresh === true && (z.tapCount || 0) === 0 && (z.mitigationPct || 0) === 0)
+    ) {
+      return 2; // Fresh & untouched always ranks highest
+    }
+    if (
+      z.mitigationStatus === 'TOUCHED_MINIMAL' ||
+      ((z.mitigationPct || 0) < 25 && z.status !== 'PARTIALLY_MITIGATED')
+    ) {
+      return 1; // Touched minimally
+    }
+    return 0; // Partially mitigated
   };
 
-  // Rank candidates BEFORE deduplication so higher-tier / tapped / higher-strength origin
-  // zones are never displaced by weaker adjacent bars via transitive range overlap.
+  const computeRankScore = (z: MarkedZone): number => {
+    const dist = Math.abs((z.direction === 'SELL' ? z.low : z.high) - activePrice);
+    const freshnessTier = getFreshnessTier(z);
+    const freshnessRankBonus = freshnessTier === 2 ? 20 : freshnessTier === 1 ? 0 : -10;
+    const proximityBonus = dist <= atr * 2.0 ? 15 : 0;
+    return z.strength + freshnessRankBonus + proximityBonus;
+  };
+
+  // Rank candidates BEFORE deduplication: fresh unmitigated zones strictly outrank tapped/partially mitigated ones.
   const rankedCandidates = [...filteredCandidates].sort((a, b) => {
-    const aTapped = a.status === 'ZONE_TAPPED' ? 1 : 0;
-    const bTapped = b.status === 'ZONE_TAPPED' ? 1 : 0;
-    if (bTapped !== aTapped) return bTapped - aTapped;
+    const freshDiff = getFreshnessTier(b) - getFreshnessTier(a);
+    if (freshDiff !== 0) return freshDiff;
 
     const tierDiff = getZoneTier(b.type) - getZoneTier(a.type);
     if (tierDiff !== 0) return tierDiff;
@@ -1109,31 +1811,35 @@ export function identifyCandidateZones(
     return (b.candleIndex ?? 0) - (a.candleIndex ?? 0);
   });
 
-  // Deduplicate overlapping candidate zones within the same direction.
+  // Deduplicate using deterministic zoneKey first, then strict compatible IoU >= 0.70.
+  // Distinct nearby M5 zones and opposite-direction zones are never collapsed together.
   const distinctCandidates: MarkedZone[] = [];
   for (const candidate of rankedCandidates) {
-    const overlappingIdx = distinctCandidates.findIndex(existing =>
-      existing.direction === candidate.direction &&
-      Math.max(existing.low, candidate.low) <= Math.min(existing.high, candidate.high)
-    );
+    const dupIdx = distinctCandidates.findIndex(existing => areZonesDuplicates(existing, candidate, 0.70));
 
-    if (overlappingIdx === -1) {
+    if (dupIdx === -1) {
       distinctCandidates.push(candidate);
     } else {
-      const existing = distinctCandidates[overlappingIdx];
+      const existing = distinctCandidates[dupIdx];
+      const existingFresh = getFreshnessTier(existing);
+      const candidateFresh = getFreshnessTier(candidate);
       const existingTier = getZoneTier(existing.type);
       const candidateTier = getZoneTier(candidate.type);
-      if (candidateTier > existingTier) {
-        distinctCandidates[overlappingIdx] = candidate;
+      if (candidateFresh > existingFresh || (candidateFresh === existingFresh && candidateTier > existingTier)) {
+        distinctCandidates[dupIdx] = candidate;
       }
     }
   }
 
-  // Final ranking across tiers & directions by tapped priority + strength + proximity
-  distinctCandidates.sort((a, b) => computeRankScore(b) - computeRankScore(a));
+  // Final ranking across tiers & directions preserving fresh-first priority
+  distinctCandidates.sort((a, b) => {
+    const freshDiff = getFreshnessTier(b) - getFreshnessTier(a);
+    if (freshDiff !== 0) return freshDiff;
+    return computeRankScore(b) - computeRankScore(a);
+  });
 
-  // Return top 10 distinct structural candidates for curation & display
-  return distinctCandidates.slice(0, 10).map(z => {
+  const maxResults = includeIneligible ? 24 : 10;
+  return distinctCandidates.slice(0, maxResults).map(z => {
     z.timeframe = marketStructure?.timeframe || z.timeframe || 'M5';
     z.htfTrend = htfTrend || 'SIDEWAYS';
     z.htfTimeframe = htfTimeframe;
@@ -1160,37 +1866,33 @@ export function identifySupplyAndDemandZones(
   compiledStrategy?: CompilerOutput | null,
   currentPrice?: number,
   rejectedZones?: RejectedZoneRecord[],
-  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
+  options?: { zoneBoundaryMode?: ZoneBoundaryMode; includeIneligible?: boolean; hasFormingCandle?: boolean }
 ): SupplyDemandDiscoveryResult {
+  // Trade-execution candidates ALWAYS remain strictly filtered (HTF, strategy, rejected, non-terminal).
   const candidates = identifyCandidateZones(
     candles,
     marketStructure,
     compiledStrategy,
     currentPrice,
     rejectedZones,
-    options
+    { ...options, includeIneligible: false }
   );
 
-  // Discover both directions independently from HTF directional filtering so chart markouts
-  // show both valid Supply AND valid Demand zones whenever structurally present.
-  const neutralStructure: MarketStructure = {
-    ...marketStructure,
-    htfTrend: 'SIDEWAYS',
-    htfAllowedDirection: 'BOTH'
-  };
-  const dualSideZones = identifyCandidateZones(
+  // Discover ALL valid zones (including counter-HTF and strategy-ineligible zones) so
+  // persistent multi-zone storage and chart display never lose legitimate structure.
+  const allDiscoveredZones = identifyCandidateZones(
     candles,
-    neutralStructure,
-    null, // Do not suppress valid Supply/Demand zones when strategy focuses on indicators/single POI
+    marketStructure,
+    compiledStrategy,
     currentPrice,
     undefined,
-    options
+    { ...options, includeIneligible: true }
   );
 
   const institutionalZones: MarkedZone[] = [];
   const srLevels: MarkedZone[] = [];
 
-  for (const z of dualSideZones) {
+  for (const z of allDiscoveredZones) {
     if (z.zoneCategory === 'SUPPORT_RESISTANCE' || z.type === 'SUPPORT' || z.type === 'RESISTANCE') {
       srLevels.push(z);
     } else if (z.zoneCategory !== 'LIQUIDITY' && z.type !== 'SWING_LOW_LIQUIDITY' && z.type !== 'SWING_HIGH_LIQUIDITY') {
@@ -1199,13 +1901,18 @@ export function identifySupplyAndDemandZones(
   }
 
   // Also include any S/R levels derived explicitly from marketStructure even if dualSideZones deduplicated them
+  const srTimeframe = normalizeZoneTimeframe(marketStructure?.timeframe) || 'M5';
+  const srPair = marketStructure?.pair || 'MARKET';
   const seenSrPrices = new Set(srLevels.map(s => `${s.type}:${((s.low + s.high) / 2).toFixed(5)}`));
   for (const sz of marketStructure?.supportZones || []) {
     const key = `SUPPORT:${((sz.priceMin + sz.priceMax) / 2).toFixed(5)}`;
     if (!seenSrPrices.has(key)) {
       seenSrPrices.add(key);
+      const srKeyId = `sr_${sz.priceMin.toFixed(5)}_${sz.priceMax.toFixed(5)}`;
       srLevels.push({
-        id: generateZoneId(marketStructure?.pair || 'MARKET', 'SUPPORT', 'BUY'),
+        id: generateZoneId(srPair, 'SUPPORT', 'BUY', srTimeframe, srKeyId),
+        zoneKey: buildDeterministicZoneKey(srPair, srTimeframe, 'BUY', 'SUPPORT', srKeyId),
+        symbol: srPair,
         type: 'SUPPORT',
         direction: 'BUY',
         high: Number(sz.priceMax.toFixed(5)),
@@ -1215,7 +1922,10 @@ export function identifySupplyAndDemandZones(
         createdAt: new Date().toISOString(),
         tapCount: 0,
         status: 'WAITING_FOR_TAP',
-        timeframe: marketStructure?.timeframe || 'M5',
+        mitigationStatus: 'FRESH',
+        mitigationPct: 0,
+        isFresh: true,
+        timeframe: srTimeframe,
         zoneCategory: 'SUPPORT_RESISTANCE',
         zoneSubType: 'SUPPORT_LEVEL',
         reasoning: `Horizontal Support Level [${sz.priceMin.toFixed(5)} - ${sz.priceMax.toFixed(5)}]`
@@ -1226,8 +1936,11 @@ export function identifySupplyAndDemandZones(
     const key = `RESISTANCE:${((rz.priceMin + rz.priceMax) / 2).toFixed(5)}`;
     if (!seenSrPrices.has(key)) {
       seenSrPrices.add(key);
+      const srKeyId = `sr_${rz.priceMin.toFixed(5)}_${rz.priceMax.toFixed(5)}`;
       srLevels.push({
-        id: generateZoneId(marketStructure?.pair || 'MARKET', 'RESISTANCE', 'SELL'),
+        id: generateZoneId(srPair, 'RESISTANCE', 'SELL', srTimeframe, srKeyId),
+        zoneKey: buildDeterministicZoneKey(srPair, srTimeframe, 'SELL', 'RESISTANCE', srKeyId),
+        symbol: srPair,
         type: 'RESISTANCE',
         direction: 'SELL',
         high: Number(rz.priceMax.toFixed(5)),
@@ -1237,7 +1950,10 @@ export function identifySupplyAndDemandZones(
         createdAt: new Date().toISOString(),
         tapCount: 0,
         status: 'WAITING_FOR_TAP',
-        timeframe: marketStructure?.timeframe || 'M5',
+        mitigationStatus: 'FRESH',
+        mitigationPct: 0,
+        isFresh: true,
+        timeframe: srTimeframe,
         zoneCategory: 'SUPPORT_RESISTANCE',
         zoneSubType: 'RESISTANCE_LEVEL',
         reasoning: `Horizontal Resistance Level [${rz.priceMin.toFixed(5)} - ${rz.priceMax.toFixed(5)}]`
@@ -1252,17 +1968,13 @@ export function identifySupplyAndDemandZones(
     .filter(z => z.direction === 'BUY')
     .sort((a, b) => b.strength - a.strength);
 
-  // Merge primary actionable candidate + remaining institutional Supply & Demand zones without duplicates
+  // Merge primary actionable candidate + ALL discovered institutional Supply & Demand zones
+  // using strict deterministic zoneKey + IoU dedup (never broad percentage collapsing).
   const primaryZone = candidates[0] || null;
   const allZones: MarkedZone[] = [];
   const pushUniqueZone = (z: MarkedZone) => {
     if (z.zoneCategory === 'SUPPORT_RESISTANCE' || z.type === 'SUPPORT' || z.type === 'RESISTANCE') return;
-    const dup = allZones.some(
-      existing =>
-        existing.direction === z.direction &&
-        Math.abs(existing.low - z.low) / Math.max(0.00001, z.low) < 0.0004 &&
-        Math.abs(existing.high - z.high) / Math.max(0.00001, z.high) < 0.0004
-    );
+    const dup = allZones.some(existing => areZonesDuplicates(existing, z, 0.70));
     if (!dup) allZones.push(z);
   };
 
@@ -1274,8 +1986,8 @@ export function identifySupplyAndDemandZones(
     candidates,
     supplyZones,
     demandZones,
-    allZones: allZones.slice(0, 12),
-    srLevels: srLevels.slice(0, 6)
+    allZones: allZones.slice(0, 24),
+    srLevels: srLevels.slice(0, 8)
   };
 }
 
@@ -1330,7 +2042,7 @@ export function identifyMarkedZone(
   compiledStrategy?: CompilerOutput | null,
   currentPrice?: number,
   rejectedZones?: RejectedZoneRecord[],
-  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
+  options?: { zoneBoundaryMode?: ZoneBoundaryMode; hasFormingCandle?: boolean }
 ): MarkedZone | null {
   const candidates = identifyCandidateZones(candles, marketStructure, compiledStrategy, currentPrice, rejectedZones, options);
   return candidates[0] || null;
@@ -1532,345 +2244,533 @@ export function detectLargeDisplacementAway(
   candles?: Candle[],
   latestCandle?: Candle,
   effectiveAtr: number = 0.0005,
-  currentPrice?: number
+  _currentPrice?: number,
+  options?: { maxDepartureAtrMultiplier?: number; maxDepartureMinPips?: number; pair?: string }
 ): { hasDisplaced: boolean; reason?: string; origin?: DisplacementOrigin } {
-  // Displacement away in trade direction is the normal initial structural move that leaves the zone fresh.
-  // It must NOT automatically expire or invalidate the marked zone.
+  if (!zone) return { hasDisplaced: false };
+
+  const atr = effectiveAtr > 0 ? effectiveAtr : 0.0005;
+  const maxAtrMult = options?.maxDepartureAtrMultiplier ?? ZONE_LIFECYCLE_DEFAULTS.maxDepartureAtrMultiplier;
+  const maxMinPips = options?.maxDepartureMinPips ?? ZONE_LIFECYCLE_DEFAULTS.maxDepartureMinPips;
+  const pipSize = resolveZonePipSize(options?.pair || zone.symbol || zone.id || '', zone.high);
+  const departureLimit = Math.max(atr * maxAtrMult, pipSize * maxMinPips);
+
+  const originIso = normalizeCandleTimestamp(
+    zone.displacementCandleTime || zone.originCandleTime || zone.createdCandleTime || zone.originCandle
+  );
+  const originMs = originIso ? new Date(originIso).getTime() : NaN;
+
+  const closedSeries = [...(candles || [])];
+  if (latestCandle) {
+    const latestIso = normalizeCandleTimestamp(latestCandle.timestamp);
+    const alreadyIncluded =
+      latestIso && closedSeries.some(c => normalizeCandleTimestamp(c.timestamp) === latestIso);
+    if (!alreadyIncluded) {
+      closedSeries.push(latestCandle);
+    }
+  }
+
+  const sortedClosed = closedSeries
+    .filter(c => c && Number.isFinite(Number(c.close)) && Number.isFinite(Number(c.high)) && Number.isFinite(Number(c.low)))
+    .sort((a, b) => getTimestampMs(a.timestamp) - getTimestampMs(b.timestamp));
+
+  // Only inspect closed candles strictly after zone origin/displacement
+  for (let i = sortedClosed.length - 1; i >= 0; i--) {
+    const c = sortedClosed[i];
+    const cMs = getTimestampMs(c.timestamp);
+    if (!Number.isNaN(originMs) && !Number.isNaN(cMs) && cMs <= originMs) {
+      continue;
+    }
+
+    const cOpen = Number(c.open);
+    const cHigh = Number(c.high);
+    const cLow = Number(c.low);
+    const cClose = Number(c.close);
+    const range = Math.max(0.000001, cHigh - cLow);
+    const body = Math.abs(cClose - cOpen);
+    const bodyRatio = body / range;
+
+    const isLargeCandle = range >= atr * 1.6 && bodyRatio >= 0.55;
+    if (!isLargeCandle) continue;
+
+    if (zone.direction === 'BUY') {
+      const isBullish = cClose > cOpen;
+      const departure = cClose - zone.high;
+      if (isBullish && departure >= departureLimit) {
+        const cIso = normalizeCandleTimestamp(c.timestamp) || String(c.timestamp);
+        const departurePips = departure / pipSize;
+        const reason = `Large bullish displacement candle (${(range / atr).toFixed(2)}x ATR, ${(bodyRatio * 100).toFixed(0)}% body) departed ${departurePips.toFixed(1)} pips above BUY zone [${zone.low} - ${zone.high}].`;
+        return {
+          hasDisplaced: true,
+          reason,
+          origin: {
+            timestamp: cIso,
+            direction: 'BULLISH',
+            high: cHigh,
+            low: cLow,
+            atr,
+            magnitude: Number(range.toFixed(5)),
+            bodyRatio: Number(bodyRatio.toFixed(3)),
+            priorZoneId: zone.id,
+            invalidationReason: reason
+          }
+        };
+      }
+    } else if (zone.direction === 'SELL') {
+      const isBearish = cClose < cOpen;
+      const departure = zone.low - cClose;
+      if (isBearish && departure >= departureLimit) {
+        const cIso = normalizeCandleTimestamp(c.timestamp) || String(c.timestamp);
+        const departurePips = departure / pipSize;
+        const reason = `Large bearish displacement candle (${(range / atr).toFixed(2)}x ATR, ${(bodyRatio * 100).toFixed(0)}% body) departed ${departurePips.toFixed(1)} pips below SELL zone [${zone.low} - ${zone.high}].`;
+        return {
+          hasDisplaced: true,
+          reason,
+          origin: {
+            timestamp: cIso,
+            direction: 'BEARISH',
+            high: cHigh,
+            low: cLow,
+            atr,
+            magnitude: Number(range.toFixed(5)),
+            bodyRatio: Number(bodyRatio.toFixed(3)),
+            priorZoneId: zone.id,
+            invalidationReason: reason
+          }
+        };
+      }
+    }
+  }
+
   return { hasDisplaced: false };
 }
 
 /**
- * Evaluates the current state of an existing marked zone:
- * 1. Checks for structural invalidation (e.g. candle close through zone & invalidation level)
- * 2. Checks for price tap/entry and rejection
- * 3. Requires Large Candle Displacement before ruling price is not coming to marked zone
- * 4. Sticking to the entry position: NEVER leaves marked zone unless invalidation breached or large displacement detected
+ * Evaluates the lifecycle state of a marked zone strictly using chronologically ordered
+ * FULLY CLOSED candles (never allowing live currentPrice or forming candles to trigger
+ * taps, mitigation, or invalidation).
  */
 export function evaluateZoneState(
   zone: MarkedZone,
-  latestCandle: Candle,
-  currentPrice: number,
+  latestClosedCandle: Candle,
+  _currentPrice: number,
   atr?: number,
   candles?: Candle[],
-  marketStructure?: MarketStructure
+  marketStructure?: MarketStructure,
+  options?: ZoneEvaluationOptions
 ): ZoneEvaluationResult {
   const updatedZone: MarkedZone = { ...zone };
-  const effectiveAtr = atr || 0.0005;
+  const effectiveAtr = atr && atr > 0 ? atr : 0.0005;
+  const pair = options?.pair || marketStructure?.pair || zone.symbol || zone.id || '';
+  const timeframe = normalizeZoneTimeframe(options?.timeframe || marketStructure?.timeframe || zone.timeframe) || 'M5';
+  const pipSize = resolveZonePipSize(pair, zone.high);
+  const maxDepartureAtrMult = options?.maxDepartureAtrMultiplier ?? ZONE_LIFECYCLE_DEFAULTS.maxDepartureAtrMultiplier;
+  const maxDepartureMinPips = options?.maxDepartureMinPips ?? ZONE_LIFECYCLE_DEFAULTS.maxDepartureMinPips;
+  const maxDepartureTolerance = Math.max(effectiveAtr * maxDepartureAtrMult, pipSize * maxDepartureMinPips);
+  const maxWaitingBarsAfterTap = options?.maxWaitingBarsAfterTap ?? getMaxWaitingBarsAfterTap(timeframe);
+
+  // Normalize canonical deterministic identity fields when missing on legacy records
+  const originIso = normalizeCandleTimestamp(zone.originCandleTime || zone.createdCandleTime || zone.originCandle);
+  if (originIso) {
+    updatedZone.originCandleTime = originIso;
+    updatedZone.createdCandleTime = updatedZone.createdCandleTime ? (normalizeCandleTimestamp(updatedZone.createdCandleTime) || originIso) : originIso;
+    updatedZone.originCandle = originIso;
+  }
+  if (!updatedZone.zoneKey && originIso) {
+    updatedZone.zoneKey = buildDeterministicZoneKey(pair, timeframe, zone.direction, zone.type, originIso);
+  }
+  updatedZone.timeframe = timeframe;
+  if (pair && !updatedZone.symbol) updatedZone.symbol = pair;
 
   // =========================================================================
-  // 0. HIGHER TIMEFRAME TREND VALIDITY CHECK
-  // Do NOT invalidate zones simply because price is pulling back to retrace/tap the zone.
-  // Only invalidate if structural trend has definitively shifted with an opposing CHOCH.
+  // 0. TERMINAL STATE IMMUTABILITY GUARD
+  // Once invalidated, expired, or fully mitigated, a zone can NEVER revert to FRESH/active.
   // =========================================================================
-  const hasOpposingChoch = (zone.direction === 'BUY' && marketStructure?.CHOCH?.some(c => c.type === 'BEARISH_CHOCH')) ||
-                           (zone.direction === 'SELL' && marketStructure?.CHOCH?.some(c => c.type === 'BULLISH_CHOCH'));
-
-  if (hasOpposingChoch && zone.status === 'WAITING_FOR_TAP') {
-    updatedZone.status = 'INVALIDATED';
+  if (isTerminalZoneStatus(zone.status) || zone.mitigationStatus === 'FULLY_MITIGATED' || zone.mitigationStatus === 'INVALIDATED') {
+    const terminalStatus: ZoneStatus =
+      zone.mitigationStatus === 'INVALIDATED' || zone.status === 'INVALIDATED'
+        ? 'INVALIDATED'
+        : zone.mitigationStatus === 'FULLY_MITIGATED' || zone.status === 'FULLY_MITIGATED' || zone.status === 'MITIGATED'
+        ? 'FULLY_MITIGATED'
+        : zone.status;
+    updatedZone.status = terminalStatus;
+    updatedZone.isFresh = false;
+    updatedZone.isMitigated = terminalStatus === 'FULLY_MITIGATED';
+    updatedZone.isInvalidated = true;
     return {
-      status: 'INVALIDATED',
+      status: terminalStatus,
       isTapped: false,
       isInvalidated: true,
-      reason: `Zone invalidated: Structural CHOCH detected contrary to ${zone.direction} marked zone.`,
+      isRejected: false,
+      reason: `Zone remains in terminal state ${terminalStatus}.`,
       updatedZone
     };
   }
 
   // =========================================================================
-  // 1. STRUCTURAL INVALIDATION & DEPARTURE EXPIRATION CHECK
+  // 1. BUILD CHRONOLOGICAL CLOSED-CANDLE SERIES (NO LIVE currentPrice LEAK)
   // =========================================================================
-  const activePrice = (currentPrice !== undefined && currentPrice !== null && !isNaN(currentPrice))
-    ? currentPrice
-    : latestCandle.close;
+  let rawClosed = Array.isArray(candles) && candles.length > 0 ? [...candles] : [];
+  if (options?.hasFormingCandle && rawClosed.length >= 2) {
+    rawClosed = rawClosed.slice(0, -1);
+  }
 
-  // Check if previously CONFIRMED zone has already departed far beyond entry window
-  if (zone.status === 'CONFIRMED') {
-    const zPair = (marketStructure?.pair || zone.id || '').toUpperCase();
-    const isIdxOrBigCrypto = zPair.includes('NAS') || zPair.includes('US30') || zPair.includes('SPX') || zPair.includes('GER') || zPair.includes('UK100') || zone.high >= 1000;
-    const pipSize = isIdxOrBigCrypto ? 1.0 : (zone.high > 10 ? 0.01 : 0.0001);
-    const departure = zone.direction === 'SELL' ? (zone.low - activePrice) : (activePrice - zone.high);
-    const departurePips = departure / pipSize;
-    const maxDepartureTolerance = Math.max(effectiveAtr * 3.0, pipSize * 30);
-    if (departure > maxDepartureTolerance) {
-      updatedZone.status = 'EXPIRED';
+  rawClosed = rawClosed
+    .filter(c => c && Number.isFinite(Number(c.open)) && Number.isFinite(Number(c.high)) && Number.isFinite(Number(c.low)) && Number.isFinite(Number(c.close)))
+    .sort((a, b) => getTimestampMs(a.timestamp) - getTimestampMs(b.timestamp));
+
+  // If latestClosedCandle is provided and not already the tail of rawClosed, append it ONLY if not older
+  if (latestClosedCandle && Number.isFinite(Number(latestClosedCandle.close))) {
+    const lIso = normalizeCandleTimestamp(latestClosedCandle.timestamp);
+    const lMs = lIso ? new Date(lIso).getTime() : NaN;
+    if (rawClosed.length === 0) {
+      rawClosed.push(latestClosedCandle);
+    } else {
+      const tailMs = getTimestampMs(rawClosed[rawClosed.length - 1].timestamp);
+      const alreadyPresent = lIso && rawClosed.some(c => normalizeCandleTimestamp(c.timestamp) === lIso);
+      if (!alreadyPresent && (Number.isNaN(lMs) || Number.isNaN(tailMs) || lMs > tailMs)) {
+        rawClosed.push(latestClosedCandle);
+      }
+    }
+  }
+
+  const effectiveLatestClosed = rawClosed[rawClosed.length - 1] || latestClosedCandle;
+  const lastClosedClose = Number(effectiveLatestClosed.close);
+  const lastClosedIso = normalizeCandleTimestamp(effectiveLatestClosed.timestamp);
+
+  // =========================================================================
+  // 2. COMPUTE GENUINE PER-TYPE MITIGATION METRICS (HISTORICAL OHLC ONLY)
+  // =========================================================================
+  const mitigation = computeZoneMitigation(updatedZone, rawClosed);
+
+  updatedZone.mitigationStatus = mitigation.mitigationStatus;
+  updatedZone.mitigationPct = mitigation.mitigationPct;
+  updatedZone.maxWickPenetrationPct = mitigation.maxWickPenetrationPct;
+  updatedZone.maxBodyPenetrationPct = mitigation.maxBodyPenetrationPct;
+  if (mitigation.filledPercentage !== undefined) {
+    updatedZone.filledPercentage = mitigation.filledPercentage;
+  }
+  updatedZone.closedBeyondMidpoint = mitigation.closedBeyondMidpoint;
+  updatedZone.closedBeyondInvalidation = mitigation.closedBeyondInvalidation;
+  updatedZone.tapCount = mitigation.tapCount;
+  updatedZone.firstTapTime = mitigation.firstTapTime;
+  updatedZone.lastTapTime = mitigation.lastTapTime;
+  updatedZone.tappedAt = mitigation.firstTapTime; // Always actual candle timestamp, never scan time
+  updatedZone.barsSinceTap = mitigation.barsSinceTap;
+  updatedZone.barsSinceOrigin = mitigation.barsSinceOrigin;
+  updatedZone.isFresh = mitigation.mitigationStatus === 'FRESH' && mitigation.tapCount === 0;
+  updatedZone.isMitigated = mitigation.isMitigated;
+  updatedZone.isInvalidated = mitigation.isInvalidated;
+
+  // =========================================================================
+  // 3. STRUCTURAL INVALIDATION CHECK (CLOSED CANDLE OHLC & OPPOSING CHOCH)
+  // =========================================================================
+  const hasOpposingChoch =
+    (zone.direction === 'BUY' && Boolean(marketStructure?.CHOCH?.some(c => c.type === 'BEARISH_CHOCH'))) ||
+    (zone.direction === 'SELL' && Boolean(marketStructure?.CHOCH?.some(c => c.type === 'BULLISH_CHOCH')));
+
+  if (hasOpposingChoch && (zone.status === 'WAITING_FOR_TAP' || zone.status === 'ZONE_TAPPED' || zone.status === 'AWAITING_REJECTION' || zone.status === 'PARTIALLY_MITIGATED')) {
+    updatedZone.status = 'INVALIDATED';
+    updatedZone.mitigationStatus = 'INVALIDATED';
+    updatedZone.isFresh = false;
+    updatedZone.isInvalidated = true;
+    updatedZone.invalidatedAt = lastClosedIso;
+    updatedZone.invalidationReason = `Structural CHOCH detected contrary to ${zone.direction} marked zone.`;
+    return {
+      status: 'INVALIDATED',
+      isTapped: false,
+      isInvalidated: true,
+      isRejected: false,
+      reason: `Zone invalidated: ${updatedZone.invalidationReason}`,
+      updatedZone
+    };
+  }
+
+  const invLevel =
+    zone.invalidationLevel !== undefined && zone.invalidationLevel !== null && Number.isFinite(Number(zone.invalidationLevel))
+      ? Number(zone.invalidationLevel)
+      : zone.direction === 'BUY'
+      ? zone.low - (zone.high - zone.low) * 0.5
+      : zone.high + (zone.high - zone.low) * 0.5;
+
+  if (mitigation.closedBeyondInvalidation) {
+    updatedZone.status = 'INVALIDATED';
+    updatedZone.mitigationStatus = 'INVALIDATED';
+    updatedZone.isFresh = false;
+    updatedZone.isInvalidated = true;
+    updatedZone.invalidatedAt = mitigation.invalidationTime || lastClosedIso;
+    updatedZone.invalidationReason =
+      zone.direction === 'BUY'
+        ? `Closed candle (${(mitigation.invalidationPrice ?? lastClosedClose).toFixed(5)}) broke below BUY invalidation level (${invLevel.toFixed(5)}).`
+        : `Closed candle (${(mitigation.invalidationPrice ?? lastClosedClose).toFixed(5)}) broke above SELL invalidation level (${invLevel.toFixed(5)}).`;
+    return {
+      status: 'INVALIDATED',
+      isTapped: false,
+      isInvalidated: true,
+      isRejected: false,
+      reason: `Zone invalidated: ${updatedZone.invalidationReason}`,
+      updatedZone
+    };
+  }
+
+  // =========================================================================
+  // 4. FULL MITIGATION CHECK (PERMANENTLY BLOCKS FRESH ELIGIBILITY)
+  // =========================================================================
+  if (mitigation.mitigationStatus === 'FULLY_MITIGATED') {
+    updatedZone.status = 'FULLY_MITIGATED';
+    updatedZone.isFresh = false;
+    updatedZone.isMitigated = true;
+    updatedZone.isInvalidated = true;
+    updatedZone.invalidationReason = `Zone fully mitigated (${mitigation.mitigationPct}% penetration, body ${mitigation.maxBodyPenetrationPct}%, wick ${mitigation.maxWickPenetrationPct}%, ${mitigation.tapCount} tap(s)).`;
+    return {
+      status: 'FULLY_MITIGATED',
+      isTapped: false,
+      isInvalidated: true,
+      isRejected: false,
+      reason: updatedZone.invalidationReason,
+      updatedZone
+    };
+  }
+
+  // =========================================================================
+  // 5. DEPARTURE EXPIRY CHECK (APPLIES TO ALL ACTIVE / TAPPED / AWAITING / CONFIRMED STATES)
+  // =========================================================================
+  const departure = zone.direction === 'SELL' ? zone.low - lastClosedClose : lastClosedClose - zone.high;
+  const departurePips = departure / pipSize;
+  if (departure > maxDepartureTolerance) {
+    updatedZone.status = 'EXPIRED';
+    updatedZone.isFresh = false;
+    updatedZone.isInvalidated = true;
+    updatedZone.expiredAt = lastClosedIso;
+    updatedZone.expirationReason = `Closed price (${lastClosedClose.toFixed(5)}) departed ${departurePips.toFixed(1)} pips past ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] (limit: ${(maxDepartureTolerance / pipSize).toFixed(1)} pips / ${maxDepartureAtrMult}x ATR).`;
+    return {
+      status: 'EXPIRED',
+      isTapped: false,
+      isInvalidated: true,
+      isRejected: false,
+      reason: `Zone expired: ${updatedZone.expirationReason}`,
+      updatedZone
+    };
+  }
+
+  // =========================================================================
+  // 6. TAPPED / PARTIALLY MITIGATED / AWAITING REJECTION EVALUATION
+  // =========================================================================
+  const wasPreviouslyTapped =
+    zone.status === 'ZONE_TAPPED' ||
+    zone.status === 'AWAITING_REJECTION' ||
+    zone.status === 'PARTIALLY_MITIGATED' ||
+    zone.status === 'CONFIRMED' ||
+    (zone.tapCount !== undefined && zone.tapCount > 0) ||
+    Boolean(zone.firstTapTime || zone.tappedAt);
+
+  if (mitigation.tapCount > 0 || wasPreviouslyTapped) {
+    // Isolate closed candles strictly after zone origin/displacement for tap/retest analysis
+    const refOriginMs = getTimestampMs(
+      zone.displacementCandleTime || zone.originCandleTime || zone.createdCandleTime || zone.originCandle
+    );
+    const closedPostOrigin = rawClosed.filter(c => {
+      const cMs = getTimestampMs(c.timestamp);
+      return Number.isNaN(refOriginMs) || Number.isNaN(cMs) || cMs > refOriginMs;
+    });
+
+    const firstTapMs = getTimestampMs(mitigation.firstTapTime);
+    const postTapCandles = !Number.isNaN(firstTapMs)
+      ? closedPostOrigin.filter(c => {
+          const cMs = getTimestampMs(c.timestamp);
+          return !Number.isNaN(cMs) && cMs > firstTapMs;
+        })
+      : mitigation.firstTapIndex >= 0
+      ? closedPostOrigin.slice(mitigation.firstTapIndex + 1)
+      : [];
+
+    const prevClosed = rawClosed.length >= 2 ? rawClosed[rawClosed.length - 2] : undefined;
+
+    // 6a. Check clean close-through breakdown after tap (no rejection wick)
+    const brokeThrough = postTapCandles.some(c => {
+      const cRange = Math.max(Number(c.high) - Number(c.low), 0.00001);
+      if (zone.direction === 'BUY') {
+        const lowerWickRatio = (Math.min(Number(c.open), Number(c.close)) - Number(c.low)) / cRange;
+        return Number(c.close) < zone.low && Number(c.close) < Number(c.open) && lowerWickRatio < 0.2;
+      } else {
+        const upperWickRatio = (Number(c.high) - Math.max(Number(c.open), Number(c.close))) / cRange;
+        return Number(c.close) > zone.high && Number(c.close) > Number(c.open) && upperWickRatio < 0.2;
+      }
+    });
+
+    if (brokeThrough) {
+      updatedZone.status = 'INVALIDATED';
+      updatedZone.mitigationStatus = 'INVALIDATED';
+      updatedZone.isFresh = false;
+      updatedZone.isInvalidated = true;
+      updatedZone.invalidatedAt = lastClosedIso;
+      updatedZone.invalidationReason = `After tapping, a closed candle sliced through ${zone.direction} zone [${zone.low} - ${zone.high}] without rejection wick.`;
       return {
-        status: 'EXPIRED',
-        isTapped: true,
+        status: 'INVALIDATED',
+        isTapped: false,
         isInvalidated: true,
         isRejected: false,
-        reason: `Zone expired: Confirmed ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] has moved ${departurePips.toFixed(1)} pips past zone. Retest entry window has passed.`,
+        reason: `Zone invalidated: ${updatedZone.invalidationReason}`,
         updatedZone
       };
     }
-  }
 
-  const invLevel = (zone.invalidationLevel !== undefined && zone.invalidationLevel !== null && !isNaN(zone.invalidationLevel))
-    ? zone.invalidationLevel
-    : (zone.direction === 'BUY' ? zone.low - (zone.high - zone.low) * 0.5 : zone.high + (zone.high - zone.low) * 0.5);
+    // 6b. Check tap-waiting age expiry BEFORE returning any awaiting-rejection state
+    const waitExpired = mitigation.barsSinceTap >= maxWaitingBarsAfterTap;
+    const isLatestClosedTheFirstTap =
+      mitigation.firstTapTime !== null && lastClosedIso !== null && mitigation.firstTapTime === lastClosedIso;
 
-  if (zone.direction === 'BUY') {
-    // For a BUY (Demand) zone: candle close or live price below invalidation level
-    if (
-      latestCandle.close < invLevel || 
-      activePrice < invLevel
-    ) {
-      updatedZone.status = 'INVALIDATED';
-      return {
-        status: 'INVALIDATED',
-        isTapped: false,
-        isInvalidated: true,
-        reason: `Zone invalidated: Price (${activePrice.toFixed(5)}) or Candle Close (${latestCandle.close.toFixed(5)}) broke below BUY invalidation level (${invLevel.toFixed(5)}).`,
-        updatedZone
-      };
-    }
-  } else if (zone.direction === 'SELL') {
-    // For a SELL (Supply) zone: candle close or live price above invalidation level
-    if (
-      latestCandle.close > invLevel || 
-      activePrice > invLevel
-    ) {
-      updatedZone.status = 'INVALIDATED';
-      return {
-        status: 'INVALIDATED',
-        isTapped: false,
-        isInvalidated: true,
-        reason: `Zone invalidated: Price (${activePrice.toFixed(5)}) or Candle Close (${latestCandle.close.toFixed(5)}) broke above SELL invalidation level (${invLevel.toFixed(5)}).`,
-        updatedZone
-      };
-    }
-  }
+    // Evaluate rejection strictly on closed candle OHLC
+    const rejection = evaluateZoneRejection(zone, effectiveLatestClosed, lastClosedClose, prevClosed);
 
-  // =========================================================================
-  // 2. TAP, RETEST, AND CONTINUATION EVALUATION
-  // =========================================================================
-  const prevCandle = candles && candles.length >= 2 ? candles[candles.length - 2] : undefined;
-  const candleList = (candles && candles.length > 0) ? candles : (latestCandle ? [latestCandle] : []);
-
-  // Identify the earliest post-origin candle that tapped into the marked zone
-  let tapCandleIndex = -1;
-  let tapCandle: Candle | undefined = undefined;
-
-  const originTime = zone.displacementCandleTime || zone.createdCandleTime;
-  const originTimestamp = originTime ? new Date(originTime).getTime() : 0;
-
-  if (candleList.length > 0) {
-    for (let cIdx = 0; cIdx < candleList.length; cIdx++) {
-      const c = candleList[cIdx];
-      if (originTimestamp > 0 && c.timestamp) {
-        const cTime = new Date(c.timestamp).getTime();
-        if (!isNaN(cTime) && cTime <= originTimestamp) {
-          continue; // Do not check candles at or before zone creation
-        }
-      }
-      if (isPriceInOrTappingZone(zone, c, currentPrice)) {
-        tapCandleIndex = cIdx;
-        tapCandle = c;
-        break; // First candle that tapped the zone
-      }
-    }
-  }
-
-  // Also check if live currentPrice is currently inside/tapping the zone
-  const liveTapping = isPriceInOrTappingZone(zone, latestCandle, currentPrice);
-  if (tapCandleIndex === -1 && liveTapping) {
-    tapCandleIndex = candleList.length - 1;
-    tapCandle = latestCandle;
-  }
-
-  // If no post-origin candle or live price tapped the zone, verify if markedZone had a prior tap recorded
-  const wasPreviouslyTapped = (zone.status === 'ZONE_TAPPED' || zone.status === 'CONFIRMED' || (zone.tapCount !== undefined && zone.tapCount > 0) || !!zone.tappedAt);
-
-  if (tapCandleIndex !== -1 || wasPreviouslyTapped) {
-    const tapTimestamp = tapCandle?.timestamp ? String(tapCandle.timestamp) : new Date().toISOString();
-    updatedZone.tappedAt = zone.tappedAt || tapTimestamp;
-    updatedZone.tapCount = Math.max(zone.tapCount || 1, 1);
-
-    // If tap happened on the very latest candle, next candle has not closed yet: stay in ZONE_TAPPED
-    const isLatestCandleTheTap = tapCandleIndex === (candleList.length - 1);
-
-    if (isLatestCandleTheTap && tapCandleIndex !== -1) {
-      // Only confirm immediately on the tap candle if a structural WICK or candle BOUNCE rejection occurred (not weak unclosed DEPARTURE flickers)
-      const rejection = evaluateZoneRejection(zone, latestCandle, currentPrice, prevCandle);
+    if (isLatestClosedTheFirstTap) {
       if (rejection.isRejected && (rejection.rejectionType === 'WICK' || rejection.rejectionType === 'BOUNCE')) {
         updatedZone.status = 'CONFIRMED';
+        updatedZone.isFresh = false;
         return {
           status: 'CONFIRMED',
           isTapped: true,
           isInvalidated: false,
           isRejected: true,
           rejectionReason: rejection.rejectionReason,
-          reason: `Zone valid: Price (${currentPrice.toFixed(5)}) confirmed immediate rejection bounce off marked zone [${zone.low} - ${zone.high}]. ${rejection.rejectionReason}`,
+          reason: `Zone valid: Closed candle (${lastClosedClose.toFixed(5)}) confirmed immediate rejection bounce off marked zone [${zone.low} - ${zone.high}]. ${rejection.rejectionReason}`,
           updatedZone
         };
       }
 
-      updatedZone.status = 'ZONE_TAPPED';
+      updatedZone.status =
+        mitigation.mitigationStatus === 'PARTIALLY_MITIGATED' ? 'PARTIALLY_MITIGATED' : 'ZONE_TAPPED';
+      updatedZone.isFresh = false;
       return {
-        status: 'ZONE_TAPPED',
+        status: updatedZone.status,
         isTapped: true,
         isInvalidated: false,
         isRejected: false,
-        reason: `Zone tapped: Candle at ${tapCandle?.timestamp || 'current time'} entered marked zone [${zone.low} - ${zone.high}]. Awaiting next candle to evaluate retest vs continuation.`,
+        reason: `Zone tapped at ${mitigation.firstTapTime || 'closed candle'} (${mitigation.mitigationStatus}, ${mitigation.mitigationPct}% penetration). Awaiting next closed candle for rejection confirmation.`,
         updatedZone
       };
     }
 
-    // =========================================================================
-    // EVALUATE CANDLE(S) AFTER TAP: RETEST (VALID) VS KEPT GOING (INVALID)
-    // =========================================================================
-    // Candles formed AFTER the tap candle exist (from tapCandleIndex + 1 onwards)
-    const postTapCandles = candles && tapCandleIndex >= 0 
-      ? candles.slice(tapCandleIndex + 1)
-      : (candles && candles.length >= 2 ? [candles[candles.length - 1]] : []);
-
-    const nextCandle = postTapCandles.length > 0 ? postTapCandles[0] : latestCandle;
-
-    // 1. CHECK IF PRICE "KEPT GOING" (MARK INVALID)
-    // For BUY: If candle sliced through zone floor or invalidation level without holding retest
-    if (zone.direction === 'BUY') {
-      const brokeThrough = postTapCandles.some(c => {
-        const cRange = Math.max(c.high - c.low, 0.00001);
-        const lowerWickRatio = (Math.min(c.open, c.close) - c.low) / cRange;
-        // Kept going if closed below invalidation level OR closed below zone.low with a bearish candle and no lower rejection wick
-        return (c.close < zone.invalidationLevel || currentPrice < zone.invalidationLevel) ||
-               (c.close < zone.low && c.close < c.open && lowerWickRatio < 0.20);
-      });
-
-      if (brokeThrough) {
-        updatedZone.status = 'INVALIDATED';
-        return {
-          status: 'INVALIDATED',
-          isTapped: true,
-          isInvalidated: true,
-          isRejected: false,
-          reason: `Zone invalidated: After tapping, price kept going downward through marked zone [${zone.low} - ${zone.high}] (Current: ${currentPrice.toFixed(5)}, Invalidation: ${zone.invalidationLevel.toFixed(5)}) instead of holding retest.`,
-          updatedZone
-        };
-      }
-    } else if (zone.direction === 'SELL') {
-      // For SELL: If candle sliced through zone ceiling or invalidation level without holding retest
-      const brokeThrough = postTapCandles.some(c => {
-        const cRange = Math.max(c.high - c.low, 0.00001);
-        const upperWickRatio = (c.high - Math.max(c.open, c.close)) / cRange;
-        // Kept going if closed above invalidation level OR closed above zone.high with a bullish candle and no upper rejection wick
-        return (c.close > zone.invalidationLevel || currentPrice > zone.invalidationLevel) ||
-               (c.close > zone.high && c.close > c.open && upperWickRatio < 0.20);
-      });
-
-      if (brokeThrough) {
-        updatedZone.status = 'INVALIDATED';
-        return {
-          status: 'INVALIDATED',
-          isTapped: true,
-          isInvalidated: true,
-          isRejected: false,
-          reason: `Zone invalidated: After tapping, price kept going upward through marked zone [${zone.low} - ${zone.high}] (Current: ${currentPrice.toFixed(5)}, Invalidation: ${zone.invalidationLevel.toFixed(5)}) instead of holding retest.`,
-          updatedZone
-        };
-      }
-    }
-
-    // 2. CHECK IF PRICE "MADE A RETEST" (MARK VALID / CONFIRMED)
-    // Evaluate if any post-tap candle (or current price) respected the zone and bounced
-    const rejection = evaluateZoneRejection(zone, latestCandle, currentPrice, prevCandle);
-
-    let madeRetest = rejection.isRejected;
-    if (!madeRetest && postTapCandles.length > 0) {
-      for (const c of postTapCandles) {
-        const cRange = Math.max(c.high - c.low, 0.00001);
-        if (zone.direction === 'BUY') {
-          const lowerWickRatio = (Math.min(c.open, c.close) - c.low) / cRange;
-          // Retest held if price touched zone and closed bullish or showed lower wick rejection
-          if (c.low <= zone.high && c.close >= zone.low && (c.close > c.open || lowerWickRatio >= 0.20)) {
-            madeRetest = true;
-            break;
-          }
-        } else if (zone.direction === 'SELL') {
-          const upperWickRatio = (c.high - Math.max(c.open, c.close)) / cRange;
-          // Retest held if price touched zone and closed bearish or showed upper wick rejection
-          if (c.high >= zone.low && c.close <= zone.high && (c.close < c.open || upperWickRatio >= 0.20)) {
-            madeRetest = true;
-            break;
-          }
+    // Check confirmation on the latest closed post-tap candle(s)
+    let madeRetest = rejection.isRejected && (rejection.rejectionType === 'WICK' || rejection.rejectionType === 'BOUNCE');
+    if (!madeRetest && postTapCandles.length > 0 && !waitExpired) {
+      const latestPostTap = postTapCandles[postTapCandles.length - 1];
+      const cRange = Math.max(Number(latestPostTap.high) - Number(latestPostTap.low), 0.00001);
+      if (zone.direction === 'BUY') {
+        const lowerWickRatio = (Math.min(Number(latestPostTap.open), Number(latestPostTap.close)) - Number(latestPostTap.low)) / cRange;
+        if (Number(latestPostTap.low) <= zone.high && Number(latestPostTap.close) >= zone.low && (Number(latestPostTap.close) > Number(latestPostTap.open) || lowerWickRatio >= 0.2)) {
+          madeRetest = true;
+        }
+      } else {
+        const upperWickRatio = (Number(latestPostTap.high) - Math.max(Number(latestPostTap.open), Number(latestPostTap.close))) / cRange;
+        if (Number(latestPostTap.high) >= zone.low && Number(latestPostTap.close) <= zone.high && (Number(latestPostTap.close) < Number(latestPostTap.open) || upperWickRatio >= 0.2)) {
+          madeRetest = true;
         }
       }
     }
 
-    if (madeRetest) {
-      const zPair = (marketStructure?.pair || zone.id || '').toUpperCase();
-      const isIdxOrBigCrypto = zPair.includes('NAS') || zPair.includes('US30') || zPair.includes('SPX') || zPair.includes('GER') || zPair.includes('UK100') || zone.high >= 1000;
-      const pipSize = isIdxOrBigCrypto ? 1.0 : (zone.high > 10 ? 0.01 : 0.0001);
-      const departure = zone.direction === 'SELL' ? (zone.low - currentPrice) : (currentPrice - zone.high);
-      const departurePips = departure / pipSize;
-      const maxDepartureTolerance = Math.max(effectiveAtr * 3.0, pipSize * 30);
-      if (departure > maxDepartureTolerance) {
-        updatedZone.status = 'EXPIRED';
-        return {
-          status: 'EXPIRED',
-          isTapped: true,
-          isInvalidated: true,
-          isRejected: false,
-          reason: `Zone expired: After tapping and rejecting, price moved ${departurePips.toFixed(1)} pips past marked ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}]. Retest entry window has passed.`,
-          updatedZone
-        };
-      }
-
+    if (madeRetest && !waitExpired) {
       updatedZone.status = 'CONFIRMED';
+      updatedZone.isFresh = false;
       return {
         status: 'CONFIRMED',
         isTapped: true,
         isInvalidated: false,
         isRejected: true,
         rejectionReason: rejection.rejectionReason || 'Confirmed valid retest holding marked zone.',
-        reason: `Zone valid: After tapping, next candle successfully made a retest respecting marked ${zone.direction} zone [${zone.low} - ${zone.high}] with confirmed rejection.`,
+        reason: `Zone valid: Closed candle confirmed retest respecting marked ${zone.direction} zone [${zone.low} - ${zone.high}] (${mitigation.mitigationStatus}, ${mitigation.mitigationPct}% penetration).`,
         updatedZone
       };
     }
 
-    // 3. RETEST IN PROGRESS: Price is still retesting / testing within zone boundaries
-    updatedZone.status = 'ZONE_TAPPED';
+    // 6c. Expire unconfirmed tapped / awaiting-rejection / partially-mitigated zones past maxWaitingBarsAfterTap
+    if (waitExpired && zone.status !== 'CONFIRMED') {
+      updatedZone.status = 'EXPIRED';
+      updatedZone.isFresh = false;
+      updatedZone.isInvalidated = true;
+      updatedZone.expiredAt = lastClosedIso;
+      updatedZone.expirationReason = `Tapped zone waited ${mitigation.barsSinceTap} closed ${timeframe} candles without confirmed rejection (max: ${maxWaitingBarsAfterTap}).`;
+      return {
+        status: 'EXPIRED',
+        isTapped: false,
+        isInvalidated: true,
+        isRejected: false,
+        reason: `Zone expired: ${updatedZone.expirationReason}`,
+        updatedZone
+      };
+    }
+
+    // Previously confirmed zone stays confirmed until expired by departure or invalidated
+    if (zone.status === 'CONFIRMED') {
+      updatedZone.status = 'CONFIRMED';
+      updatedZone.isFresh = false;
+      return {
+        status: 'CONFIRMED',
+        isTapped: true,
+        isInvalidated: false,
+        isRejected: true,
+        reason: `Confirmed ${zone.direction} zone [${zone.low} - ${zone.high}] remains valid (${departurePips.toFixed(1)} pips from edge).`,
+        updatedZone
+      };
+    }
+
+    // Still within wait window without confirmed rejection
+    updatedZone.status =
+      mitigation.mitigationStatus === 'PARTIALLY_MITIGATED' ? 'PARTIALLY_MITIGATED' : 'AWAITING_REJECTION';
+    updatedZone.isFresh = false;
     return {
-      status: 'ZONE_TAPPED',
+      status: updatedZone.status,
       isTapped: true,
       isInvalidated: false,
       isRejected: false,
-      reason: `Zone tapped: Next candle is retesting marked zone [${zone.low} - ${zone.high}]. Awaiting retest close or bounce confirmation.`,
+      reason: `Zone [${zone.low} - ${zone.high}] tapped at ${mitigation.firstTapTime || 'prior closed candle'} (${mitigation.mitigationStatus}, ${mitigation.mitigationPct}% penetration, bar ${mitigation.barsSinceTap}/${maxWaitingBarsAfterTap}); awaiting closed-candle rejection confirmation.`,
       updatedZone
     };
   }
 
   // =========================================================================
-  // 3. LARGE CANDLE DISPLACEMENT CHECK BEFORE RULING PRICE IS NOT COMING
+  // 7. LARGE CANDLE DISPLACEMENT CHECK FOR UNTOUCHED ZONES (CLOSED CANDLES ONLY)
   // =========================================================================
-  // Strict Rule:
-  // If price has not tapped the zone and has not violated invalidation,
-  // the system MUST NOT leave the entry position UNLESS a Large Candle Displacement
-  // has been detected moving away in target direction without retracing.
-  const displacementCheck = detectLargeDisplacementAway(zone, candles?.slice(0, -1), latestCandle, effectiveAtr, currentPrice);
+  const displacementCheck = detectLargeDisplacementAway(
+    zone,
+    rawClosed.slice(0, -1),
+    effectiveLatestClosed,
+    effectiveAtr,
+    lastClosedClose,
+    { maxDepartureAtrMultiplier: maxDepartureAtrMult, maxDepartureMinPips: maxDepartureMinPips, pair }
+  );
   if (displacementCheck.hasDisplaced) {
-    updatedZone.status = 'EXPIRED_WITHOUT_ENTRY';
+    updatedZone.status = 'EXPIRED';
+    updatedZone.isFresh = false;
+    updatedZone.isInvalidated = true;
+    updatedZone.expiredAt = displacementCheck.origin?.timestamp || lastClosedIso;
+    updatedZone.expirationReason = displacementCheck.reason || 'Large candle displacement departed without retrace.';
     updatedZone.displacementOrigin = displacementCheck.origin;
     return {
-      status: 'EXPIRED_WITHOUT_ENTRY',
+      status: 'EXPIRED',
       isTapped: false,
-      isInvalidated: false,
-      reason: displacementCheck.reason || `Zone expired without entry: Large candle displacement detected departing without retrace.`,
+      isInvalidated: true,
+      reason: displacementCheck.reason || 'Zone expired: Large candle displacement detected departing without retrace.',
       updatedZone,
       displacementOrigin: displacementCheck.origin
     };
   }
 
   // =========================================================================
-  // 4. STICK TO ENTRY POSITION: NO LARGE DISPLACEMENT HAS BEEN DETECTED
+  // 8. FRESH & UNTOUCHED: STICK TO ENTRY POSITION
   // =========================================================================
-  // No large candle displacement has occurred. Price is oscillating or traveling.
-  // The system sticks with the entry position and marked zone.
   updatedZone.status = 'WAITING_FOR_TAP';
+  updatedZone.mitigationStatus = 'FRESH';
+  updatedZone.isFresh = true;
   return {
     status: 'WAITING_FOR_TAP',
     isTapped: false,
     isInvalidated: false,
-    reason: `Sticking with entry position: Price (${currentPrice.toFixed(5)}) has not tapped marked zone [${zone.low} - ${zone.high}]. No large candle displacement detected; maintaining entry position.`,
+    reason: `Sticking with entry position: Closed price (${lastClosedClose.toFixed(5)}) has not tapped fresh marked zone [${zone.low} - ${zone.high}]. No large displacement or expiry detected.`,
     updatedZone
   };
+}
+
+function displacementAtrRatioClamp(ratio: number): number {
+  return Math.max(0, Math.min(10, Number.isFinite(ratio) ? ratio : 0));
 }

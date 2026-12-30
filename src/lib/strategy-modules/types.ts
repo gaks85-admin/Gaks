@@ -84,6 +84,19 @@ export interface DetectedOrderBlock {
   isFresh?: boolean;
   originBaseCount?: number;
   originBaseStartTimestamp?: string | number;
+  originType?: 'OPPOSING_CANDLE' | 'SMALL_BODY_PIVOT' | 'CONSOLIDATION_BASE' | 'REJECTED';
+  createdFvg?: boolean;
+  displacementQuality?: {
+    bodyToRangeRatio: number;
+    closePositionPct: number;
+    directionalConsistency: number;
+    consecutiveDirectionalBars: number;
+    displacementAtrRatio: number;
+    hasStructuralBreak: boolean;
+    causedBos: boolean;
+    causedChoch: boolean;
+    createdFvg: boolean;
+  };
 }
 
 export interface DetectedLiquidityPool {

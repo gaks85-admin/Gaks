@@ -695,6 +695,7 @@ export default function App() {
   const [watcherLastScanAt, setWatcherLastScanAt] = useState<string>('');
   const [watcherLastCandle, setWatcherLastCandle] = useState<string>('');
   const [watcherZone, setWatcherZone] = useState<any>(null);
+  const [watcherPersistedZones, setWatcherPersistedZones] = useState<any[]>([]);
   const [activeTrade, setActiveTrade] = useState<ActiveTradeData | null>(null);
   const [isResolvingTrade, setIsResolvingTrade] = useState<boolean>(false);
 
@@ -1828,6 +1829,57 @@ export default function App() {
           setWatcherZone(null);
         }
 
+        try {
+          const { data: mzRows, error: mzErr } = await supabase
+            .from('market_zones')
+            .select('*')
+            .eq('watcher_id', activeOne.id)
+            .order('is_terminal', { ascending: true })
+            .order('updated_at', { ascending: false })
+            .limit(100);
+          if (mzErr) {
+            const msg = String(mzErr.message || '').toLowerCase();
+            if (!(mzErr.code === '42P01' || mzErr.code === 'PGRST205' || msg.includes('market_zones'))) {
+              console.error('Error loading persisted market_zones:', mzErr.message);
+            }
+            setWatcherPersistedZones([]);
+          } else if (Array.isArray(mzRows)) {
+            setWatcherPersistedZones(
+              mzRows.map((row: any) => ({
+                id: row.zone_key || row.id,
+                zoneKey: row.zone_key,
+                type: row.zone_type,
+                zoneCategory: row.zone_category,
+                zoneSubType: row.zone_sub_type,
+                direction: row.direction,
+                high: Number(row.zone_high),
+                low: Number(row.zone_low),
+                invalidationLevel: row.invalidation_level !== null && row.invalidation_level !== undefined ? Number(row.invalidation_level) : undefined,
+                state: row.state,
+                status: row.state,
+                mitigationPct: Number(row.mitigation_pct || 0),
+                maxWickPenetrationPct: Number(row.max_wick_penetration_pct || 0),
+                maxBodyPenetrationPct: Number(row.max_body_penetration_pct || 0),
+                tapCount: Number(row.tap_count || 0),
+                htfAligned: row.htf_aligned !== false,
+                strategyEligible: row.strategy_eligible !== false,
+                isTerminal: Boolean(row.is_terminal),
+                tradeQualified: Boolean(row.trade_qualified),
+                tradeQualityScore: row.trade_quality_score !== null && row.trade_quality_score !== undefined ? Number(row.trade_quality_score) : undefined,
+                tradeBlockReason: row.trade_block_reason || null,
+                originCandleTime: row.origin_candle_time || undefined,
+                createdCandleTime: row.origin_candle_time || undefined,
+                tappedAt: row.first_tap_time || null
+              }))
+            );
+          } else {
+            setWatcherPersistedZones([]);
+          }
+        } catch (mzEx) {
+          console.error('Exception loading persisted market_zones:', mzEx);
+          setWatcherPersistedZones([]);
+        }
+
         if (activeOne.trade_status === 'ACTIVE' && activeOne.entry_price && activeOne.stop_loss && activeOne.take_profit) {
           const matchingRate = liveRates.find(r => normalizeSymbol(r.symbol) === normalizeSymbol(activeOne.selected_pair));
           setActiveTrade({
@@ -1846,6 +1898,7 @@ export default function App() {
           setActiveTrade(null);
         }
       } else {
+        setWatcherPersistedZones([]);
         setActiveTrade(null);
       }
     } catch (err) {
@@ -3763,6 +3816,7 @@ export default function App() {
               onGoToSettings={() => setActiveTab('settings')}
               activeTrade={activeTrade}
               watcherZone={watcherZone}
+              persistedZones={watcherPersistedZones}
               onResolveTrade={handleResolveTrade}
               isResolvingTrade={isResolvingTrade}
               userId={session?.user?.id}

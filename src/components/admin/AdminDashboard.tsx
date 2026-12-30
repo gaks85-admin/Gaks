@@ -1237,7 +1237,7 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
             </div>
 
             {/* Section 1b: Interactive Supply & Demand Chart Overlay */}
-            {(selectedZone.priceLevels?.high || (selectedZone.markedZones && selectedZone.markedZones.length > 0)) && (
+            {(selectedZone.priceLevels?.high || (selectedZone.markedZones && selectedZone.markedZones.length > 0) || (selectedZone.persistedZones && selectedZone.persistedZones.length > 0)) && (
               <SupplyDemandChart
                 pair={selectedZone.pair}
                 timeframe={selectedZone.timeframe || 'H1'}
@@ -1258,6 +1258,7 @@ const ZoneHistorySection: React.FC<ZoneHistorySectionProps> = ({
                     : null
                 }
                 markedZones={selectedZone.markedZones || selectedZone.rawZoneData?.markedZones}
+                persistedZones={selectedZone.persistedZones}
                 srLevels={selectedZone.srLevels || selectedZone.rawZoneData?.srLevels}
                 loading={loadingInspectorCandles}
                 height={250}

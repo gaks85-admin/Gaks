@@ -6,6 +6,22 @@ export interface FractalSwing {
   timestamp: string | number;
   isBroken: boolean;
   brokenByIndex?: number;
+  confirmedAtIndex?: number;
+  confirmedAtTimestamp?: string | number;
+  prominence?: number;
+  prominenceAtr?: number;
+  wingBars?: number;
+}
+
+export interface SwingDetectionOptions {
+  /** When true, the final candle in sortedCandles is treated as forming/unclosed and excluded from swing confirmation. */
+  hasFormingCandle?: boolean;
+  /** Optional precomputed ATR for relative noise/prominence filtering. */
+  atr?: number;
+  /** Minimum ATR-scaled prominence required to accept a swing pivot (default 0.15 when ATR > 0). */
+  minProminenceAtr?: number;
+  /** Optional timeframe label for documentation/metadata compatibility (keeps compact wingBars=2). */
+  timeframe?: string;
 }
 
 export function sortCandlesChronological(candles: Candle[]): Candle[] {
@@ -92,28 +108,51 @@ export function computeInstrumentBuffer(sortedCandles: Candle[], currentPrice: n
 }
 
 /**
- * Detects 5-bar fractal swing highs and swing lows from chronologically sorted candles.
+ * Detects confirmed fractal swing highs and swing lows from chronologically sorted closed candles.
+ * Excludes the trailing forming candle when `options.hasFormingCandle` is true, filters tiny flat
+ * noise fluctuations using ATR-relative prominence, deduplicates equal-price plateaus, and records
+ * confirmation bar metadata deterministically.
  */
-export function detectFractalSwings(sortedCandles: Candle[], wingBars = 2): {
+export function detectFractalSwings(
+  sortedCandles: Candle[],
+  wingBars = 2,
+  options: SwingDetectionOptions = {}
+): {
   swingHighs: FractalSwing[];
   swingLows: FractalSwing[];
 } {
   const swingHighs: FractalSwing[] = [];
   const swingLows: FractalSwing[] = [];
 
-  if (!sortedCandles || sortedCandles.length < wingBars * 2 + 1) {
+  const safeWing = Math.max(1, Math.floor(wingBars || 2));
+  const endLen = options.hasFormingCandle ? Math.max(0, sortedCandles.length - 1) : (sortedCandles?.length || 0);
+
+  if (!sortedCandles || endLen < safeWing * 2 + 1) {
     return { swingHighs, swingLows };
   }
 
-  for (let i = wingBars; i < sortedCandles.length - wingBars; i++) {
+  const closedView = endLen === sortedCandles.length ? sortedCandles : sortedCandles.slice(0, endLen);
+  const atr = options.atr !== undefined && options.atr > 0 ? options.atr : computeAtr(closedView, 14);
+  const minProminenceAtr = options.minProminenceAtr !== undefined ? options.minProminenceAtr : 0.15;
+  const minProminence = atr > 0 && minProminenceAtr > 0 ? atr * minProminenceAtr : 0;
+
+  for (let i = safeWing; i < endLen - safeWing; i++) {
     const h = Number(sortedCandles[i].high);
     const l = Number(sortedCandles[i].low);
+    const confirmIdx = i + safeWing;
+    const confirmTs = sortedCandles[confirmIdx].timestamp;
 
+    // --- Swing High ---
     let isHighPeak = true;
     let strictHighDiff = false;
-    for (let offset = 1; offset <= wingBars; offset++) {
-      const leftH = Number(sortedCandles[i - offset].high);
-      const rightH = Number(sortedCandles[i + offset].high);
+    let leftWingMinLow = Number.POSITIVE_INFINITY;
+    let rightWingMinLow = Number.POSITIVE_INFINITY;
+
+    for (let offset = 1; offset <= safeWing; offset++) {
+      const leftC = sortedCandles[i - offset];
+      const rightC = sortedCandles[i + offset];
+      const leftH = Number(leftC.high);
+      const rightH = Number(rightC.high);
       if (h < leftH || h < rightH) {
         isHighPeak = false;
         break;
@@ -121,21 +160,46 @@ export function detectFractalSwings(sortedCandles: Candle[], wingBars = 2): {
       if (offset === 1 && (h > leftH || h > rightH)) {
         strictHighDiff = true;
       }
-    }
-    if (isHighPeak && strictHighDiff) {
-      swingHighs.push({
-        index: i,
-        price: h,
-        timestamp: sortedCandles[i].timestamp,
-        isBroken: false
-      });
+      leftWingMinLow = Math.min(leftWingMinLow, Number(leftC.low));
+      rightWingMinLow = Math.min(rightWingMinLow, Number(rightC.low));
     }
 
+    if (isHighPeak && strictHighDiff) {
+      const dropLeft = Math.max(0, h - leftWingMinLow);
+      const dropRight = Math.max(0, h - rightWingMinLow);
+      const prominence = Math.min(dropLeft, dropRight);
+      const prominenceAtr = atr > 0 ? Number((prominence / atr).toFixed(3)) : undefined;
+
+      const prevHigh = swingHighs[swingHighs.length - 1];
+      const isDuplicatePlateau =
+        prevHigh && i - prevHigh.index <= safeWing && Math.abs(prevHigh.price - h) <= Math.max(1e-9, atr * 0.005);
+
+      if (!isDuplicatePlateau && (minProminence <= 0 || prominence >= minProminence)) {
+        swingHighs.push({
+          index: i,
+          price: h,
+          timestamp: sortedCandles[i].timestamp,
+          isBroken: false,
+          confirmedAtIndex: confirmIdx,
+          confirmedAtTimestamp: confirmTs,
+          prominence: Number(prominence.toFixed(6)),
+          prominenceAtr,
+          wingBars: safeWing
+        });
+      }
+    }
+
+    // --- Swing Low ---
     let isLowValley = true;
     let strictLowDiff = false;
-    for (let offset = 1; offset <= wingBars; offset++) {
-      const leftL = Number(sortedCandles[i - offset].low);
-      const rightL = Number(sortedCandles[i + offset].low);
+    let leftWingMaxHigh = Number.NEGATIVE_INFINITY;
+    let rightWingMaxHigh = Number.NEGATIVE_INFINITY;
+
+    for (let offset = 1; offset <= safeWing; offset++) {
+      const leftC = sortedCandles[i - offset];
+      const rightC = sortedCandles[i + offset];
+      const leftL = Number(leftC.low);
+      const rightL = Number(rightC.low);
       if (l > leftL || l > rightL) {
         isLowValley = false;
         break;
@@ -143,14 +207,33 @@ export function detectFractalSwings(sortedCandles: Candle[], wingBars = 2): {
       if (offset === 1 && (l < leftL || l < rightL)) {
         strictLowDiff = true;
       }
+      leftWingMaxHigh = Math.max(leftWingMaxHigh, Number(leftC.high));
+      rightWingMaxHigh = Math.max(rightWingMaxHigh, Number(rightC.high));
     }
+
     if (isLowValley && strictLowDiff) {
-      swingLows.push({
-        index: i,
-        price: l,
-        timestamp: sortedCandles[i].timestamp,
-        isBroken: false
-      });
+      const riseLeft = Math.max(0, leftWingMaxHigh - l);
+      const riseRight = Math.max(0, rightWingMaxHigh - l);
+      const prominence = Math.min(riseLeft, riseRight);
+      const prominenceAtr = atr > 0 ? Number((prominence / atr).toFixed(3)) : undefined;
+
+      const prevLow = swingLows[swingLows.length - 1];
+      const isDuplicatePlateau =
+        prevLow && i - prevLow.index <= safeWing && Math.abs(prevLow.price - l) <= Math.max(1e-9, atr * 0.005);
+
+      if (!isDuplicatePlateau && (minProminence <= 0 || prominence >= minProminence)) {
+        swingLows.push({
+          index: i,
+          price: l,
+          timestamp: sortedCandles[i].timestamp,
+          isBroken: false,
+          confirmedAtIndex: confirmIdx,
+          confirmedAtTimestamp: confirmTs,
+          prominence: Number(prominence.toFixed(6)),
+          prominenceAtr,
+          wingBars: safeWing
+        });
+      }
     }
   }
 

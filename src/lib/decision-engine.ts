@@ -350,7 +350,12 @@ export function evaluateDecision(
     processRule("Tap & Rejection", "tap_and_rejection", "tap_and_rejection", () => {
       const ms = marketStructure as any;
       const isRejected = ms.zone_rejected === true || ms.rejectionConfirmed === true;
-      const isTapped = ms.zone_tapped === true || ms.zone_status === 'ZONE_TAPPED' || ms.zone_status === 'CONFIRMED';
+      const isTapped =
+        ms.zone_tapped === true ||
+        ms.zone_status === 'ZONE_TAPPED' ||
+        ms.zone_status === 'AWAITING_REJECTION' ||
+        ms.zone_status === 'PARTIALLY_MITIGATED' ||
+        ms.zone_status === 'CONFIRMED';
       const zone = ms.markedZone;
       const activeStatus = ms.zone_status;
 

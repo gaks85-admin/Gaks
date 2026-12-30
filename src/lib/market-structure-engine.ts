@@ -17,6 +17,11 @@ export interface SwingLevel {
   timestamp: string | number;
   isBroken: boolean;
   brokenByIndex?: number;
+  confirmedAtIndex?: number;
+  confirmedAtTimestamp?: string | number;
+  prominence?: number;
+  prominenceAtr?: number;
+  wingBars?: number;
 }
 
 export interface FVG {
@@ -55,11 +60,42 @@ export interface MarketStructure {
     candleIndex: number;
     evidence: string;
     levelIndex: number;
+    eventKey?: string;
+    brokenSwingLevel?: number;
+    brokenSwingIndex?: number;
+    brokenSwingTimestamp?: string | number;
+    breakCandleTimestamp?: string | number;
+    breakDirection?: 'BUY' | 'SELL';
+    closePrice?: number;
+    breakMarginAtr?: number;
+    breakBodyRatio?: number;
   }[];
   CHOCH: {
     type: 'BULLISH_CHOCH' | 'BEARISH_CHOCH' | 'NONE';
     price: number;
     candleIndex: number;
+    evidence: string;
+    levelIndex?: number;
+    eventKey?: string;
+    brokenSwingLevel?: number;
+    brokenSwingIndex?: number;
+    brokenSwingTimestamp?: string | number;
+    breakCandleTimestamp?: string | number;
+    breakDirection?: 'BUY' | 'SELL';
+    closePrice?: number;
+    breakMarginAtr?: number;
+    breakBodyRatio?: number;
+  }[];
+  wickSweeps?: {
+    type: 'BULLISH_SWEEP' | 'BEARISH_SWEEP';
+    eventKey: string;
+    brokenSwingLevel: number;
+    brokenSwingIndex: number;
+    brokenSwingTimestamp: string | number;
+    sweepCandleIndex: number;
+    sweepCandleTimestamp: string | number;
+    wickPrice: number;
+    closePrice: number;
     evidence: string;
   }[];
   liquiditySweeps: {
@@ -76,6 +112,7 @@ export interface MarketStructure {
   activatedModules?: ConceptModuleId[];
   moduleResults?: Record<string, ConceptModuleResult>;
   zoneBoundaryMode?: ZoneBoundaryMode;
+  hasFormingCandle?: boolean;
   [key: string]: any;
 }
 
@@ -90,6 +127,7 @@ function emptyMarketStructure(): MarketStructure {
     orderBlocks: [],
     BOS: [],
     CHOCH: [],
+    wickSweeps: [],
     liquiditySweeps: [],
     candlePatterns: [],
     volumeInformation: { averageVolume: 0, latestVolume: 0, volumeSpike: false },
@@ -108,7 +146,13 @@ function emptyMarketStructure(): MarketStructure {
 export function extractMarketStructure(
   candles: Candle[],
   blueprintOrDetectors?: string[] | StrategyBlueprint | CompilerOutput,
-  options?: { zoneBoundaryMode?: ZoneBoundaryMode }
+  options?: {
+    zoneBoundaryMode?: ZoneBoundaryMode;
+    pair?: string;
+    timeframe?: string;
+    hasFormingCandle?: boolean;
+    minSwingProminenceAtr?: number;
+  }
 ): MarketStructure {
   if (!candles || candles.length < 5) {
     return emptyMarketStructure();
@@ -170,7 +214,11 @@ export function extractMarketStructure(
 
   const report = executeStrategyBlueprint(blueprint, candles, {
     overrideModuleIds,
-    zoneBoundaryMode: options?.zoneBoundaryMode
+    zoneBoundaryMode: options?.zoneBoundaryMode,
+    pair: options?.pair,
+    timeframe: options?.timeframe,
+    hasFormingCandle: options?.hasFormingCandle,
+    minSwingProminenceAtr: options?.minSwingProminenceAtr
   });
   return report.marketStructure as MarketStructure;
 }

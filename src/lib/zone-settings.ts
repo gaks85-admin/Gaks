@@ -213,15 +213,26 @@ export interface ChartCandleLike {
 
 export interface ChartZoneProjectionInput {
   id?: string;
+  zoneKey?: string;
   type?: string;
   direction?: 'BUY' | 'SELL';
   high: number;
   low: number;
   invalidationLevel?: number;
   status?: string;
+  state?: string;
+  mitigationStatus?: string;
+  mitigationPct?: number;
+  maxWickPenetrationPct?: number;
+  maxBodyPenetrationPct?: number;
+  tapCount?: number;
+  htfAligned?: boolean;
+  strategyEligible?: boolean;
+  isTerminal?: boolean;
   zoneCategory?: string;
   zoneSubType?: string;
   createdCandleTime?: string;
+  originCandleTime?: string;
   originCandle?: string;
   candleIndex?: number;
   strength?: number;
@@ -231,6 +242,7 @@ export interface ChartZoneProjectionInput {
 
 export interface ChartZoneRectProjection {
   id: string;
+  zoneKey?: string;
   direction: 'BUY' | 'SELL';
   type: string;
   subTypeLabel: string;
@@ -244,6 +256,13 @@ export interface ChartZoneRectProjection {
   originIndex: number;
   extendsToFuture: boolean;
   status: string;
+  displayState: string;
+  mitigationStatus?: string;
+  mitigationPct?: number;
+  tapCount?: number;
+  htfAligned: boolean;
+  strategyEligible: boolean;
+  isTerminal: boolean;
   tradeQualified: boolean;
   tradeQualityScore?: number;
 }
@@ -323,7 +342,7 @@ export function computeChartZoneProjections(params: {
   const candleSpanWidth = candlePlotRight - plotLeft;
 
   const candles = Array.isArray(params.candles) ? params.candles : [];
-  const zones = (Array.isArray(params.zones) ? params.zones : []).filter(
+  const rawZones = (Array.isArray(params.zones) ? params.zones : []).filter(
     (z) =>
       z &&
       typeof z.high === 'number' &&
@@ -334,6 +353,17 @@ export function computeChartZoneProjections(params: {
       z.type !== 'SUPPORT' &&
       z.type !== 'RESISTANCE'
   );
+  // Deduplicate strictly by deterministic zoneKey (or id) so multiple distinct nearby zones render cleanly
+  const seenZoneKeys = new Set<string>();
+  const zones: ChartZoneProjectionInput[] = [];
+  for (const z of rawZones) {
+    const dedupKey = (z.zoneKey || z.id || '').trim();
+    if (dedupKey) {
+      if (seenZoneKeys.has(dedupKey)) continue;
+      seenZoneKeys.add(dedupKey);
+    }
+    zones.push(z);
+  }
   const srLevels = (Array.isArray(params.srLevels) ? params.srLevels : []).filter(
     (s) => s && typeof s.high === 'number' && typeof s.low === 'number'
   );
@@ -364,7 +394,7 @@ export function computeChartZoneProjections(params: {
   const stepX = candleSpanWidth / count;
 
   const findOriginIndex = (z: ChartZoneProjectionInput): number => {
-    const originTime = z.originCandle || z.createdCandleTime;
+    const originTime = z.originCandleTime || z.originCandle || z.createdCandleTime;
     if (originTime && candles.length > 0) {
       const originMs = new Date(originTime).getTime();
       if (!Number.isNaN(originMs)) {
@@ -412,9 +442,42 @@ export function computeChartZoneProjections(params: {
     const y = Math.min(yHigh, yLow);
     const rectH = Math.max(4, Math.abs(yLow - yHigh));
 
+    const rawState = String(z.state || z.status || 'WAITING_FOR_TAP').toUpperCase();
+    const rawMit = String(z.mitigationStatus || '').toUpperCase();
+    const isTerminal =
+      z.isTerminal === true ||
+      rawState === 'FULLY_MITIGATED' ||
+      rawState === 'MITIGATED' ||
+      rawState === 'INVALIDATED' ||
+      rawState === 'EXPIRED' ||
+      rawState === 'EXPIRED_WITHOUT_ENTRY' ||
+      rawState === 'ARCHIVED' ||
+      rawMit === 'FULLY_MITIGATED' ||
+      rawMit === 'INVALIDATED';
+
+    const displayState =
+      rawState === 'INVALIDATED' || rawMit === 'INVALIDATED'
+        ? 'INVALIDATED'
+        : rawState === 'FULLY_MITIGATED' || rawState === 'MITIGATED' || rawMit === 'FULLY_MITIGATED'
+        ? 'FULLY_MITIGATED'
+        : rawState === 'EXPIRED' || rawState === 'EXPIRED_WITHOUT_ENTRY' || rawState === 'ARCHIVED'
+        ? 'EXPIRED'
+        : rawState === 'CONFIRMED'
+        ? 'CONFIRMED'
+        : rawState === 'PARTIALLY_MITIGATED' || rawMit === 'PARTIALLY_MITIGATED'
+        ? 'PARTIALLY_MITIGATED'
+        : rawState === 'AWAITING_REJECTION'
+        ? 'AWAITING_REJECTION'
+        : rawState === 'TOUCHED_MINIMAL' || rawState === 'ZONE_TAPPED' || rawMit === 'TOUCHED_MINIMAL'
+        ? 'TOUCHED_MINIMAL'
+        : rawState === 'FRESH'
+        ? 'FRESH'
+        : rawState === 'WAITING_FOR_TAP'
+        ? (rawMit === 'FRESH' && (z.tapCount || 0) === 0 ? 'FRESH' : 'WAITING_FOR_TAP')
+        : 'WAITING_FOR_TAP';
+
     const originIdx = findOriginIndex(z);
     const xStart = candles.length > 0 ? plotLeft + originIdx * stepX : plotLeft;
-    const isTerminal = z.status === 'INVALIDATED' || z.status === 'EXPIRED' || z.status === 'ARCHIVED';
     const extendsToFuture = !isTerminal;
     const xEnd = extendsToFuture ? plotRight : candlePlotRight;
     const rectW = Math.max(12, xEnd - xStart);
@@ -425,7 +488,8 @@ export function computeChartZoneProjections(params: {
         : 'SELL';
 
     return {
-      id: z.id || `zone-${idx}`,
+      id: z.zoneKey || z.id || `zone-${idx}`,
+      zoneKey: z.zoneKey || z.id,
       direction,
       type: z.type || (direction === 'BUY' ? 'BULLISH_ORDER_BLOCK' : 'BEARISH_ORDER_BLOCK'),
       subTypeLabel: formatZoneOriginLabel(z.zoneSubType, z.type),
@@ -438,8 +502,15 @@ export function computeChartZoneProjections(params: {
       height: rectH,
       originIndex: originIdx,
       extendsToFuture,
-      status: z.status || 'WAITING_FOR_TAP',
-      tradeQualified: z.tradeQualified !== false,
+      status: z.status || rawState,
+      displayState,
+      mitigationStatus: z.mitigationStatus,
+      mitigationPct: z.mitigationPct,
+      tapCount: z.tapCount,
+      htfAligned: z.htfAligned !== false,
+      strategyEligible: z.strategyEligible !== false,
+      isTerminal,
+      tradeQualified: !isTerminal && z.tradeQualified !== false,
       tradeQualityScore: z.tradeQualityScore
     };
   });

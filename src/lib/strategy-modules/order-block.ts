@@ -13,6 +13,8 @@ import {
   DetectedOrderBlock
 } from './types.js';
 
+import { isConfirmedSwingCloseBreak } from './market-structure.js';
+
 export interface OrderBlockDetectionOptions {
   atr?: number;
   buffer?: number;
@@ -26,6 +28,35 @@ export interface OrderBlockDetectionOptions {
   enforceUnmitigated?: boolean;
   lookbackBars?: number;
   zoneBoundaryMode?: ZoneBoundaryMode;
+  hasFormingCandle?: boolean;
+}
+
+export interface OrderBlockOriginEvaluation {
+  valid: boolean;
+  isOppositeCandle: boolean;
+  isSmallBodyCandle: boolean;
+  isOriginSwing: boolean;
+  isLocalPivot: boolean;
+  baseInfo: { isBase: boolean; baseCount: number; baseStartTimestamp?: string | number };
+  originType: 'OPPOSING_CANDLE' | 'SMALL_BODY_PIVOT' | 'CONSOLIDATION_BASE' | 'REJECTED';
+  rejectionReason?: string;
+}
+
+export interface StructuralDisplacementEvaluation {
+  valid: boolean;
+  displacementIdx: number;
+  maxDisplacement: number;
+  displacementAtrRatio: number;
+  bodyToRangeRatio: number;
+  closePositionPct: number;
+  directionalConsistency: number;
+  consecutiveDirectionalBars: number;
+  hasStructuralBreak: boolean;
+  causedBos: boolean;
+  causedChoch: boolean;
+  createdFvg: boolean;
+  evidence: string[];
+  rejectionReason?: string;
 }
 
 function detectConsolidationBase(
@@ -87,31 +118,381 @@ function detectConsolidationBase(
 }
 
 /**
+ * Shared Stage 3 order-block origin validator.
+ * Accepts ONLY:
+ *  - a genuine opposing candle (bearish/doji for BUY demand; bullish/doji for SELL supply),
+ *  - a small-body/doji pivot candle anchored at a confirmed swing or local extreme, or
+ *  - a qualifying compact sideways consolidation base (2-5 overlapping bars).
+ * Rejects unrelated strong same-direction trend candles even if they show a modest wick.
+ */
+export function evaluateOrderBlockOrigin(
+  sortedCandles: Candle[],
+  originIdx: number,
+  direction: 'BUY' | 'SELL',
+  options: {
+    atr: number;
+    swingHighs?: any[];
+    swingLows?: any[];
+    hasFormingCandle?: boolean;
+  }
+): OrderBlockOriginEvaluation {
+  const effectiveEnd = options.hasFormingCandle
+    ? Math.max(0, sortedCandles.length - 1)
+    : sortedCandles.length;
+  const c = sortedCandles[originIdx];
+  const open = Number(c.open);
+  const high = Number(c.high);
+  const low = Number(c.low);
+  const close = Number(c.close);
+  const range = Math.max(0.00001, high - low);
+  const body = Math.abs(close - open);
+  const bodyToRange = body / range;
+  const atr = options.atr > 0 ? options.atr : range;
+
+  const isOppositeCandle = direction === 'BUY' ? close <= open : close >= open;
+  const isSmallBodyCandle = body <= atr * 0.25 && bodyToRange <= 0.35;
+  const baseInfo = detectConsolidationBase(sortedCandles, originIdx, atr);
+
+  let isSwingAnchor = false;
+  let isLocalPivot = true;
+
+  if (direction === 'BUY') {
+    isSwingAnchor = (options.swingLows || []).some(
+      (sl: any) => Math.abs(sl.index - originIdx) <= 2 || (low <= Number(sl.price) && Math.abs(sl.index - originIdx) <= 5)
+    );
+    for (let w = Math.max(0, originIdx - 3); w <= Math.min(effectiveEnd - 1, originIdx + 3); w++) {
+      if (Number(sortedCandles[w].low) < low) {
+        isLocalPivot = false;
+        break;
+      }
+    }
+  } else {
+    isSwingAnchor = (options.swingHighs || []).some(
+      (sh: any) => Math.abs(sh.index - originIdx) <= 2 || (high >= Number(sh.price) && Math.abs(sh.index - originIdx) <= 5)
+    );
+    for (let w = Math.max(0, originIdx - 3); w <= Math.min(effectiveEnd - 1, originIdx + 3); w++) {
+      if (Number(sortedCandles[w].high) > high) {
+        isLocalPivot = false;
+        break;
+      }
+    }
+  }
+
+  const isOriginSwing = isSwingAnchor || isLocalPivot;
+
+  if (isOppositeCandle) {
+    return {
+      valid: true,
+      isOppositeCandle,
+      isSmallBodyCandle,
+      isOriginSwing,
+      isLocalPivot,
+      baseInfo,
+      originType: 'OPPOSING_CANDLE'
+    };
+  }
+  if (isSmallBodyCandle && isOriginSwing) {
+    return {
+      valid: true,
+      isOppositeCandle,
+      isSmallBodyCandle,
+      isOriginSwing,
+      isLocalPivot,
+      baseInfo,
+      originType: 'SMALL_BODY_PIVOT'
+    };
+  }
+  if (baseInfo.isBase) {
+    return {
+      valid: true,
+      isOppositeCandle,
+      isSmallBodyCandle,
+      isOriginSwing,
+      isLocalPivot,
+      baseInfo,
+      originType: 'CONSOLIDATION_BASE'
+    };
+  }
+
+  return {
+    valid: false,
+    isOppositeCandle,
+    isSmallBodyCandle,
+    isOriginSwing,
+    isLocalPivot,
+    baseInfo,
+    originType: 'REJECTED',
+    rejectionReason: `Candle at index ${originIdx} is neither an opposing candle, a small-body pivot, nor part of a qualifying consolidation base for ${direction} OB.`
+  };
+}
+
+/**
+ * Shared Stage 3 objective OHLC structural displacement validator.
+ * Evaluates body-to-range expansion, close position inside the impulse bar, directional consistency,
+ * ATR-scaled expansion, and confirmed swing-close breaks (BOS/CHOCH) without any arbitrary i+1
+ * fallback and without misclassifying FVG imbalance as a structural break.
+ */
+export function evaluateStructuralDisplacement(
+  sortedCandles: Candle[],
+  originIdx: number,
+  obHigh: number,
+  obLow: number,
+  invalidation: number,
+  direction: 'BUY' | 'SELL',
+  options: {
+    atr: number;
+    buffer: number;
+    swingHighs?: any[];
+    swingLows?: any[];
+    fairValueGaps?: any[];
+    bosList?: any[];
+    chochList?: any[];
+    hasFormingCandle?: boolean;
+    maxBarsToDisplace?: number;
+  }
+): StructuralDisplacementEvaluation {
+  const effectiveEnd = options.hasFormingCandle
+    ? Math.max(0, sortedCandles.length - 1)
+    : sortedCandles.length;
+  const atr = options.atr > 0 ? options.atr : Math.max(0.00001, obHigh - obLow);
+  const buffer = options.buffer >= 0 ? options.buffer : atr * 0.15;
+  const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
+  const dispLimit = Math.min(effectiveEnd, originIdx + (options.maxBarsToDisplace ?? 24));
+  const swings = direction === 'BUY' ? (options.swingHighs || []) : (options.swingLows || []);
+  const fvgs = options.fairValueGaps || [];
+  const bosList = options.bosList || [];
+  const chochList = options.chochList || [];
+  const targetBosType = direction === 'BUY' ? 'BULLISH_BOS' : 'BEARISH_BOS';
+  const targetChochType = direction === 'BUY' ? 'BULLISH_CHOCH' : 'BEARISH_CHOCH';
+  const targetFvgType = direction === 'BUY' ? 'BULLISH_FVG' : 'BEARISH_FVG';
+
+  let displacementIdx = -1;
+  let peakBodyToRange = 0;
+  let peakClosePosPct = 0;
+  let hasStructuralBreak = false;
+  let causedBos = false;
+  let causedChoch = false;
+  let createdFvg = false;
+  let extremePrice = direction === 'BUY' ? obHigh : obLow;
+  const evidence: string[] = [];
+
+  for (let d = originIdx + 1; d < dispLimit; d++) {
+    const dc = sortedCandles[d];
+    const dcOpen = Number(dc.open);
+    const dcHigh = Number(dc.high);
+    const dcLow = Number(dc.low);
+    const dcClose = Number(dc.close);
+
+    // Stop if price closes past the invalidation boundary before confirming displacement
+    if (direction === 'BUY' ? dcClose < invalidation : dcClose > invalidation) {
+      return {
+        valid: false,
+        displacementIdx: -1,
+        maxDisplacement: Number((direction === 'BUY' ? extremePrice - obHigh : obLow - extremePrice).toFixed(5)),
+        displacementAtrRatio: 0,
+        bodyToRangeRatio: Number(peakBodyToRange.toFixed(3)),
+        closePositionPct: Number(peakClosePosPct.toFixed(1)),
+        directionalConsistency: 0,
+        consecutiveDirectionalBars: 0,
+        hasStructuralBreak,
+        causedBos,
+        causedChoch,
+        createdFvg,
+        evidence: [`Invalidated prior to displacement at index ${d} (close: ${dcClose})`],
+        rejectionReason: `Invalidated before confirming ${direction} displacement at index ${d}.`
+      };
+    }
+
+    if (direction === 'BUY' && dcHigh > extremePrice) extremePrice = dcHigh;
+    if (direction === 'SELL' && dcLow < extremePrice) extremePrice = dcLow;
+
+    const dcRange = Math.max(0.00001, dcHigh - dcLow);
+    const dcBody = Math.abs(dcClose - dcOpen);
+    const bodyRatio = dcBody / dcRange;
+    const isDirectional = direction === 'BUY' ? dcClose > dcOpen : dcClose < dcOpen;
+    const closePos = direction === 'BUY' ? (dcClose - dcLow) / dcRange : (dcHigh - dcClose) / dcRange;
+    const dispExpansion = direction === 'BUY' ? dcClose - obHigh : obLow - dcClose;
+
+    const hasDecisiveCandle =
+      isDirectional &&
+      bodyRatio >= 0.45 &&
+      closePos >= 0.60 &&
+      (dispExpansion >= Math.max(atr * 0.55, buffer * 1.1) || dispExpansion >= atr * 0.85);
+
+    const hasStrongExpansionCandle =
+      isDirectional &&
+      bodyRatio >= 0.40 &&
+      closePos >= 0.55 &&
+      dispExpansion >= atr * 0.85;
+
+    const brokeConfirmedSwing = swings.some((sw: any) => {
+      const confirmIdx = sw.confirmedAtIndex ?? sw.index;
+      if (!(sw.index < d && confirmIdx < d && sw.index >= Math.max(0, originIdx - 30))) return false;
+      return isConfirmedSwingCloseBreak(dc, Number(sw.price), direction, {
+        atr,
+        minBreakAtr: 0.05,
+        minBreakBodyRatio: 0.25
+      }).isBreak;
+    });
+
+    const matchBos = bosList.some((b: any) => b.type === targetBosType && b.candleIndex >= originIdx && b.candleIndex <= d);
+    const matchChoch = chochList.some((ch: any) => ch.type === targetChochType && ch.candleIndex >= originIdx && ch.candleIndex <= d);
+    const matchFvg = fvgs.some((f: any) => f.type === targetFvgType && f.candleIndex >= originIdx && f.candleIndex <= d);
+
+    if (matchBos || brokeConfirmedSwing) causedBos = true;
+    if (matchChoch) causedChoch = true;
+    if (matchFvg) createdFvg = true;
+
+    const barStructuralBreak = brokeConfirmedSwing || matchBos || matchChoch;
+    if (barStructuralBreak) hasStructuralBreak = true;
+
+    if (isDirectional && (bodyRatio > peakBodyToRange || hasDecisiveCandle || hasStrongExpansionCandle)) {
+      peakBodyToRange = Math.max(peakBodyToRange, bodyRatio);
+      peakClosePosPct = Math.max(peakClosePosPct, closePos * 100);
+    }
+
+    if (displacementIdx === -1 && (hasDecisiveCandle || hasStrongExpansionCandle || barStructuralBreak)) {
+      displacementIdx = d;
+      peakBodyToRange = Math.max(peakBodyToRange, bodyRatio);
+      peakClosePosPct = Math.max(peakClosePosPct, closePos * 100);
+    }
+  }
+
+  for (let d = dispLimit; d < effectiveEnd; d++) {
+    const dcClose = Number(sortedCandles[d].close);
+    if (direction === 'BUY' ? dcClose < invalidation : dcClose > invalidation) break;
+    if (direction === 'BUY' && Number(sortedCandles[d].high) > extremePrice) extremePrice = Number(sortedCandles[d].high);
+    if (direction === 'SELL' && Number(sortedCandles[d].low) < extremePrice) extremePrice = Number(sortedCandles[d].low);
+  }
+
+  const maxDisplacement = Math.max(0, direction === 'BUY' ? extremePrice - obHigh : obLow - extremePrice);
+  const displacementAtrRatio = Number((maxDisplacement / Math.max(0.0001, atr)).toFixed(2));
+
+  // Measure directional consistency across the departure leg
+  let directionalBars = 0;
+  let totalLegBars = 0;
+  let maxConsecutive = 0;
+  let currentConsecutive = 0;
+  if (displacementIdx > originIdx) {
+    for (let k = originIdx + 1; k <= displacementIdx; k++) {
+      totalLegBars++;
+      const kc = sortedCandles[k];
+      const matchesDir = direction === 'BUY' ? Number(kc.close) > Number(kc.open) : Number(kc.close) < Number(kc.open);
+      if (matchesDir) {
+        directionalBars++;
+        currentConsecutive++;
+        if (currentConsecutive > maxConsecutive) maxConsecutive = currentConsecutive;
+      } else {
+        currentConsecutive = 0;
+      }
+    }
+  }
+  const directionalConsistency = totalLegBars > 0 ? Number((directionalBars / totalLegBars).toFixed(2)) : 0;
+
+  if (displacementIdx === -1) {
+    return {
+      valid: false,
+      displacementIdx: -1,
+      maxDisplacement: Number(maxDisplacement.toFixed(5)),
+      displacementAtrRatio,
+      bodyToRangeRatio: Number(peakBodyToRange.toFixed(3)),
+      closePositionPct: Number(peakClosePosPct.toFixed(1)),
+      directionalConsistency,
+      consecutiveDirectionalBars: maxConsecutive,
+      hasStructuralBreak,
+      causedBos,
+      causedChoch,
+      createdFvg,
+      evidence: [
+        `Weak departure (${displacementAtrRatio.toFixed(2)} ATR, bodyRatio: ${peakBodyToRange.toFixed(2)}, closePos: ${peakClosePosPct.toFixed(0)}%)`
+      ],
+      rejectionReason: `No decisive displacement bar confirmed from origin candle index ${originIdx} (no arbitrary fallback allowed).`
+    };
+  }
+
+  const minRequiredDeparture = hasStructuralBreak
+    ? Math.max(atr * 0.55, zoneRange * 0.9)
+    : Math.max(atr * 0.95, zoneRange * 1.2);
+  const hasMeaningfulDeparture = maxDisplacement >= minRequiredDeparture;
+  const hasLegConviction = hasStructuralBreak || (peakBodyToRange >= 0.45 && directionalConsistency >= 0.5);
+
+  if (!hasMeaningfulDeparture || !hasLegConviction) {
+    const reason = !hasMeaningfulDeparture
+      ? `Insufficient departure magnitude (${maxDisplacement.toFixed(5)} < required ${minRequiredDeparture.toFixed(5)}, ${displacementAtrRatio.toFixed(2)} ATR).`
+      : `Insufficient displacement conviction (bodyRatio: ${peakBodyToRange.toFixed(2)}, directionalConsistency: ${directionalConsistency.toFixed(2)}).`;
+    return {
+      valid: false,
+      displacementIdx,
+      maxDisplacement: Number(maxDisplacement.toFixed(5)),
+      displacementAtrRatio,
+      bodyToRangeRatio: Number(peakBodyToRange.toFixed(3)),
+      closePositionPct: Number(peakClosePosPct.toFixed(1)),
+      directionalConsistency,
+      consecutiveDirectionalBars: maxConsecutive,
+      hasStructuralBreak,
+      causedBos,
+      causedChoch,
+      createdFvg,
+      evidence: [reason],
+      rejectionReason: reason
+    };
+  }
+
+  evidence.push(`Displacement ${direction === 'BUY' ? '+' : '-'}${displacementAtrRatio.toFixed(2)} ATR`);
+  evidence.push(`Impulse bodyRatio=${peakBodyToRange.toFixed(2)}, closePos=${peakClosePosPct.toFixed(0)}%, dirConsistency=${Math.round(directionalConsistency * 100)}%`);
+  if (causedChoch) evidence.push(`Confirmed ${direction === 'BUY' ? 'Bullish' : 'Bearish'} CHOCH Origin`);
+  else if (causedBos) evidence.push(`Confirmed ${direction === 'BUY' ? 'Bullish' : 'Bearish'} BOS Origin`);
+  if (createdFvg) evidence.push('FVG Imbalance Confluence');
+
+  return {
+    valid: true,
+    displacementIdx,
+    maxDisplacement: Number(maxDisplacement.toFixed(5)),
+    displacementAtrRatio,
+    bodyToRangeRatio: Number(peakBodyToRange.toFixed(3)),
+    closePositionPct: Number(peakClosePosPct.toFixed(1)),
+    directionalConsistency,
+    consecutiveDirectionalBars: maxConsecutive,
+    hasStructuralBreak,
+    causedBos,
+    causedChoch,
+    createdFvg,
+    evidence
+  };
+}
+
+/**
  * Pure mathematical Supply & Demand / Order Block detector:
- * Scans recent institutional origin candles & consolidation bases that triggered decisive
- * ATR-scaled displacement, BOS/CHOCH structural breaks, or trend continuation legs,
- * checks invalidation and mitigation taps, and ranks surviving unmitigated supply/demand zones.
+ * Uses the shared Stage 3 origin & objective OHLC displacement validators, excludes forming
+ * candles when `hasFormingCandle` is true, and preserves exact FULL_CANDLE boundaries.
  */
 export function detectOrderBlocks(
   sortedCandles: Candle[],
   options: OrderBlockDetectionOptions = {}
 ): DetectedOrderBlock[] {
-  if (!sortedCandles || sortedCandles.length < 4) return [];
+  const effectiveEnd = options.hasFormingCandle
+    ? Math.max(0, sortedCandles.length - 1)
+    : (sortedCandles?.length || 0);
+  if (!sortedCandles || effectiveEnd < 4) return [];
 
-  const latestCandle = sortedCandles[sortedCandles.length - 1];
+  const evalCandles = effectiveEnd === sortedCandles.length ? sortedCandles : sortedCandles.slice(0, effectiveEnd);
+  const latestClosedCandle = evalCandles[evalCandles.length - 1];
   const activePrice =
     options.currentPrice && options.currentPrice > 0
       ? options.currentPrice
-      : Number(latestCandle.close);
+      : Number(latestClosedCandle.close);
 
-  const calc = computeInstrumentBuffer(sortedCandles, activePrice, options.pair);
+  const calc = computeInstrumentBuffer(evalCandles, activePrice, options.pair);
   const atr = options.atr && options.atr > 0 ? options.atr : calc.atr;
   const buffer = options.buffer && options.buffer > 0 ? options.buffer : calc.buffer;
 
   let swingHighs = options.swingHighs;
   let swingLows = options.swingLows;
   if (!swingHighs || !swingLows) {
-    const swings = detectFractalSwings(sortedCandles, 2);
+    const swings = detectFractalSwings(sortedCandles, 2, {
+      hasFormingCandle: options.hasFormingCandle,
+      atr
+    });
     swingHighs = swingHighs || swings.swingHighs;
     swingLows = swingLows || swings.swingLows;
   }
@@ -125,133 +506,92 @@ export function detectOrderBlocks(
 
   const minZoneHeight = Math.max(atr * 0.04, 0.00001);
   const detected: DetectedOrderBlock[] = [];
-  const startIdx = Math.max(0, sortedCandles.length - lookbackBars);
+  const startIdx = Math.max(0, effectiveEnd - lookbackBars);
 
-  for (let i = sortedCandles.length - 2; i >= startIdx; i--) {
+  for (let i = effectiveEnd - 2; i >= startIdx; i--) {
     const c = sortedCandles[i];
-    const body = Math.abs(Number(c.close) - Number(c.open));
     const zoneHeight = Number(c.high) - Number(c.low);
     if (zoneHeight < minZoneHeight) continue;
 
     // --- 1. BULLISH ORDER BLOCK (DEMAND) ---
-    const isDownCandle = Number(c.close) <= Number(c.open) || (Number(c.close) > Number(c.open) && body <= atr * 0.25);
-    const isSwingLow = swingLows.some(
-      (sl: any) => Math.abs(sl.index - i) <= 2 || (c.low <= sl.price && Math.abs(sl.index - i) <= 5)
-    );
-    let isLocalValley = true;
-    for (let w = Math.max(0, i - 3); w <= Math.min(sortedCandles.length - 1, i + 3); w++) {
-      if (sortedCandles[w].low < c.low) {
-        isLocalValley = false;
-        break;
-      }
-    }
-    const isOriginLow = isSwingLow || isLocalValley;
-    const isLowerWickRejection = zoneHeight > 0 && (Math.min(c.open, c.close) - c.low) / zoneHeight >= 0.25;
-    const baseInfo = detectConsolidationBase(sortedCandles, i, atr);
-
-    // Continuation context: prior bullish impulse / higher structure before candle i pullback
-    let priorLowestLow = Number(c.low);
-    for (let p = Math.max(0, i - 16); p < i; p++) {
-      if (Number(sortedCandles[p].low) < priorLowestLow) priorLowestLow = Number(sortedCandles[p].low);
-    }
-    const priorBullishLeg = Number(c.low) - priorLowestLow >= atr * 0.75;
-    const hasPriorBullBos = bosList.some((b: any) => b.type === 'BULLISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25));
-
-    if (isDownCandle || isOriginLow || isLowerWickRejection || baseInfo.isBase) {
+    const demandOrigin = evaluateOrderBlockOrigin(sortedCandles, i, 'BUY', {
+      atr,
+      swingHighs,
+      swingLows,
+      hasFormingCandle: options.hasFormingCandle
+    });
+    if (demandOrigin.valid) {
       const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'BUY', zoneBoundaryMode, minZoneHeight);
       const invalidation = Number((obLow - buffer).toFixed(5));
+      const disp = evaluateStructuralDisplacement(sortedCandles, i, obHigh, obLow, invalidation, 'BUY', {
+        atr,
+        buffer,
+        swingHighs,
+        swingLows,
+        fairValueGaps: fvgs,
+        bosList,
+        chochList,
+        hasFormingCandle: options.hasFormingCandle
+      });
 
-      let displacementIdx = -1;
-      let hasStructuralBreak = false;
-      let causedBos = false;
-      let causedChoch = false;
-      let highestHigh = obHigh;
-      const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
-      const dispLimit = Math.min(sortedCandles.length, i + 24);
-
-      for (let d = i + 1; d < dispLimit; d++) {
-        const dc = sortedCandles[d];
-        if (dc.close < invalidation) {
-          break;
-        }
-        if (dc.high > highestHigh) highestHigh = dc.high;
-        const dispExpansion = dc.close - obHigh;
-        const dispBody = dc.close - dc.open;
-
-        const hasDecisiveExpansion =
-          (dispExpansion >= Math.max(atr * 0.65, buffer * 1.2) && dispBody >= atr * 0.25) ||
-          dispExpansion >= atr * 0.9;
-        const brokeSwingHigh = swingHighs.some(
-          (sh: any) => sh.index < d && sh.index >= Math.max(0, i - 30) && dc.close > sh.price
-        );
-        const matchBos = bosList.some((b: any) => b.type === 'BULLISH_BOS' && b.candleIndex >= i && b.candleIndex <= d);
-        const matchChoch = chochList.some((ch: any) => ch.type === 'BULLISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d);
-        const createdFvg = fvgs.some(
-          (f: any) => f.type === 'BULLISH_FVG' && f.candleIndex >= i && f.candleIndex <= d
-        );
-
-        if (matchBos || brokeSwingHigh) causedBos = true;
-        if (matchChoch) causedChoch = true;
-
-        if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingHigh || matchBos || matchChoch || createdFvg)) {
-          displacementIdx = d;
-          hasStructuralBreak = brokeSwingHigh || matchBos || matchChoch || createdFvg;
-        } else if (brokeSwingHigh || matchBos || matchChoch || createdFvg) {
-          hasStructuralBreak = true;
-        }
-      }
-
-      for (let d = dispLimit; d < sortedCandles.length; d++) {
-        if (sortedCandles[d].close < invalidation) break;
-        if (sortedCandles[d].high > highestHigh) highestHigh = sortedCandles[d].high;
-      }
-
-      const maxDisplacement = highestHigh - obHigh;
-      if (displacementIdx === -1 && maxDisplacement >= Math.max(atr * 0.95, zoneRange * 1.2)) {
-        displacementIdx = i + 1;
-      }
-
-      const hasMeaningfulDeparture = hasStructuralBreak
-        ? maxDisplacement >= Math.max(atr * 0.55, zoneRange * 0.9)
-        : maxDisplacement >= Math.max(atr * 0.85, zoneRange * 1.15);
-
-      if (displacementIdx !== -1 && hasMeaningfulDeparture) {
+      if (disp.valid) {
         let isInvalidated = false;
         let tapCount = 0;
-        let priorTapCount = 0;
-        for (let k = displacementIdx + 1; k < sortedCandles.length; k++) {
-          if (sortedCandles[k].close < invalidation) {
+        let maxWickPct = 0;
+        let maxBodyPct = 0;
+        let closedBeyondMid = false;
+        const obHeight = Math.max(0.00001, obHigh - obLow);
+        const midpoint = obLow + obHeight * 0.5;
+        for (let k = disp.displacementIdx + 1; k < effectiveEnd; k++) {
+          const kc = sortedCandles[k];
+          if (Number(kc.close) < invalidation) {
             isInvalidated = true;
             break;
           }
-          if (sortedCandles[k].low <= obHigh) {
+          if (Number(kc.low) <= obHigh) {
             tapCount++;
-            if (k < sortedCandles.length - 2) priorTapCount++;
+            const bodyLow = Math.min(Number(kc.open), Number(kc.close));
+            const wickPct = Math.max(0, Math.min(100, ((obHigh - Number(kc.low)) / obHeight) * 100));
+            const bodyPct = Math.max(0, Math.min(100, ((obHigh - bodyLow) / obHeight) * 100));
+            maxWickPct = Math.max(maxWickPct, wickPct);
+            maxBodyPct = Math.max(maxBodyPct, bodyPct);
+            if (Number(kc.close) < midpoint) closedBeyondMid = true;
           }
         }
-        const isMitigated = priorTapCount >= 2 || tapCount >= 3;
-        const isContinuation = !isOriginLow && (priorBullishLeg || hasPriorBullishLegWithBos(hasPriorBullBos, causedBos));
-        const zoneSubType: DetectedOrderBlock['zoneSubType'] = causedChoch
+        const isMitigated =
+          maxBodyPct >= 85 ||
+          maxWickPct >= 100 ||
+          (closedBeyondMid && maxBodyPct >= 65) ||
+          (tapCount >= 3 && Math.max(maxWickPct, maxBodyPct) >= 60);
+
+        let priorLowestLow = Number(c.low);
+        for (let p = Math.max(0, i - 16); p < i; p++) {
+          if (Number(sortedCandles[p].low) < priorLowestLow) priorLowestLow = Number(sortedCandles[p].low);
+        }
+        const priorBullishLeg = Number(c.low) - priorLowestLow >= atr * 0.75;
+        const hasPriorBullBos = bosList.some((b: any) => b.type === 'BULLISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25));
+        const isContinuation = !demandOrigin.isOriginSwing && (priorBullishLeg || hasPriorBullishLegWithBos(hasPriorBullBos, disp.causedBos));
+
+        const zoneSubType: DetectedOrderBlock['zoneSubType'] = disp.causedChoch
           ? 'CHOCH_ORIGIN'
-          : causedBos
+          : disp.causedBos
           ? 'BOS_ORIGIN'
-          : isOriginLow
+          : demandOrigin.isOriginSwing
           ? 'REVERSAL_ORIGIN'
           : isContinuation
           ? 'CONTINUATION'
-          : baseInfo.isBase
+          : demandOrigin.baseInfo.isBase
           ? 'CONSOLIDATION_BASE'
           : 'REVERSAL_ORIGIN';
 
         if (!isInvalidated && (!enforceUnmitigated || !isMitigated) && activePrice >= obLow - buffer * 0.5) {
           const isTappedNow =
             (activePrice <= obHigh && activePrice >= obLow) ||
-            (latestCandle.low <= obHigh && latestCandle.close >= invalidation);
-          const displacementAtrRatio = maxDisplacement / Math.max(0.0001, atr);
-          const displacementScore = Math.min(35, Math.round(displacementAtrRatio * 8));
-          const originBonus = isOriginLow ? 30 : (isContinuation ? 22 : (baseInfo.isBase ? 20 : 0));
-          const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
-          const freshnessBonus = tapCount === 0 ? 15 : 10;
+            (Number(latestClosedCandle.low) <= obHigh && Number(latestClosedCandle.close) >= invalidation);
+          const displacementScore = Math.min(35, Math.round(disp.displacementAtrRatio * 8));
+          const originBonus = demandOrigin.isOriginSwing ? 30 : (isContinuation ? 22 : (demandOrigin.baseInfo.isBase ? 20 : 0));
+          const structuralBonus = disp.causedChoch ? 24 : (disp.hasStructuralBreak ? 20 : 0);
+          const freshnessBonus = tapCount === 0 ? 20 : (maxWickPct < 25 && maxBodyPct < 20 ? 8 : 0);
           const distanceInAtr = Math.abs(activePrice - obHigh) / Math.max(0.0001, atr);
           const proximityScore = Math.max(0, 15 - distanceInAtr);
           const strength = Math.round(Math.min(100, displacementScore + originBonus + structuralBonus + freshnessBonus + proximityScore));
@@ -263,11 +603,11 @@ export function detectOrderBlocks(
             low: obLow,
             invalidationLevel: invalidation,
             candleIndex: i,
-            displacementIndex: displacementIdx,
-            displacement: Number(maxDisplacement.toFixed(5)),
-            displacementAtrRatio: Number(displacementAtrRatio.toFixed(2)),
-            hasStructuralBreak,
-            isOriginSwing: isOriginLow,
+            displacementIndex: disp.displacementIdx,
+            displacement: disp.maxDisplacement,
+            displacementAtrRatio: disp.displacementAtrRatio,
+            hasStructuralBreak: disp.hasStructuralBreak,
+            isOriginSwing: demandOrigin.isOriginSwing,
             tapCount,
             isMitigated,
             isInvalidated,
@@ -276,17 +616,29 @@ export function detectOrderBlocks(
             timestamp: c.timestamp,
             zoneCategory: 'SUPPLY_DEMAND',
             zoneSubType,
-            causedBos,
-            causedChoch,
+            causedBos: disp.causedBos,
+            causedChoch: disp.causedChoch,
             isContinuation,
             isFresh: tapCount === 0,
-            originBaseCount: baseInfo.baseCount,
-            originBaseStartTimestamp: baseInfo.baseStartTimestamp,
+            originBaseCount: demandOrigin.baseInfo.baseCount,
+            originBaseStartTimestamp: demandOrigin.baseInfo.baseStartTimestamp,
+            originType: demandOrigin.originType,
+            createdFvg: disp.createdFvg,
+            displacementQuality: {
+              bodyToRangeRatio: disp.bodyToRangeRatio,
+              closePositionPct: disp.closePositionPct,
+              directionalConsistency: disp.directionalConsistency,
+              consecutiveDirectionalBars: disp.consecutiveDirectionalBars,
+              displacementAtrRatio: disp.displacementAtrRatio,
+              hasStructuralBreak: disp.hasStructuralBreak,
+              causedBos: disp.causedBos,
+              causedChoch: disp.causedChoch,
+              createdFvg: disp.createdFvg
+            },
             evidence: [
               `Demand Zone [${obLow} - ${obHigh}] (${zoneSubType})`,
-              `Displacement +${displacementAtrRatio.toFixed(2)} ATR`,
-              causedChoch ? 'Confirmed Bullish CHOCH Origin' : causedBos ? 'Confirmed Bullish BOS Origin' : (isContinuation ? 'Bullish Trend Continuation Demand' : 'Impulsive Departure'),
-              baseInfo.isBase ? `Consolidation Base (${baseInfo.baseCount} candles)` : 'Single Origin Candle',
+              ...disp.evidence,
+              demandOrigin.baseInfo.isBase ? `Consolidation Base (${demandOrigin.baseInfo.baseCount} candles)` : `Origin: ${demandOrigin.originType}`,
               isMitigated ? `Mitigated (${tapCount} taps)` : `Fresh/Unmitigated (${tapCount} taps)`
             ]
           });
@@ -295,122 +647,84 @@ export function detectOrderBlocks(
     }
 
     // --- 2. BEARISH ORDER BLOCK (SUPPLY) ---
-    const isUpCandle = Number(c.close) >= Number(c.open) || (Number(c.close) < Number(c.open) && body <= atr * 0.25);
-    const isSwingHigh = swingHighs.some(
-      (sh: any) => Math.abs(sh.index - i) <= 2 || (c.high >= sh.price && Math.abs(sh.index - i) <= 5)
-    );
-    let isLocalPeak = true;
-    for (let w = Math.max(0, i - 3); w <= Math.min(sortedCandles.length - 1, i + 3); w++) {
-      if (sortedCandles[w].high > c.high) {
-        isLocalPeak = false;
-        break;
-      }
-    }
-    const isOriginHigh = isSwingHigh || isLocalPeak;
-    const isUpperWickRejection = zoneHeight > 0 && (c.high - Math.max(c.open, c.close)) / zoneHeight >= 0.25;
-
-    let priorHighestHigh = Number(c.high);
-    for (let p = Math.max(0, i - 16); p < i; p++) {
-      if (Number(sortedCandles[p].high) > priorHighestHigh) priorHighestHigh = Number(sortedCandles[p].high);
-    }
-    const priorBearishLeg = priorHighestHigh - Number(c.high) >= atr * 0.75;
-    const hasPriorBearBos = bosList.some((b: any) => b.type === 'BEARISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25));
-
-    if (isUpCandle || isOriginHigh || isUpperWickRejection || baseInfo.isBase) {
+    const supplyOrigin = evaluateOrderBlockOrigin(sortedCandles, i, 'SELL', {
+      atr,
+      swingHighs,
+      swingLows,
+      hasFormingCandle: options.hasFormingCandle
+    });
+    if (supplyOrigin.valid) {
       const { high: obHigh, low: obLow } = computeOrderBlockBounds(c, 'SELL', zoneBoundaryMode, minZoneHeight);
       const invalidation = Number((obHigh + buffer).toFixed(5));
+      const disp = evaluateStructuralDisplacement(sortedCandles, i, obHigh, obLow, invalidation, 'SELL', {
+        atr,
+        buffer,
+        swingHighs,
+        swingLows,
+        fairValueGaps: fvgs,
+        bosList,
+        chochList,
+        hasFormingCandle: options.hasFormingCandle
+      });
 
-      let displacementIdx = -1;
-      let hasStructuralBreak = false;
-      let causedBos = false;
-      let causedChoch = false;
-      let lowestLow = obLow;
-      const zoneRange = Math.max(obHigh - obLow, atr * 0.1);
-      const dispLimit = Math.min(sortedCandles.length, i + 24);
-
-      for (let d = i + 1; d < dispLimit; d++) {
-        const dc = sortedCandles[d];
-        if (dc.close > invalidation) {
-          break;
-        }
-        if (dc.low < lowestLow) lowestLow = dc.low;
-        const dispExpansion = obLow - dc.close;
-        const dispBody = dc.open - dc.close;
-
-        const hasDecisiveExpansion =
-          (dispExpansion >= Math.max(atr * 0.65, buffer * 1.2) && dispBody >= atr * 0.25) ||
-          dispExpansion >= atr * 0.9;
-        const brokeSwingLow = swingLows.some(
-          (sl: any) => sl.index < d && sl.index >= Math.max(0, i - 30) && dc.close < sl.price
-        );
-        const matchBos = bosList.some((b: any) => b.type === 'BEARISH_BOS' && b.candleIndex >= i && b.candleIndex <= d);
-        const matchChoch = chochList.some((ch: any) => ch.type === 'BEARISH_CHOCH' && ch.candleIndex >= i && ch.candleIndex <= d);
-        const createdFvg = fvgs.some(
-          (f: any) => f.type === 'BEARISH_FVG' && f.candleIndex >= i && f.candleIndex <= d
-        );
-
-        if (matchBos || brokeSwingLow) causedBos = true;
-        if (matchChoch) causedChoch = true;
-
-        if (displacementIdx === -1 && (hasDecisiveExpansion || brokeSwingLow || matchBos || matchChoch || createdFvg)) {
-          displacementIdx = d;
-          hasStructuralBreak = brokeSwingLow || matchBos || matchChoch || createdFvg;
-        } else if (brokeSwingLow || matchBos || matchChoch || createdFvg) {
-          hasStructuralBreak = true;
-        }
-      }
-
-      for (let d = dispLimit; d < sortedCandles.length; d++) {
-        if (sortedCandles[d].close > invalidation) break;
-        if (sortedCandles[d].low < lowestLow) lowestLow = sortedCandles[d].low;
-      }
-
-      const maxDisplacement = obLow - lowestLow;
-      if (displacementIdx === -1 && maxDisplacement >= Math.max(atr * 0.95, zoneRange * 1.2)) {
-        displacementIdx = i + 1;
-      }
-
-      const hasMeaningfulDeparture = hasStructuralBreak
-        ? maxDisplacement >= Math.max(atr * 0.55, zoneRange * 0.9)
-        : maxDisplacement >= Math.max(atr * 0.85, zoneRange * 1.15);
-
-      if (displacementIdx !== -1 && hasMeaningfulDeparture) {
+      if (disp.valid) {
         let isInvalidated = false;
         let tapCount = 0;
-        let priorTapCount = 0;
-        for (let k = displacementIdx + 1; k < sortedCandles.length; k++) {
-          if (sortedCandles[k].close > invalidation) {
+        let maxWickPct = 0;
+        let maxBodyPct = 0;
+        let closedBeyondMid = false;
+        const obHeight = Math.max(0.00001, obHigh - obLow);
+        const midpoint = obLow + obHeight * 0.5;
+        for (let k = disp.displacementIdx + 1; k < effectiveEnd; k++) {
+          const kc = sortedCandles[k];
+          if (Number(kc.close) > invalidation) {
             isInvalidated = true;
             break;
           }
-          if (sortedCandles[k].high >= obLow) {
+          if (Number(kc.high) >= obLow) {
             tapCount++;
-            if (k < sortedCandles.length - 2) priorTapCount++;
+            const bodyHigh = Math.max(Number(kc.open), Number(kc.close));
+            const wickPct = Math.max(0, Math.min(100, ((Number(kc.high) - obLow) / obHeight) * 100));
+            const bodyPct = Math.max(0, Math.min(100, ((bodyHigh - obLow) / obHeight) * 100));
+            maxWickPct = Math.max(maxWickPct, wickPct);
+            maxBodyPct = Math.max(maxBodyPct, bodyPct);
+            if (Number(kc.close) > midpoint) closedBeyondMid = true;
           }
         }
-        const isMitigated = priorTapCount >= 2 || tapCount >= 3;
-        const isContinuation = !isOriginHigh && (priorBearishLeg || hasPriorBearBos);
-        const zoneSubType: DetectedOrderBlock['zoneSubType'] = causedChoch
+        const isMitigated =
+          maxBodyPct >= 85 ||
+          maxWickPct >= 100 ||
+          (closedBeyondMid && maxBodyPct >= 65) ||
+          (tapCount >= 3 && Math.max(maxWickPct, maxBodyPct) >= 60);
+
+        let priorHighestHigh = Number(c.high);
+        for (let p = Math.max(0, i - 16); p < i; p++) {
+          if (Number(sortedCandles[p].high) > priorHighestHigh) priorHighestHigh = Number(sortedCandles[p].high);
+        }
+        const priorBearishLeg = priorHighestHigh - Number(c.high) >= atr * 0.75;
+        const hasPriorBearBos = bosList.some((b: any) => b.type === 'BEARISH_BOS' && b.candleIndex < i && b.candleIndex >= Math.max(0, i - 25));
+        const isContinuation = !supplyOrigin.isOriginSwing && (priorBearishLeg || hasPriorBearBos);
+
+        const zoneSubType: DetectedOrderBlock['zoneSubType'] = disp.causedChoch
           ? 'CHOCH_ORIGIN'
-          : causedBos
+          : disp.causedBos
           ? 'BOS_ORIGIN'
-          : isOriginHigh
+          : supplyOrigin.isOriginSwing
           ? 'REVERSAL_ORIGIN'
           : isContinuation
           ? 'CONTINUATION'
-          : baseInfo.isBase
+          : supplyOrigin.baseInfo.isBase
           ? 'CONSOLIDATION_BASE'
           : 'REVERSAL_ORIGIN';
 
         if (!isInvalidated && (!enforceUnmitigated || !isMitigated) && activePrice <= obHigh + buffer * 0.5) {
           const isTappedNow =
             (activePrice >= obLow && activePrice <= obHigh) ||
-            (latestCandle.high >= obLow && latestCandle.close <= invalidation);
-          const displacementAtrRatio = maxDisplacement / Math.max(0.0001, atr);
-          const displacementScore = Math.min(35, Math.round(displacementAtrRatio * 8));
-          const originBonus = isOriginHigh ? 30 : (isContinuation ? 22 : (baseInfo.isBase ? 20 : 0));
-          const structuralBonus = causedChoch ? 24 : (hasStructuralBreak ? 20 : 0);
-          const freshnessBonus = tapCount === 0 ? 15 : 10;
+            (Number(latestClosedCandle.high) >= obLow && Number(latestClosedCandle.close) <= invalidation);
+          const displacementScore = Math.min(35, Math.round(disp.displacementAtrRatio * 8));
+          const originBonus = supplyOrigin.isOriginSwing ? 30 : (isContinuation ? 22 : (supplyOrigin.baseInfo.isBase ? 20 : 0));
+          const structuralBonus = disp.causedChoch ? 24 : (disp.hasStructuralBreak ? 20 : 0);
+          const freshnessBonus = tapCount === 0 ? 20 : (maxWickPct < 25 && maxBodyPct < 20 ? 8 : 0);
           const distanceInAtr = Math.abs(obLow - activePrice) / Math.max(0.0001, atr);
           const proximityScore = Math.max(0, 15 - distanceInAtr);
           const strength = Math.round(Math.min(100, displacementScore + originBonus + structuralBonus + freshnessBonus + proximityScore));
@@ -422,11 +736,11 @@ export function detectOrderBlocks(
             low: obLow,
             invalidationLevel: invalidation,
             candleIndex: i,
-            displacementIndex: displacementIdx,
-            displacement: Number(maxDisplacement.toFixed(5)),
-            displacementAtrRatio: Number(displacementAtrRatio.toFixed(2)),
-            hasStructuralBreak,
-            isOriginSwing: isOriginHigh,
+            displacementIndex: disp.displacementIdx,
+            displacement: disp.maxDisplacement,
+            displacementAtrRatio: disp.displacementAtrRatio,
+            hasStructuralBreak: disp.hasStructuralBreak,
+            isOriginSwing: supplyOrigin.isOriginSwing,
             tapCount,
             isMitigated,
             isInvalidated,
@@ -435,17 +749,29 @@ export function detectOrderBlocks(
             timestamp: c.timestamp,
             zoneCategory: 'SUPPLY_DEMAND',
             zoneSubType,
-            causedBos,
-            causedChoch,
+            causedBos: disp.causedBos,
+            causedChoch: disp.causedChoch,
             isContinuation,
             isFresh: tapCount === 0,
-            originBaseCount: baseInfo.baseCount,
-            originBaseStartTimestamp: baseInfo.baseStartTimestamp,
+            originBaseCount: supplyOrigin.baseInfo.baseCount,
+            originBaseStartTimestamp: supplyOrigin.baseInfo.baseStartTimestamp,
+            originType: supplyOrigin.originType,
+            createdFvg: disp.createdFvg,
+            displacementQuality: {
+              bodyToRangeRatio: disp.bodyToRangeRatio,
+              closePositionPct: disp.closePositionPct,
+              directionalConsistency: disp.directionalConsistency,
+              consecutiveDirectionalBars: disp.consecutiveDirectionalBars,
+              displacementAtrRatio: disp.displacementAtrRatio,
+              hasStructuralBreak: disp.hasStructuralBreak,
+              causedBos: disp.causedBos,
+              causedChoch: disp.causedChoch,
+              createdFvg: disp.createdFvg
+            },
             evidence: [
               `Supply Zone [${obLow} - ${obHigh}] (${zoneSubType})`,
-              `Displacement -${displacementAtrRatio.toFixed(2)} ATR`,
-              causedChoch ? 'Confirmed Bearish CHOCH Origin' : causedBos ? 'Confirmed Bearish BOS Origin' : (isContinuation ? 'Bearish Trend Continuation Supply' : 'Impulsive Departure'),
-              baseInfo.isBase ? `Consolidation Base (${baseInfo.baseCount} candles)` : 'Single Origin Candle',
+              ...disp.evidence,
+              supplyOrigin.baseInfo.isBase ? `Consolidation Base (${supplyOrigin.baseInfo.baseCount} candles)` : `Origin: ${supplyOrigin.originType}`,
               isMitigated ? `Mitigated (${tapCount} taps)` : `Fresh/Unmitigated (${tapCount} taps)`
             ]
           });
@@ -487,15 +813,17 @@ function runOrderBlockConcept(
       bosList: ctx.marketStructure.BOS || [],
       chochList: ctx.marketStructure.CHOCH || [],
       enforceUnmitigated,
-      zoneBoundaryMode
+      zoneBoundaryMode,
+      hasFormingCandle: Boolean(ctx.marketStructure?.hasFormingCandle)
     });
     ctx.marketStructure._detectedOrderBlocks = allObs;
   }
 
   const filtered = directionFilter ? allObs.filter(ob => ob.direction === directionFilter) : allObs;
   const freshObs = enforceUnmitigated ? filtered.filter(ob => !ob.isMitigated && !ob.isInvalidated) : filtered;
+  const freshOnly = freshObs.filter(ob => ob.isFresh);
   const tappedObs = freshObs.filter(ob => ob.isTappedNow);
-  const bestOb = tappedObs[0] || freshObs[0];
+  const bestOb = freshOnly[0] || freshObs[0] || tappedObs[0];
 
   const zoneTapped = Boolean(
     tappedObs.length > 0 ||

@@ -212,6 +212,8 @@ export interface ExecuteBlueprintOptions {
   now?: Date;
   existingMarketStructure?: Record<string, any>;
   zoneBoundaryMode?: ZoneBoundaryMode;
+  hasFormingCandle?: boolean;
+  minSwingProminenceAtr?: number;
   /**
    * Optional explicit override of which module IDs to run (defaults to blueprint.activatedModuleIds).
    */
@@ -239,6 +241,10 @@ export function executeStrategyBlueprint(
     : blueprint.activatedModuleIds;
 
   const sortedCandles = sortCandlesChronological(candles);
+  const hasFormingCandle = Boolean(options.hasFormingCandle ?? options.existingMarketStructure?.hasFormingCandle);
+  const closedCandles = hasFormingCandle && sortedCandles.length > 1
+    ? sortedCandles.slice(0, sortedCandles.length - 1)
+    : sortedCandles;
   const latestCandle = sortedCandles[sortedCandles.length - 1] || {
     timestamp: new Date().toISOString(),
     open: 0,
@@ -257,16 +263,21 @@ export function executeStrategyBlueprint(
   const needsAtr = activeModuleObjects.some(m => m.requiresAtr !== false);
   const needsSwings = activeModuleObjects.some(m => m.requiresSwings === true);
 
-  const atr = sortedCandles.length >= 2 && needsAtr ? computeAtr(sortedCandles, 14) : 0;
+  const atr = closedCandles.length >= 2 && needsAtr ? computeAtr(closedCandles, 14) : 0;
   let swingHighs: FractalSwing[] = [];
   let swingLows: FractalSwing[] = [];
-  if (sortedCandles.length >= 5 && needsSwings) {
-    const swings = detectFractalSwings(sortedCandles, 2);
+  if (closedCandles.length >= 5 && needsSwings) {
+    const swings = detectFractalSwings(sortedCandles, 2, {
+      hasFormingCandle,
+      atr,
+      minProminenceAtr: options.minSwingProminenceAtr,
+      timeframe: options.timeframe || options.existingMarketStructure?.timeframe
+    });
     swingHighs = swings.swingHighs;
     swingLows = swings.swingLows;
   }
 
-  const volumes = sortedCandles.map(c => Number(c.volume || 0));
+  const volumes = closedCandles.map(c => Number(c.volume || 0));
   const avgVol = volumes.length > 0 ? volumes.reduce((a, b) => a + b, 0) / volumes.length : 0;
   const latestVol = volumes.length > 0 ? volumes[volumes.length - 1] : 0;
 
@@ -282,6 +293,7 @@ export function executeStrategyBlueprint(
     orderBlocks: [],
     BOS: [],
     CHOCH: [],
+    wickSweeps: [],
     liquiditySweeps: [],
     candlePatterns: [],
     volumeInformation: {
@@ -295,6 +307,7 @@ export function executeStrategyBlueprint(
     },
     latestCandles: sortedCandles.slice(-20),
     ...(options.existingMarketStructure || {}),
+    hasFormingCandle,
     zoneBoundaryMode: normalizeZoneBoundaryMode(
       options.zoneBoundaryMode ?? options.existingMarketStructure?.zoneBoundaryMode
     )

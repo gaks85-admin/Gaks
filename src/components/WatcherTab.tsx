@@ -100,6 +100,7 @@ export interface WatcherTabProps {
     markedZones?: any[];
     srLevels?: any[];
   } | null;
+  persistedZones?: any[];
   onResolveTrade?: (watcherId: string, resolutionType: 'TP_HIT' | 'SL_HIT' | 'BREAKEVEN' | 'MANUAL_CLOSE', exitPrice?: number) => Promise<void>;
   isResolvingTrade?: boolean;
   userId?: string;
@@ -138,6 +139,7 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
   onGoToSettings,
   activeTrade,
   watcherZone,
+  persistedZones = [],
   onResolveTrade,
   isResolvingTrade = false,
   userId,
@@ -592,7 +594,37 @@ export const WatcherTab: React.FC<WatcherTabProps> = ({
             candles={zoneChartCandles.length > 0 ? zoneChartCandles : (matchingMonitoredPair?.candles || [])}
             primaryZone={typeof watcherZone.high === 'number' && typeof watcherZone.low === 'number' ? (watcherZone as any) : null}
             markedZones={Array.isArray(watcherZone.markedZones) ? watcherZone.markedZones : undefined}
+            persistedZones={Array.isArray(persistedZones) && persistedZones.length > 0 ? persistedZones : undefined}
             srLevels={Array.isArray(watcherZone.srLevels) ? watcherZone.srLevels : undefined}
+            currentPrice={matchingMonitoredPair?.price}
+            loading={isLoadingZoneCandles}
+          />
+        </div>
+      )}
+
+      {/* Persisted Multi-Zone View (Retained even when primary watchers.zone_data is cleared) */}
+      {isWatcherActive && watcherTradeStatus !== 'ACTIVE' && !watcherZone && Array.isArray(persistedZones) && persistedZones.length > 0 && (
+        <div className="p-5 rounded-3xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40 space-y-4 animate-fade-in">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Target className="w-4 h-4 text-zinc-500" />
+              <span className="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-white">
+                Persisted Zone Map
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 border-zinc-300 dark:border-zinc-700">
+                {persistedZones.length} Stored
+              </span>
+            </div>
+            <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+              No active primary execution zone selected; persisted zones remain tracked.
+            </span>
+          </div>
+          <SupplyDemandChart
+            pair={watcherSearch || matchingMonitoredPair?.symbol || 'MARKET'}
+            timeframe={watcherTimeframe || matchingMonitoredPair?.timeframe || 'H1'}
+            candles={zoneChartCandles.length > 0 ? zoneChartCandles : (matchingMonitoredPair?.candles || [])}
+            primaryZone={null}
+            persistedZones={persistedZones}
             currentPrice={matchingMonitoredPair?.price}
             loading={isLoadingZoneCandles}
           />

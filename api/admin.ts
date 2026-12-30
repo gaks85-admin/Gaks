@@ -42,6 +42,7 @@ import { defaultEconomicEventService } from '../src/lib/economic-event-service.j
 import { runBacktest } from '../src/lib/backtest-engine.js';
 import scanHandler from '../src/lib/watcher-handlers/scan.js';
 import { resolveAuthoritativeAccountConfig } from '../src/lib/account-config-resolver.js';
+import { rowToMarkedZone, MarketZoneRow } from '../src/lib/market-zones-repository.js';
 import {
   runHistoricalReconciliation,
   getStoredReconciliationReport
@@ -1004,8 +1005,42 @@ async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
       }
     }
 
-    // Filter watchers that have zone data or trade signals
-    const zoneWatchers = (watchers || []).filter(w => w.zone_type || w.zone_status !== 'NO_ZONE' || w.entry_price || w.trade_status === 'ACTIVE');
+    // Fetch persisted independent zones from public.market_zones (falls back to watchers.zone_data if table not yet migrated)
+    const persistedZonesByWatcher = new Map<string, any[]>();
+    try {
+      const { data: persistedRows, error: pzErr } = await supabase
+        .from('market_zones')
+        .select('*')
+        .order('is_terminal', { ascending: true })
+        .order('updated_at', { ascending: false })
+        .limit(1000);
+      if (pzErr) {
+        const msg = String(pzErr.message || '').toLowerCase();
+        if (!(pzErr.code === '42P01' || pzErr.code === 'PGRST205' || msg.includes('market_zones'))) {
+          console.error('[Admin Zone History market_zones Error]:', pzErr.message);
+        }
+      } else if (Array.isArray(persistedRows)) {
+        for (const row of persistedRows as MarketZoneRow[]) {
+          if (!row.watcher_id) continue;
+          const mapped = rowToMarkedZone(row);
+          const list = persistedZonesByWatcher.get(row.watcher_id) || [];
+          list.push(mapped);
+          persistedZonesByWatcher.set(row.watcher_id, list);
+        }
+      }
+    } catch (pzEx: any) {
+      console.error('[Admin Zone History market_zones Exception]:', pzEx?.message || pzEx);
+    }
+
+    // Filter watchers that have zone data, persisted market_zones, or trade signals
+    const zoneWatchers = (watchers || []).filter(
+      (w) =>
+        w.zone_type ||
+        w.zone_status !== 'NO_ZONE' ||
+        w.entry_price ||
+        w.trade_status === 'ACTIVE' ||
+        (persistedZonesByWatcher.get(w.id)?.length || 0) > 0
+    );
 
     // Sort by recent signal / tap / mark activity
     zoneWatchers.sort((a, b) => {
@@ -1020,6 +1055,7 @@ async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
 
     const zones = zoneWatchers.map(w => {
       const ev = evalMap.get(w.id);
+      const persistedList = persistedZonesByWatcher.get(w.id) || [];
       return {
         id: w.id,
         watcherId: w.id,
@@ -1062,6 +1098,7 @@ async function zone_history_handler(req: any, res: any, supabaseArg?: any) {
           gateDetails: ev?.decision_snapshot?.decisionChain || []
         },
         markedZones: Array.isArray(w.zone_data?.markedZones) ? w.zone_data.markedZones : [],
+        persistedZones: persistedList.length > 0 ? persistedList : (Array.isArray(w.zone_data?.markedZones) ? w.zone_data.markedZones : []),
         srLevels: Array.isArray(w.zone_data?.srLevels) ? w.zone_data.srLevels : [],
         rawZoneData: w.zone_data
       };
