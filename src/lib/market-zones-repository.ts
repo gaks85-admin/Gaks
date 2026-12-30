@@ -18,6 +18,19 @@ export type MarketZoneState =
   | 'INVALIDATED'
   | 'EXPIRED';
 
+export const ALLOWED_MARKET_ZONE_STATES: ReadonlySet<MarketZoneState> = new Set<MarketZoneState>([
+  'FRESH',
+  'WAITING_FOR_TAP',
+  'TOUCHED_MINIMAL',
+  'ZONE_TAPPED',
+  'AWAITING_REJECTION',
+  'PARTIALLY_MITIGATED',
+  'CONFIRMED',
+  'FULLY_MITIGATED',
+  'INVALIDATED',
+  'EXPIRED'
+]);
+
 export const TERMINAL_MARKET_ZONE_STATES: ReadonlySet<MarketZoneState> = new Set<MarketZoneState>([
   'FULLY_MITIGATED',
   'INVALIDATED',
@@ -108,20 +121,36 @@ export interface MarketZonePersistContext {
   reason?: string | null;
 }
 
+export interface ValidatedZoneEventPayload extends MarketZoneEventRow {
+  from_state: string | null;
+  to_state: MarketZoneState;
+  price: number | null;
+}
+
 export interface MarketZonePersistSingleResult {
   ok: boolean;
   zone: MarketZoneRow | null;
+  zoneKey?: string;
+  eventKey?: string;
   previousState: MarketZoneState | null;
+  fromState?: MarketZoneState | null;
+  toState?: MarketZoneState | null;
   stateChanged: boolean;
   eventRecorded: boolean;
   terminalBlocked: boolean;
+  errorCode?: string;
   error?: string;
 }
 
 export interface MarketZoneBatchPersistResult {
   ok: boolean;
   persistedZones: MarketZoneRow[];
-  failedZones: Array<{ zoneKey: string; error: string }>;
+  failedZones: Array<{
+    zoneKey: string;
+    eventKey?: string;
+    errorCode?: string;
+    error: string;
+  }>;
   eventsRecorded: number;
   terminalBlockedCount: number;
   errors: string[];
@@ -144,26 +173,77 @@ export function getMarketZoneStateRank(state?: string | null): number {
   return STATE_RANK[key] ?? 0;
 }
 
-export function resolveMarketZoneState(zone: MarkedZone): MarketZoneState {
-  const rawStatus = String(zone.status || '').toUpperCase();
-  const rawMit = String(zone.mitigationStatus || '').toUpperCase();
+export function normalizeAndValidateMarketZoneState(raw?: string | null): MarketZoneState | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = String(raw).trim().toUpperCase();
+  if (!cleaned) return null;
+  const aliased =
+    cleaned === 'MITIGATED'
+      ? 'FULLY_MITIGATED'
+      : cleaned === 'EXPIRED_WITHOUT_ENTRY' || cleaned === 'ARCHIVED'
+        ? 'EXPIRED'
+        : cleaned;
+  if (ALLOWED_MARKET_ZONE_STATES.has(aliased as MarketZoneState)) {
+    return aliased as MarketZoneState;
+  }
+  return null;
+}
 
-  if (rawStatus === 'INVALIDATED' || rawMit === 'INVALIDATED' || zone.closedBeyondInvalidation) {
-    return 'INVALIDATED';
+export function tryResolveMarketZoneState(
+  zone?: Partial<MarkedZone> | null
+): { ok: true; state: MarketZoneState } | { ok: false; error: string } {
+  if (!zone || typeof zone !== 'object') {
+    return { ok: false, error: 'Zone object is missing or invalid.' };
   }
-  if (rawStatus === 'FULLY_MITIGATED' || rawStatus === 'MITIGATED' || rawMit === 'FULLY_MITIGATED') {
-    return 'FULLY_MITIGATED';
+
+  const rawStatus = typeof zone.status === 'string' ? zone.status.trim() : '';
+  const rawMit = typeof zone.mitigationStatus === 'string' ? zone.mitigationStatus.trim() : '';
+  const normStatus = rawStatus ? normalizeAndValidateMarketZoneState(rawStatus) : null;
+  const normMit = rawMit ? normalizeAndValidateMarketZoneState(rawMit) : null;
+
+  if (rawStatus && !normStatus) {
+    return { ok: false, error: `Invalid zone lifecycle status: "${rawStatus}".` };
   }
-  if (rawStatus === 'EXPIRED' || rawStatus === 'EXPIRED_WITHOUT_ENTRY' || rawStatus === 'ARCHIVED') {
-    return 'EXPIRED';
+  if (rawMit && !normMit) {
+    return { ok: false, error: `Invalid zone mitigationStatus: "${rawMit}".` };
   }
-  if (rawStatus === 'CONFIRMED') return 'CONFIRMED';
-  if (rawStatus === 'PARTIALLY_MITIGATED' || rawMit === 'PARTIALLY_MITIGATED') return 'PARTIALLY_MITIGATED';
-  if (rawStatus === 'AWAITING_REJECTION') return 'AWAITING_REJECTION';
-  if (rawStatus === 'ZONE_TAPPED') return 'ZONE_TAPPED';
-  if (rawMit === 'TOUCHED_MINIMAL' || (zone.tapCount || 0) > 0) return 'TOUCHED_MINIMAL';
-  if (rawStatus === 'WAITING_FOR_TAP') return 'WAITING_FOR_TAP';
-  return 'FRESH';
+
+  // Explicit terminal invalidation flag takes precedence
+  if (zone.closedBeyondInvalidation === true || normStatus === 'INVALIDATED' || normMit === 'INVALIDATED') {
+    return { ok: true, state: 'INVALIDATED' };
+  }
+  if (normStatus === 'FULLY_MITIGATED' || normMit === 'FULLY_MITIGATED') {
+    return { ok: true, state: 'FULLY_MITIGATED' };
+  }
+  if (normStatus === 'EXPIRED') {
+    return { ok: true, state: 'EXPIRED' };
+  }
+  if (normStatus === 'CONFIRMED') return { ok: true, state: 'CONFIRMED' };
+  if (normStatus === 'PARTIALLY_MITIGATED' || normMit === 'PARTIALLY_MITIGATED') {
+    return { ok: true, state: 'PARTIALLY_MITIGATED' };
+  }
+  if (normStatus === 'AWAITING_REJECTION') return { ok: true, state: 'AWAITING_REJECTION' };
+  if (normStatus === 'ZONE_TAPPED') return { ok: true, state: 'ZONE_TAPPED' };
+  if (normMit === 'TOUCHED_MINIMAL') return { ok: true, state: 'TOUCHED_MINIMAL' };
+  if (normStatus === 'WAITING_FOR_TAP') {
+    return { ok: true, state: (zone.tapCount || 0) > 0 ? 'TOUCHED_MINIMAL' : 'WAITING_FOR_TAP' };
+  }
+  if (normStatus === 'FRESH' || normMit === 'FRESH') {
+    return { ok: true, state: (zone.tapCount || 0) > 0 ? 'TOUCHED_MINIMAL' : 'FRESH' };
+  }
+
+  return {
+    ok: false,
+    error: `Missing required lifecycle state (status and mitigationStatus are empty) for zone ${zone.zoneKey || zone.id || 'UNKNOWN'}.`
+  };
+}
+
+export function resolveMarketZoneState(zone: MarkedZone): MarketZoneState {
+  const resolved = tryResolveMarketZoneState(zone);
+  if (resolved.ok === false) {
+    throw new Error((resolved as { ok: false; error: string }).error);
+  }
+  return resolved.state;
 }
 
 function stateToZoneStatus(state: MarketZoneState): ZoneStatus {
@@ -209,6 +289,172 @@ export function buildZoneEventKey(
 ): string {
   const normalizedCandle = normalizeCandleTimestamp(candleTime) || '';
   return `${zoneKey}|${previousState || 'NONE'}|${newState}|${normalizedCandle}`;
+}
+
+export function buildValidatedZoneEventPayload(params: {
+  zoneId: string;
+  watcherId: string;
+  userId: string;
+  zoneKey: string;
+  previousState: string | null | undefined;
+  newState: string | null | undefined;
+  candleTime?: string | null;
+  priceAtTransition?: number | null;
+  mitigationPct?: number | null;
+  reason?: string | null;
+  eventKey?: string | null;
+}):
+  | { ok: true; payload: ValidatedZoneEventPayload }
+  | { ok: false; errorCode: string; error: string } {
+  const zoneId = typeof params.zoneId === 'string' ? params.zoneId.trim() : '';
+  const watcherId = typeof params.watcherId === 'string' ? params.watcherId.trim() : '';
+  const userId = typeof params.userId === 'string' ? params.userId.trim() : '';
+  const zoneKey = typeof params.zoneKey === 'string' ? params.zoneKey.trim() : '';
+
+  if (!zoneId || !watcherId || !userId || !zoneKey) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_EVENT_IDENTITY',
+      error: `Missing required event identity fields (zoneId=${zoneId || 'EMPTY'}, watcherId=${watcherId || 'EMPTY'}, userId=${userId || 'EMPTY'}, zoneKey=${zoneKey || 'EMPTY'}).`
+    };
+  }
+
+  const normalizedToState = normalizeAndValidateMarketZoneState(params.newState);
+  if (!normalizedToState) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_TO_STATE',
+      error: `Missing or invalid target lifecycle state (to_state/new_state=${JSON.stringify(params.newState ?? null)}) for zone ${zoneKey}.`
+    };
+  }
+
+  const rawFrom = params.previousState === null || params.previousState === undefined ? '' : String(params.previousState).trim();
+  let normalizedFromState: MarketZoneState | null = null;
+  if (rawFrom) {
+    normalizedFromState = normalizeAndValidateMarketZoneState(rawFrom);
+    if (!normalizedFromState) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_FROM_STATE',
+        error: `Invalid previous lifecycle state (from_state/previous_state=${JSON.stringify(params.previousState)}) for zone ${zoneKey}.`
+      };
+    }
+  }
+
+  const candleIso = normalizeCandleTimestamp(params.candleTime) || null;
+  const priceNum =
+    typeof params.priceAtTransition === 'number' && Number.isFinite(params.priceAtTransition)
+      ? params.priceAtTransition
+      : null;
+  const mitigationNum =
+    typeof params.mitigationPct === 'number' && Number.isFinite(params.mitigationPct)
+      ? Math.max(0, Math.min(100, params.mitigationPct))
+      : null;
+  const reasonText =
+    typeof params.reason === 'string' && params.reason.trim()
+      ? params.reason.trim()
+      : normalizedFromState === null
+        ? 'Zone discovered and persisted'
+        : 'Lifecycle state transition';
+  const eventKey =
+    typeof params.eventKey === 'string' && params.eventKey.trim()
+      ? params.eventKey.trim()
+      : buildZoneEventKey(zoneKey, normalizedFromState, normalizedToState, candleIso);
+
+  return {
+    ok: true,
+    payload: {
+      zone_id: zoneId,
+      watcher_id: watcherId,
+      user_id: userId,
+      // Canonical Stage 2 columns
+      previous_state: normalizedFromState,
+      new_state: normalizedToState,
+      price_at_transition: priceNum,
+      // Legacy production schema compatibility columns (explicitly mapped)
+      from_state: normalizedFromState,
+      to_state: normalizedToState,
+      price: priceNum,
+      candle_time: candleIso,
+      mitigation_pct: mitigationNum,
+      reason: reasonText,
+      event_key: eventKey
+    }
+  };
+}
+
+function detectMissingSchemaColumn(error: any, candidateColumns: string[]): string | null {
+  const code = String(error?.code || '');
+  if (code !== 'PGRST204' && code !== '42703') return null;
+  const msg = String(error?.message || error?.details || '');
+  for (const col of candidateColumns) {
+    const pattern = new RegExp(`['"\`]${col}['"\`]|\\bcolumn\\s+(?:\\w+\\.)?${col}\\b`, 'i');
+    if (pattern.test(msg)) {
+      return col;
+    }
+  }
+  return null;
+}
+
+const EVENT_OPTIONAL_COMPAT_COLUMNS = [
+  'from_state',
+  'to_state',
+  'price',
+  'previous_state',
+  'new_state',
+  'price_at_transition'
+];
+
+async function insertMarketZoneEventWithSchemaCompat(
+  supabase: any,
+  initialPayload: ValidatedZoneEventPayload
+): Promise<{ ok: true } | { ok: false; errorCode: string; error: string }> {
+  const payload: Record<string, any> = { ...initialPayload };
+  const stripped = new Set<string>();
+
+  for (let attempt = 0; attempt <= EVENT_OPTIONAL_COMPAT_COLUMNS.length; attempt++) {
+    const { error } = await supabase
+      .from('market_zone_events')
+      .upsert(payload, { onConflict: 'zone_id,event_key', ignoreDuplicates: true });
+
+    if (!error) {
+      return { ok: true };
+    }
+
+    const missingCol = detectMissingSchemaColumn(
+      error,
+      EVENT_OPTIONAL_COMPAT_COLUMNS.filter((c) => !stripped.has(c) && c in payload)
+    );
+
+    if (!missingCol) {
+      return {
+        ok: false,
+        errorCode: String(error?.code || 'EVENT_INSERT_FAILED'),
+        error: error?.message || String(error)
+      };
+    }
+
+    // Never drop BOTH target state columns — at least one of to_state / new_state must remain.
+    const wouldDropAllTargetStates =
+      (missingCol === 'to_state' && !('new_state' in payload)) ||
+      (missingCol === 'new_state' && !('to_state' in payload));
+    if (wouldDropAllTargetStates) {
+      return {
+        ok: false,
+        errorCode: 'SCHEMA_MISSING_STATE_COLUMN',
+        error: `market_zone_events is missing both new_state and to_state columns (${error?.message || ''}).`
+      };
+    }
+
+    delete payload[missingCol];
+    stripped.add(missingCol);
+  }
+
+  return {
+    ok: false,
+    errorCode: 'EVENT_INSERT_RETRY_EXHAUSTED',
+    error: 'Exhausted column-compatibility retries while inserting market_zone_events row.'
+  };
 }
 
 export function ensureDeterministicZoneKey(
@@ -585,10 +831,57 @@ export async function persistMarketZone(
       ok: false,
       zone: null,
       previousState: null,
+      fromState: null,
+      toState: null,
       stateChanged: false,
       eventRecorded: false,
       terminalBlocked: false,
+      errorCode: 'INVALID_PERSIST_CONTEXT',
       error: 'Missing supabase client, watcherId, or userId.'
+    };
+  }
+
+  const candidateKey =
+    zone && typeof zone.high === 'number' && typeof zone.low === 'number'
+      ? ensureDeterministicZoneKey(zone, ctx.symbol, ctx.timeframe)
+      : (zone?.zoneKey || zone?.id || 'UNKNOWN');
+
+  // Strict pre-persistence lifecycle state validation (never fabricates FRESH)
+  const resolvedState = tryResolveMarketZoneState(zone);
+  if (resolvedState.ok === false) {
+    const stateError = (resolvedState as { ok: false; error: string }).error;
+    const errMsg = `Zone ${candidateKey}: ${stateError}`;
+    console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} key=${candidateKey} code=INVALID_ZONE_STATE: ${stateError}`);
+    return {
+      ok: false,
+      zone: null,
+      zoneKey: candidateKey,
+      previousState: null,
+      fromState: null,
+      toState: null,
+      stateChanged: false,
+      eventRecorded: false,
+      terminalBlocked: false,
+      errorCode: 'INVALID_ZONE_STATE',
+      error: errMsg
+    };
+  }
+
+  if (typeof zone.high !== 'number' || typeof zone.low !== 'number' || !Number.isFinite(zone.high) || !Number.isFinite(zone.low)) {
+    const errMsg = `Zone ${candidateKey}: invalid zone price boundaries (high=${zone.high}, low=${zone.low}).`;
+    console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} key=${candidateKey} code=INVALID_ZONE_BOUNDS: ${errMsg}`);
+    return {
+      ok: false,
+      zone: null,
+      zoneKey: candidateKey,
+      previousState: null,
+      fromState: null,
+      toState: resolvedState.state,
+      stateChanged: false,
+      eventRecorded: false,
+      terminalBlocked: false,
+      errorCode: 'INVALID_ZONE_BOUNDS',
+      error: errMsg
     };
   }
 
@@ -604,10 +897,10 @@ export async function persistMarketZone(
     row.trade_block_reason ||
     row.reasoning ||
     'Zone lifecycle synchronized';
+  const expectedEventKey = buildZoneEventKey(row.zone_key, null, row.state, candleIso);
 
   try {
     if (typeof supabase.rpc === 'function') {
-      const eventKey = buildZoneEventKey(row.zone_key, null, row.state, candleIso);
       const { data: rpcData, error: rpcError } = await supabase.rpc('upsert_market_zone_atomic', {
         p_zone: row,
         p_event_key: null, // Let RPC compute exact (prev_state -> new_state) key under FOR UPDATE lock
@@ -617,10 +910,36 @@ export async function persistMarketZone(
       });
 
       if (!rpcError && rpcData && rpcData.zone) {
+        const savedZone = rpcData.zone as MarketZoneRow;
+        const normalizedPrev = rpcData.previous_state
+          ? normalizeAndValidateMarketZoneState(rpcData.previous_state)
+          : null;
+        const normalizedSaved = normalizeAndValidateMarketZoneState(savedZone.state);
+        if (!normalizedSaved) {
+          const errMsg = `zoneKey=${savedZone.zone_key || row.zone_key}: atomic RPC returned invalid saved state "${savedZone.state}".`;
+          console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} ${errMsg}`);
+          return {
+            ok: false,
+            zone: savedZone,
+            zoneKey: savedZone.zone_key || row.zone_key,
+            eventKey: expectedEventKey,
+            previousState: normalizedPrev,
+            fromState: normalizedPrev,
+            toState: null,
+            stateChanged: false,
+            eventRecorded: false,
+            terminalBlocked: Boolean(rpcData.terminal_blocked),
+            errorCode: 'INVALID_SAVED_STATE',
+            error: errMsg
+          };
+        }
         return {
           ok: true,
-          zone: rpcData.zone as MarketZoneRow,
-          previousState: (rpcData.previous_state || null) as MarketZoneState | null,
+          zone: savedZone,
+          zoneKey: savedZone.zone_key || row.zone_key,
+          previousState: normalizedPrev,
+          fromState: normalizedPrev,
+          toState: normalizedSaved,
           stateChanged: Boolean(rpcData.state_changed),
           eventRecorded: Boolean(rpcData.event_recorded),
           terminalBlocked: Boolean(rpcData.terminal_blocked)
@@ -631,15 +950,22 @@ export async function persistMarketZone(
       const rpcMsg = String(rpcError?.message || '').toLowerCase();
       const rpcMissing = rpcError?.code === 'PGRST202' || rpcMsg.includes('upsert_market_zone_atomic');
       if (rpcError && !rpcMissing) {
-        console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} key=${row.zone_key}: ${rpcError.message}`);
+        const errCode = String(rpcError?.code || 'RPC_PERSIST_ERROR');
+        const errDetail = `zoneKey=${row.zone_key} eventKey=${expectedEventKey} toState=${row.state}: ${rpcError.message}`;
+        console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} ${errDetail}`);
         return {
           ok: false,
           zone: null,
+          zoneKey: row.zone_key,
+          eventKey: expectedEventKey,
           previousState: null,
+          fromState: null,
+          toState: row.state,
           stateChanged: false,
           eventRecorded: false,
           terminalBlocked: false,
-          error: rpcError.message || `Atomic upsert failed for ${eventKey}`
+          errorCode: errCode,
+          error: errDetail
         };
       }
     }
@@ -653,20 +979,44 @@ export async function persistMarketZone(
       .limit(1);
 
     if (selectErr) {
+      const errCode = String(selectErr?.code || 'ZONE_SELECT_ERROR');
       console.error(`[MARKET_ZONES PERSIST SELECT ERROR] Watcher ${ctx.watcherId} key=${row.zone_key}: ${selectErr.message}`);
       return {
         ok: false,
         zone: null,
+        zoneKey: row.zone_key,
         previousState: null,
+        fromState: null,
+        toState: row.state,
         stateChanged: false,
         eventRecorded: false,
         terminalBlocked: false,
-        error: selectErr.message
+        errorCode: errCode,
+        error: `zoneKey=${row.zone_key}: ${selectErr.message}`
       };
     }
 
     const existing = Array.isArray(existingRows) && existingRows.length > 0 ? (existingRows[0] as MarketZoneRow) : null;
-    const prevState = existing ? (existing.state as MarketZoneState) : null;
+    const prevStateRaw = existing ? existing.state : null;
+    const prevState = prevStateRaw ? normalizeAndValidateMarketZoneState(prevStateRaw) : null;
+    if (prevStateRaw && !prevState) {
+      const errMsg = `zoneKey=${row.zone_key}: existing persisted state "${prevStateRaw}" is invalid.`;
+      console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} ${errMsg}`);
+      return {
+        ok: false,
+        zone: null,
+        zoneKey: row.zone_key,
+        previousState: null,
+        fromState: null,
+        toState: row.state,
+        stateChanged: false,
+        eventRecorded: false,
+        terminalBlocked: false,
+        errorCode: 'INVALID_EXISTING_STATE',
+        error: errMsg
+      };
+    }
+
     const existingTerminal = Boolean(existing && (existing.is_terminal || isTerminalMarketZoneState(existing.state)));
     const terminalBlocked = Boolean(existingTerminal && (row.state !== existing!.state || !row.is_terminal));
 
@@ -678,53 +1028,100 @@ export async function persistMarketZone(
       .select('*');
 
     if (upsertErr || !Array.isArray(savedRows) || savedRows.length === 0) {
+      const errCode = String(upsertErr?.code || 'ZONE_UPSERT_ERROR');
       const errMsg = upsertErr?.message || 'Upsert returned no rows.';
       console.error(`[MARKET_ZONES PERSIST UPSERT ERROR] Watcher ${ctx.watcherId} key=${row.zone_key}: ${errMsg}`);
       return {
         ok: false,
         zone: null,
+        zoneKey: row.zone_key,
         previousState: prevState,
+        fromState: prevState,
+        toState: row.state,
         stateChanged: false,
         eventRecorded: false,
         terminalBlocked,
-        error: errMsg
+        errorCode: errCode,
+        error: `zoneKey=${row.zone_key}: ${errMsg}`
       };
     }
 
     const saved = savedRows[0] as MarketZoneRow;
-    const stateChanged = !existing || prevState !== saved.state;
+    const validatedSavedState = normalizeAndValidateMarketZoneState(saved.state);
+    if (!validatedSavedState) {
+      const errMsg = `zoneKey=${saved.zone_key || row.zone_key}: saved zone returned invalid lifecycle state "${saved.state}".`;
+      console.error(`[MARKET_ZONES PERSIST ERROR] Watcher ${ctx.watcherId} ${errMsg}`);
+      return {
+        ok: false,
+        zone: saved,
+        zoneKey: saved.zone_key || row.zone_key,
+        previousState: prevState,
+        fromState: prevState,
+        toState: null,
+        stateChanged: false,
+        eventRecorded: false,
+        terminalBlocked,
+        errorCode: 'INVALID_SAVED_STATE',
+        error: errMsg
+      };
+    }
+
+    const stateChanged = !existing || prevState !== validatedSavedState;
     let eventRecorded = false;
 
     if (stateChanged && saved.id) {
-      const eventKey = buildZoneEventKey(saved.zone_key, prevState, saved.state, candleIso);
-      const { error: evtErr } = await supabase
-        .from('market_zone_events')
-        .upsert(
-          {
-            zone_id: saved.id,
-            watcher_id: saved.watcher_id,
-            user_id: saved.user_id,
-            previous_state: prevState,
-            new_state: saved.state,
-            candle_time: candleIso,
-            price_at_transition: priceNum,
-            mitigation_pct: saved.mitigation_pct,
-            reason: reasonText,
-            event_key: eventKey
-          },
-          { onConflict: 'zone_id,event_key', ignoreDuplicates: true }
-        );
+      const eventKey = buildZoneEventKey(saved.zone_key, prevState, validatedSavedState, candleIso);
+      const eventBuild = buildValidatedZoneEventPayload({
+        zoneId: saved.id,
+        watcherId: saved.watcher_id,
+        userId: saved.user_id,
+        zoneKey: saved.zone_key,
+        previousState: prevState,
+        newState: validatedSavedState,
+        candleTime: candleIso,
+        priceAtTransition: priceNum,
+        mitigationPct: saved.mitigation_pct,
+        reason: reasonText,
+        eventKey
+      });
 
-      if (evtErr) {
-        console.error(`[MARKET_ZONE_EVENTS WRITE ERROR] Zone ${saved.id}: ${evtErr.message}`);
+      if (eventBuild.ok === false) {
+        const buildErr = eventBuild as { ok: false; errorCode: string; error: string };
+        console.error(`[MARKET_ZONE_EVENTS VALIDATION ERROR] Zone ${saved.id} key=${saved.zone_key} eventKey=${eventKey}: ${buildErr.error}`);
         return {
           ok: false,
           zone: saved,
+          zoneKey: saved.zone_key,
+          eventKey,
           previousState: prevState,
+          fromState: prevState,
+          toState: validatedSavedState,
           stateChanged,
           eventRecorded: false,
           terminalBlocked,
-          error: `Zone saved but transition event failed: ${evtErr.message}`
+          errorCode: buildErr.errorCode,
+          error: `Zone saved but transition event invalid (zoneKey=${saved.zone_key}, eventKey=${eventKey}): ${buildErr.error}`
+        };
+      }
+
+      const evtPayload = (eventBuild as { ok: true; payload: ValidatedZoneEventPayload }).payload;
+      const evtRes = await insertMarketZoneEventWithSchemaCompat(supabase, evtPayload);
+      if (evtRes.ok === false) {
+        const insertErr = evtRes as { ok: false; errorCode: string; error: string };
+        console.error(`[MARKET_ZONE_EVENTS WRITE ERROR] Zone ${saved.id} key=${saved.zone_key} eventKey=${evtPayload.event_key}: ${insertErr.error}`);
+        return {
+          ok: false,
+          zone: saved,
+          zoneKey: saved.zone_key,
+          eventKey: evtPayload.event_key,
+          previousState: prevState,
+          fromState: prevState,
+          toState: validatedSavedState,
+          stateChanged,
+          eventRecorded: false,
+          terminalBlocked,
+          errorCode: insertErr.errorCode,
+          error: `Zone saved but transition event failed (zoneKey=${saved.zone_key}, eventKey=${evtPayload.event_key}, toState=${validatedSavedState}): ${insertErr.error}`
         };
       }
       eventRecorded = true;
@@ -733,7 +1130,10 @@ export async function persistMarketZone(
     return {
       ok: true,
       zone: saved,
+      zoneKey: saved.zone_key,
       previousState: prevState,
+      fromState: prevState,
+      toState: validatedSavedState,
       stateChanged,
       eventRecorded,
       terminalBlocked
@@ -744,18 +1144,24 @@ export async function persistMarketZone(
     return {
       ok: false,
       zone: null,
+      zoneKey: row.zone_key,
+      eventKey: expectedEventKey,
       previousState: null,
+      fromState: null,
+      toState: row.state,
       stateChanged: false,
       eventRecorded: false,
       terminalBlocked: false,
-      error: message
+      errorCode: 'PERSIST_EXCEPTION',
+      error: `zoneKey=${row.zone_key}: ${message}`
     };
   }
 }
 
 /**
  * Persists EVERY structurally valid zone discovered for a watcher independently,
- * never overwriting one valid zone with another and deduplicating strictly by zone_key.
+ * using the exact same validated single-zone persistence & event mapping path.
+ * Never lets one invalid zone/event silently drop other valid zones or report ok=true.
  */
 export async function persistDiscoveredZones(
   supabase: any,
@@ -765,19 +1171,31 @@ export async function persistDiscoveredZones(
   ctx?: Omit<MarketZonePersistContext, 'watcherId' | 'userId'>
 ): Promise<MarketZoneBatchPersistResult> {
   const uniqueByKey = new Map<string, MarkedZone>();
+  const persistedZones: MarketZoneRow[] = [];
+  const failedZones: Array<{ zoneKey: string; eventKey?: string; errorCode?: string; error: string }> = [];
+  const errors: string[] = [];
+  let eventsRecorded = 0;
+  let terminalBlockedCount = 0;
+
   for (const z of zones || []) {
-    if (!z || typeof z.high !== 'number' || typeof z.low !== 'number') continue;
+    if (!z || typeof z !== 'object') {
+      const errMsg = 'Encountered null/invalid zone entry in batch persistence.';
+      failedZones.push({ zoneKey: 'UNKNOWN', errorCode: 'INVALID_ZONE_OBJECT', error: errMsg });
+      errors.push(`UNKNOWN: ${errMsg}`);
+      continue;
+    }
+    if (typeof z.high !== 'number' || typeof z.low !== 'number' || !Number.isFinite(z.high) || !Number.isFinite(z.low)) {
+      const badKey = z.zoneKey || z.id || 'UNKNOWN';
+      const errMsg = `Invalid zone price boundaries (high=${z.high}, low=${z.low}).`;
+      failedZones.push({ zoneKey: badKey, errorCode: 'INVALID_ZONE_BOUNDS', error: errMsg });
+      errors.push(`${badKey}: ${errMsg}`);
+      continue;
+    }
     const key = ensureDeterministicZoneKey(z, ctx?.symbol, ctx?.timeframe);
     if (!uniqueByKey.has(key)) {
       uniqueByKey.set(key, { ...z, zoneKey: key });
     }
   }
-
-  const persistedZones: MarketZoneRow[] = [];
-  const failedZones: Array<{ zoneKey: string; error: string }> = [];
-  const errors: string[] = [];
-  let eventsRecorded = 0;
-  let terminalBlockedCount = 0;
 
   for (const [zoneKey, zone] of uniqueByKey.entries()) {
     const res = await persistMarketZone(supabase, zone, {
@@ -796,8 +1214,15 @@ export async function persistDiscoveredZones(
       if (res.eventRecorded) eventsRecorded++;
       if (res.terminalBlocked) terminalBlockedCount++;
     } else {
+      // Preserve partial zone row visibility in persistedZones only when DB confirmed ok=true;
+      // rejected/event-failed records are ALWAYS reported in failedZones and errors.
       const errMsg = res.error || 'Unknown persistence failure';
-      failedZones.push({ zoneKey, error: errMsg });
+      failedZones.push({
+        zoneKey,
+        eventKey: res.eventKey,
+        errorCode: res.errorCode,
+        error: errMsg
+      });
       errors.push(`${zoneKey}: ${errMsg}`);
     }
   }

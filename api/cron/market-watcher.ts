@@ -3060,10 +3060,9 @@ Reason: ${activeValidation.reason}`);
           if (!batchPersist.ok) {
             console.error(`[MARKET_ZONES BATCH PERSIST ERROR] Watcher ID: ${watcher.id} (${selectedPair}): ${batchPersist.errors.join(' | ')}`);
             logWatcherWarn('MARKET_ZONES WRITE ERROR', logCtx, `Failed to persist ${batchPersist.failedZones.length} zone(s): ${batchPersist.errors.join('; ')}`);
-          } else {
-            for (const row of batchPersist.persistedZones) {
-              if (row.zone_key) persistedByKey.set(row.zone_key, row);
-            }
+          }
+          for (const row of batchPersist.persistedZones) {
+            if (row.zone_key) persistedByKey.set(row.zone_key, row);
           }
         }
 

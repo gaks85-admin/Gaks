@@ -1355,10 +1355,9 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       );
       if (!batchPersist.ok) {
         console.error(`[MARKET_ZONES BATCH PERSIST ERROR] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): ${batchPersist.errors.join(' | ')}`);
-      } else {
-        for (const row of batchPersist.persistedZones) {
-          if (row.zone_key) persistedByKey.set(row.zone_key, row);
-        }
+      }
+      for (const row of batchPersist.persistedZones) {
+        if (row.zone_key) persistedByKey.set(row.zone_key, row);
       }
     }
 

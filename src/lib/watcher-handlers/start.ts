@@ -804,7 +804,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
               tradeBlockReason: isCounterHtf
                 ? (z.tradeBlockReason || `Counter-HTF zone: ${htfTrendResult.timeframe} trend is ${htfTrendResult.trend}`)
                 : z.tradeBlockReason,
-              status: z.status || 'WAITING_FOR_TAP'
+              status: z.status
             };
           });
           zoneDiscovery.allZones = allInitialZones;

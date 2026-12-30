@@ -1,20 +1,52 @@
 -- ============================================================================
 -- GAKS AI — STAGE 2: PERSISTENT MULTI-ZONE STORAGE & ZONE PRESERVATION
--- Corrected, Idempotent, Production-Safe Upgrade Migration (Supabase SQL Editor)
+-- Corrected, Transactional, Idempotent Upgrade Migration (Supabase SQL Editor)
 --
 -- GUARANTEES:
+--   - Entire migration executes inside a single BEGIN; ... COMMIT; transaction.
 --   - Does NOT drop tables, truncate tables, delete records, reset watcher
---     data, or destroy zone history.
+--     data, or drop legacy columns (from_state, to_state, price).
 --   - Preserves public.watchers.zone_data intact for backward compatibility.
---   - Safe to execute on a database where public.market_zones and
---     public.market_zone_events already exist (including partial schemas).
---   - Safe to execute multiple times (idempotent).
---   - Includes pre-migration safeguards and post-migration verification.
+--   - Preserves legacy public.market_zone_events rows (IDs, timestamps, zone,
+--     watcher, user references) and migrates from_state -> previous_state,
+--     to_state -> new_state, price -> price_at_transition where present without
+--     overwriting valid values or inventing FRESH defaults.
+--   - Never fabricates ownership IDs, zone identities, or event states to force
+--     constraints through. If existing rows block any required NOT NULL, FK,
+--     UNIQUE, CHECK, or preservation invariant, the pre-COMMIT verification
+--     raises an exception with the exact blockers and rolls back atomically.
+--   - NOTE ON CASCADE BEHAVIOR: The configured ON DELETE CASCADE foreign keys
+--     mean deleting a parent public.market_zones, public.watchers, or auth.users
+--     row WILL cascade-delete its child market_zone_events (and market_zones)
+--     rows. Audit history is append-only against direct UPDATE and direct
+--     DELETE, NOT preserved across parent deletion.
 --   - NOT executed automatically — review and run manually in Supabase SQL Editor.
 -- ============================================================================
 
+BEGIN;
+
+-- Required for gen_random_uuid() on older Postgres setups (no-op if already present)
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- Transaction-local snapshot for exact pre- vs post-migration preservation checks
+CREATE TEMP TABLE _mz_migration_snapshot (
+  had_mz BOOLEAN NOT NULL,
+  had_mze BOOLEAN NOT NULL,
+  pre_mz_rows BIGINT NOT NULL DEFAULT 0,
+  pre_mze_rows BIGINT NOT NULL DEFAULT 0,
+  pre_watchers_zone_data_nonnull BIGINT NOT NULL DEFAULT 0,
+  had_mze_from_state BOOLEAN NOT NULL DEFAULT false,
+  had_mze_to_state BOOLEAN NOT NULL DEFAULT false,
+  had_mze_price BOOLEAN NOT NULL DEFAULT false,
+  pre_legacy_from_state_nonempty BIGINT NOT NULL DEFAULT 0,
+  pre_legacy_to_state_nonempty BIGINT NOT NULL DEFAULT 0,
+  pre_legacy_to_state_empty BIGINT NOT NULL DEFAULT 0,
+  pre_legacy_price_nonnull BIGINT NOT NULL DEFAULT 0,
+  pre_empty_to_state_fresh BIGINT NOT NULL DEFAULT 0
+) ON COMMIT DROP;
+
 -- ============================================================================
--- PRE-MIGRATION SAFEGUARDS (read-only checks; aborts cleanly on hard blockers)
+-- PRE-MIGRATION SAFEGUARDS (read-only snapshot; aborts on missing prerequisites)
 -- ============================================================================
 DO $$
 DECLARE
@@ -29,11 +61,16 @@ DECLARE
   v_mze_cols INTEGER := 0;
   v_mz_rows BIGINT := 0;
   v_mze_rows BIGINT := 0;
-  v_dup_zone_keys BIGINT := 0;
-  v_dup_event_keys BIGINT := 0;
-  v_owner_mismatches BIGINT := 0;
-  v_event_mismatches BIGINT := 0;
-  v_null_zone_keys BIGINT := 0;
+  v_watchers_zd BIGINT := 0;
+  v_has_from_state BOOLEAN := false;
+  v_has_to_state BOOLEAN := false;
+  v_has_price BOOLEAN := false;
+  v_from_nonempty BIGINT := 0;
+  v_to_nonempty BIGINT := 0;
+  v_to_empty BIGINT := 0;
+  v_price_nonnull BIGINT := 0;
+  v_empty_to_fresh BIGINT := 0;
+  v_has_new_state BOOLEAN := false;
 BEGIN
   SELECT to_regclass('public.watchers') IS NOT NULL INTO v_has_watchers;
   IF NOT v_has_watchers THEN
@@ -63,6 +100,8 @@ BEGIN
     RAISE EXCEPTION 'PRE-CHECK FAILED: auth.users table does not exist.';
   END IF;
 
+  EXECUTE 'SELECT count(*) FILTER (WHERE zone_data IS NOT NULL) FROM public.watchers' INTO v_watchers_zd;
+
   SELECT to_regclass('public.market_zones') IS NOT NULL INTO v_has_mz;
   SELECT to_regclass('public.market_zone_events') IS NOT NULL INTO v_has_mze;
 
@@ -72,47 +111,6 @@ BEGIN
     WHERE table_schema = 'public' AND table_name = 'market_zones';
     EXECUTE 'SELECT count(*) FROM public.market_zones' INTO v_mz_rows;
     RAISE NOTICE 'PRE-CHECK: public.market_zones exists (% columns, % rows).', v_mz_cols, v_mz_rows;
-
-    IF EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zones' AND column_name = 'zone_key'
-    ) AND EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zones' AND column_name = 'watcher_id'
-    ) THEN
-      EXECUTE 'SELECT count(*) FROM public.market_zones WHERE zone_key IS NULL OR trim(zone_key) = ''''' INTO v_null_zone_keys;
-      EXECUTE '
-        SELECT count(*) FROM (
-          SELECT watcher_id, zone_key
-          FROM public.market_zones
-          WHERE zone_key IS NOT NULL
-          GROUP BY watcher_id, zone_key
-          HAVING count(*) > 1
-        ) d' INTO v_dup_zone_keys;
-      IF v_null_zone_keys > 0 THEN
-        RAISE NOTICE 'PRE-CHECK WARNING: % existing market_zones row(s) have NULL/blank zone_key.', v_null_zone_keys;
-      END IF;
-      IF v_dup_zone_keys > 0 THEN
-        RAISE NOTICE 'PRE-CHECK WARNING: % duplicate (watcher_id, zone_key) group(s) detected; UNIQUE constraint will be skipped until manually resolved.', v_dup_zone_keys;
-      END IF;
-    END IF;
-
-    IF EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zones' AND column_name = 'user_id'
-    ) AND EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zones' AND column_name = 'watcher_id'
-    ) THEN
-      EXECUTE '
-        SELECT count(*)
-        FROM public.market_zones z
-        LEFT JOIN public.watchers w ON w.id = z.watcher_id
-        WHERE w.id IS NULL OR z.user_id IS DISTINCT FROM w.user_id' INTO v_owner_mismatches;
-      IF v_owner_mismatches > 0 THEN
-        RAISE NOTICE 'PRE-CHECK WARNING: % existing market_zones row(s) have missing watcher or mismatched user_id vs watchers.user_id.', v_owner_mismatches;
-      END IF;
-    END IF;
   ELSE
     RAISE NOTICE 'PRE-CHECK: public.market_zones does not exist yet; it will be created.';
   END IF;
@@ -122,57 +120,56 @@ BEGIN
     FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'market_zone_events';
     EXECUTE 'SELECT count(*) FROM public.market_zone_events' INTO v_mze_rows;
-    RAISE NOTICE 'PRE-CHECK: public.market_zone_events exists (% columns, % rows).', v_mze_cols, v_mze_rows;
 
-    IF EXISTS (
+    SELECT EXISTS (
       SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'zone_id'
-    ) AND EXISTS (
+      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'from_state'
+    ) INTO v_has_from_state;
+    SELECT EXISTS (
       SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'event_key'
-    ) THEN
-      EXECUTE '
-        SELECT count(*) FROM (
-          SELECT zone_id, event_key
-          FROM public.market_zone_events
-          WHERE event_key IS NOT NULL
-          GROUP BY zone_id, event_key
-          HAVING count(*) > 1
-        ) d' INTO v_dup_event_keys;
-      IF v_dup_event_keys > 0 THEN
-        RAISE NOTICE 'PRE-CHECK WARNING: % duplicate (zone_id, event_key) group(s) detected; UNIQUE constraint will be skipped until manually resolved.', v_dup_event_keys;
+      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'to_state'
+    ) INTO v_has_to_state;
+    SELECT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'price'
+    ) INTO v_has_price;
+
+    IF v_has_from_state THEN
+      EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE from_state IS NOT NULL AND TRIM(from_state::TEXT) <> ''''' INTO v_from_nonempty;
+    END IF;
+    IF v_has_to_state THEN
+      EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE to_state IS NOT NULL AND TRIM(to_state::TEXT) <> ''''' INTO v_to_nonempty;
+      EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE to_state IS NULL OR TRIM(to_state::TEXT) = ''''' INTO v_to_empty;
+      SELECT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'new_state'
+      ) INTO v_has_new_state;
+      IF v_has_new_state THEN
+        EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE (to_state IS NULL OR TRIM(to_state::TEXT) = '''') AND new_state = ''FRESH''' INTO v_empty_to_fresh;
       END IF;
     END IF;
-
-    IF v_has_mz AND EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'zone_id'
-    ) AND EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'watcher_id'
-    ) AND EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'user_id'
-    ) THEN
-      EXECUTE '
-        SELECT count(*)
-        FROM public.market_zone_events e
-        LEFT JOIN public.market_zones z ON z.id = e.zone_id
-        WHERE z.id IS NULL OR e.watcher_id IS DISTINCT FROM z.watcher_id OR e.user_id IS DISTINCT FROM z.user_id'
-        INTO v_event_mismatches;
-      IF v_event_mismatches > 0 THEN
-        RAISE NOTICE 'PRE-CHECK WARNING: % existing market_zone_events row(s) do not match parent market_zones ownership.', v_event_mismatches;
-      END IF;
+    IF v_has_price THEN
+      EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE price IS NOT NULL' INTO v_price_nonnull;
     END IF;
+
+    RAISE NOTICE 'PRE-CHECK: public.market_zone_events exists (% columns, % rows, legacy cols: from_state=% to_state=% price=%).',
+      v_mze_cols, v_mze_rows, v_has_from_state, v_has_to_state, v_has_price;
   ELSE
     RAISE NOTICE 'PRE-CHECK: public.market_zone_events does not exist yet; it will be created.';
   END IF;
+
+  INSERT INTO _mz_migration_snapshot (
+    had_mz, had_mze, pre_mz_rows, pre_mze_rows, pre_watchers_zone_data_nonnull,
+    had_mze_from_state, had_mze_to_state, had_mze_price,
+    pre_legacy_from_state_nonempty, pre_legacy_to_state_nonempty,
+    pre_legacy_to_state_empty, pre_legacy_price_nonnull, pre_empty_to_state_fresh
+  ) VALUES (
+    v_has_mz, v_has_mze, v_mz_rows, v_mze_rows, v_watchers_zd,
+    v_has_from_state, v_has_to_state, v_has_price,
+    v_from_nonempty, v_to_nonempty,
+    v_to_empty, v_price_nonnull, v_empty_to_fresh
+  );
 END $$;
-
-BEGIN;
-
--- Required for gen_random_uuid() on older Postgres setups (no-op if already present)
-CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- ============================================================================
 -- 0. PREREQUISITE ADMIN HELPER (matches migration_app_admins.sql & security_hardening)
@@ -217,7 +214,7 @@ REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role;
 
 -- ============================================================================
--- 1. TABLE: public.market_zones (Authoritative Multi-Zone Store — 42 Columns)
+-- 1. TABLE: public.market_zones (Authoritative Multi-Zone Store — 42 Required Columns)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.market_zones (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -264,26 +261,28 @@ CREATE TABLE IF NOT EXISTS public.market_zones (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Upgrade pre-existing public.market_zones with ALL columns required by market-zones-repository.ts
--- Uses safe defaults / nullable types so existing rows are preserved without failure.
+-- Upgrade pre-existing public.market_zones with ALL 42 columns required by
+-- src/lib/market-zones-repository.ts. Identity, boundary, and state columns are
+-- added NULLABLE with NO fabricated defaults so existing rows are never silently
+-- populated with invented values. Defaults for future inserts are set separately.
 ALTER TABLE public.market_zones
-  ADD COLUMN IF NOT EXISTS id UUID DEFAULT gen_random_uuid(),
+  ADD COLUMN IF NOT EXISTS id UUID,
   ADD COLUMN IF NOT EXISTS watcher_id UUID,
   ADD COLUMN IF NOT EXISTS user_id UUID,
   ADD COLUMN IF NOT EXISTS zone_key TEXT,
-  ADD COLUMN IF NOT EXISTS symbol TEXT NOT NULL DEFAULT 'UNKNOWN',
-  ADD COLUMN IF NOT EXISTS timeframe TEXT NOT NULL DEFAULT 'M5',
-  ADD COLUMN IF NOT EXISTS zone_type TEXT NOT NULL DEFAULT 'ORDER_BLOCK',
-  ADD COLUMN IF NOT EXISTS zone_category TEXT DEFAULT 'SUPPLY_DEMAND',
+  ADD COLUMN IF NOT EXISTS symbol TEXT,
+  ADD COLUMN IF NOT EXISTS timeframe TEXT,
+  ADD COLUMN IF NOT EXISTS zone_type TEXT,
+  ADD COLUMN IF NOT EXISTS zone_category TEXT,
   ADD COLUMN IF NOT EXISTS zone_sub_type TEXT,
   ADD COLUMN IF NOT EXISTS zone_boundary_mode TEXT,
-  ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT 'BUY',
-  ADD COLUMN IF NOT EXISTS zone_high NUMERIC(18, 8) NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS zone_low NUMERIC(18, 8) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS direction TEXT,
+  ADD COLUMN IF NOT EXISTS zone_high NUMERIC(18, 8),
+  ADD COLUMN IF NOT EXISTS zone_low NUMERIC(18, 8),
   ADD COLUMN IF NOT EXISTS invalidation_level NUMERIC(18, 8),
   ADD COLUMN IF NOT EXISTS origin_candle_time TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS displacement_candle_time TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'FRESH',
+  ADD COLUMN IF NOT EXISTS state TEXT,
   ADD COLUMN IF NOT EXISTS first_tap_time TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS last_tap_time TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS tap_count INTEGER NOT NULL DEFAULT 0,
@@ -310,23 +309,84 @@ ALTER TABLE public.market_zones
   ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
--- Non-destructive consistency repair for any pre-existing contradictory terminal rows
+-- Set schema defaults for future inserts (does not modify existing rows)
+ALTER TABLE public.market_zones
+  ALTER COLUMN id SET DEFAULT gen_random_uuid(),
+  ALTER COLUMN zone_category SET DEFAULT 'SUPPLY_DEMAND',
+  ALTER COLUMN state SET DEFAULT 'FRESH',
+  ALTER COLUMN tap_count SET DEFAULT 0,
+  ALTER COLUMN max_wick_penetration_pct SET DEFAULT 0,
+  ALTER COLUMN max_body_penetration_pct SET DEFAULT 0,
+  ALTER COLUMN mitigation_pct SET DEFAULT 0,
+  ALTER COLUMN closed_beyond_midpoint SET DEFAULT false,
+  ALTER COLUMN closed_beyond_invalidation SET DEFAULT false,
+  ALTER COLUMN htf_aligned SET DEFAULT true,
+  ALTER COLUMN strategy_eligible SET DEFAULT true,
+  ALTER COLUMN trade_qualified SET DEFAULT false,
+  ALTER COLUMN evidence SET DEFAULT '[]'::jsonb,
+  ALTER COLUMN is_terminal SET DEFAULT false,
+  ALTER COLUMN last_seen_at SET DEFAULT now(),
+  ALTER COLUMN lifecycle_version SET DEFAULT 1,
+  ALTER COLUMN created_at SET DEFAULT now(),
+  ALTER COLUMN updated_at SET DEFAULT now();
+
+-- Non-destructive consistency repair ONLY for existing rows whose state is already
+-- explicitly terminal (does not alter state, identity, ownership, or non-terminal rows).
 UPDATE public.market_zones
 SET
   is_terminal = true,
   terminal_at = COALESCE(terminal_at, updated_at, now()),
   trade_qualified = false
-WHERE UPPER(TRIM(state)) IN ('FULLY_MITIGATED', 'INVALIDATED', 'EXPIRED')
+WHERE state IS NOT NULL
+  AND UPPER(TRIM(state)) IN ('FULLY_MITIGATED', 'INVALIDATED', 'EXPIRED')
   AND (is_terminal IS DISTINCT FROM true OR trade_qualified IS DISTINCT FROM false);
+
+-- Tighten NOT NULL on all required public.market_zones columns ONLY when zero NULLs exist
+-- (never fabricates missing IDs, ownership, boundaries, or states).
+DO $$
+DECLARE
+  v_col TEXT;
+  v_null_count BIGINT;
+  v_blank_count BIGINT;
+  v_required_not_null TEXT[] := ARRAY[
+    'id','watcher_id','user_id','zone_key','symbol','timeframe','zone_type',
+    'direction','zone_high','zone_low','state','tap_count',
+    'max_wick_penetration_pct','max_body_penetration_pct','mitigation_pct',
+    'closed_beyond_midpoint','closed_beyond_invalidation','htf_aligned',
+    'strategy_eligible','trade_qualified','evidence','is_terminal',
+    'last_seen_at','lifecycle_version','created_at','updated_at'
+  ];
+  v_required_nonblank TEXT[] := ARRAY[
+    'zone_key','symbol','timeframe','zone_type','direction','state'
+  ];
+BEGIN
+  FOREACH v_col IN ARRAY v_required_not_null LOOP
+    EXECUTE format('SELECT count(*) FROM public.market_zones WHERE %I IS NULL', v_col)
+      INTO v_null_count;
+    IF v_null_count = 0 THEN
+      EXECUTE format('ALTER TABLE public.market_zones ALTER COLUMN %I SET NOT NULL', v_col);
+    ELSE
+      RAISE NOTICE 'BLOCKER: public.market_zones.% has % NULL row(s); NOT NULL skipped.', v_col, v_null_count;
+    END IF;
+  END LOOP;
+
+  FOREACH v_col IN ARRAY v_required_nonblank LOOP
+    EXECUTE format('SELECT count(*) FROM public.market_zones WHERE %I IS NOT NULL AND TRIM(%I::TEXT) = ''''', v_col, v_col)
+      INTO v_blank_count;
+    IF v_blank_count > 0 THEN
+      RAISE NOTICE 'BLOCKER: public.market_zones.% has % blank/whitespace row(s).', v_col, v_blank_count;
+    END IF;
+  END LOOP;
+END $$;
 
 -- Ensure PK, FKs (with ON DELETE CASCADE), UNIQUE, and CHECK constraints on public.market_zones
 DO $$
 DECLARE
   v_fk_name TEXT;
   v_fk_deltype CHAR;
+  v_fk_validated BOOLEAN;
   v_has_uq BOOLEAN;
   v_dups BIGINT;
-  v_orphans BIGINT;
   v_c RECORD;
 BEGIN
   -- Primary key (only if absent)
@@ -338,12 +398,13 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.market_zones GROUP BY id HAVING count(*) > 1) THEN
       ALTER TABLE public.market_zones ADD CONSTRAINT market_zones_pkey PRIMARY KEY (id);
     ELSE
-      RAISE NOTICE 'SKIPPED market_zones_pkey: NULL or duplicate id values exist.';
+      RAISE NOTICE 'BLOCKER: market_zones_pkey skipped (NULL or duplicate id values exist).';
     END IF;
   END IF;
 
   -- FK: watcher_id -> public.watchers(id) ON DELETE CASCADE
-  SELECT c.conname, c.confdeltype INTO v_fk_name, v_fk_deltype
+  SELECT c.conname, c.confdeltype, c.convalidated
+  INTO v_fk_name, v_fk_deltype, v_fk_validated
   FROM pg_constraint c
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
   WHERE c.conrelid = 'public.market_zones'::regclass
@@ -353,21 +414,14 @@ BEGIN
   LIMIT 1;
 
   IF v_fk_name IS NULL THEN
-    SELECT count(*) INTO v_orphans
-    FROM public.market_zones z
-    LEFT JOIN public.watchers w ON w.id = z.watcher_id
-    WHERE z.watcher_id IS NOT NULL AND w.id IS NULL;
-    IF v_orphans = 0 THEN
-      ALTER TABLE public.market_zones
-        ADD CONSTRAINT fk_market_zones_watcher_id
-        FOREIGN KEY (watcher_id) REFERENCES public.watchers(id) ON DELETE CASCADE NOT VALID;
+    ALTER TABLE public.market_zones
+      ADD CONSTRAINT fk_market_zones_watcher_id
+      FOREIGN KEY (watcher_id) REFERENCES public.watchers(id) ON DELETE CASCADE NOT VALID;
+    BEGIN
       ALTER TABLE public.market_zones VALIDATE CONSTRAINT fk_market_zones_watcher_id;
-    ELSE
-      ALTER TABLE public.market_zones
-        ADD CONSTRAINT fk_market_zones_watcher_id
-        FOREIGN KEY (watcher_id) REFERENCES public.watchers(id) ON DELETE CASCADE NOT VALID;
-      RAISE NOTICE 'fk_market_zones_watcher_id added NOT VALID (% orphaned row(s) exist).', v_orphans;
-    END IF;
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'BLOCKER: fk_market_zones_watcher_id could not be validated (orphaned watcher_id rows exist).';
+    END;
   ELSIF v_fk_deltype <> 'c' THEN
     EXECUTE format('ALTER TABLE public.market_zones DROP CONSTRAINT %I', v_fk_name);
     ALTER TABLE public.market_zones
@@ -376,14 +430,22 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zones VALIDATE CONSTRAINT fk_market_zones_watcher_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zones_watcher_id recreated with ON DELETE CASCADE as NOT VALID (legacy orphans exist).';
+      RAISE NOTICE 'BLOCKER: fk_market_zones_watcher_id recreated with ON DELETE CASCADE but could not be validated.';
+    END;
+  ELSIF NOT v_fk_validated THEN
+    BEGIN
+      EXECUTE format('ALTER TABLE public.market_zones VALIDATE CONSTRAINT %I', v_fk_name);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'BLOCKER: % remains NOT VALID (orphaned watcher_id rows exist).', v_fk_name;
     END;
   END IF;
 
   -- FK: user_id -> auth.users(id) ON DELETE CASCADE
   v_fk_name := NULL;
   v_fk_deltype := NULL;
-  SELECT c.conname, c.confdeltype INTO v_fk_name, v_fk_deltype
+  v_fk_validated := NULL;
+  SELECT c.conname, c.confdeltype, c.convalidated
+  INTO v_fk_name, v_fk_deltype, v_fk_validated
   FROM pg_constraint c
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
   WHERE c.conrelid = 'public.market_zones'::regclass
@@ -399,7 +461,7 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zones VALIDATE CONSTRAINT fk_market_zones_user_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zones_user_id added NOT VALID (legacy orphan user_id exists).';
+      RAISE NOTICE 'BLOCKER: fk_market_zones_user_id could not be validated (orphaned user_id rows exist).';
     END;
   ELSIF v_fk_deltype <> 'c' THEN
     EXECUTE format('ALTER TABLE public.market_zones DROP CONSTRAINT %I', v_fk_name);
@@ -409,7 +471,13 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zones VALIDATE CONSTRAINT fk_market_zones_user_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zones_user_id recreated with ON DELETE CASCADE as NOT VALID.';
+      RAISE NOTICE 'BLOCKER: fk_market_zones_user_id recreated with ON DELETE CASCADE but could not be validated.';
+    END;
+  ELSIF NOT v_fk_validated THEN
+    BEGIN
+      EXECUTE format('ALTER TABLE public.market_zones VALIDATE CONSTRAINT %I', v_fk_name);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'BLOCKER: % remains NOT VALID (orphaned user_id rows exist).', v_fk_name;
     END;
   END IF;
 
@@ -438,13 +506,14 @@ BEGIN
       ALTER TABLE public.market_zones
         ADD CONSTRAINT uq_market_zones_watcher_key UNIQUE (watcher_id, zone_key);
     ELSE
-      RAISE NOTICE 'SKIPPED uq_market_zones_watcher_key: % duplicate (watcher_id, zone_key) group(s) exist.', v_dups;
+      RAISE NOTICE 'BLOCKER: uq_market_zones_watcher_key skipped (% duplicate (watcher_id, zone_key) group(s) exist).', v_dups;
     END IF;
   END IF;
 
-  -- CHECK constraints (added NOT VALID then validated without breaking legacy data)
+  -- CHECK constraints (added NOT VALID then validated; final pre-COMMIT check requires convalidated = true)
   FOR v_c IN
     SELECT * FROM (VALUES
+      ('chk_market_zones_zone_key_nonempty', 'NULLIF(TRIM(zone_key), '''') IS NOT NULL'),
       ('chk_market_zones_direction', 'direction IN (''BUY'', ''SELL'')'),
       ('chk_market_zones_state', 'state IN (''FRESH'',''WAITING_FOR_TAP'',''TOUCHED_MINIMAL'',''ZONE_TAPPED'',''AWAITING_REJECTION'',''PARTIALLY_MITIGATED'',''CONFIRMED'',''FULLY_MITIGATED'',''INVALIDATED'',''EXPIRED'')'),
       ('chk_market_zones_bounds', 'zone_high >= zone_low'),
@@ -453,6 +522,7 @@ BEGIN
       ('chk_market_zones_body_pct', 'max_body_penetration_pct >= 0 AND max_body_penetration_pct <= 100'),
       ('chk_market_zones_mit_pct', 'mitigation_pct >= 0 AND mitigation_pct <= 100'),
       ('chk_market_zones_filled_pct', 'filled_percentage IS NULL OR (filled_percentage >= 0 AND filled_percentage <= 1)'),
+      ('chk_market_zones_evidence_array', 'jsonb_typeof(evidence) = ''array'''),
       ('chk_market_zones_terminal_consistency', '(state IN (''FULLY_MITIGATED'',''INVALIDATED'',''EXPIRED'') AND is_terminal = true AND trade_qualified = false) OR (state NOT IN (''FULLY_MITIGATED'',''INVALIDATED'',''EXPIRED'') AND is_terminal = false)')
     ) AS t(cname, expr)
   LOOP
@@ -465,7 +535,7 @@ BEGIN
     BEGIN
       EXECUTE format('ALTER TABLE public.market_zones VALIDATE CONSTRAINT %I', v_c.cname);
     EXCEPTION WHEN check_violation THEN
-      RAISE NOTICE 'Constraint % left NOT VALID due to pre-existing row(s); all new writes are still enforced.', v_c.cname;
+      RAISE NOTICE 'BLOCKER: constraint % remains NOT VALID due to pre-existing row(s).', v_c.cname;
     END;
   END LOOP;
 END $$;
@@ -482,12 +552,12 @@ CREATE INDEX IF NOT EXISTS idx_market_zones_user_watcher
 CREATE INDEX IF NOT EXISTS idx_market_zones_active_lookup
   ON public.market_zones (watcher_id, is_terminal, updated_at DESC);
 
-COMMENT ON TABLE public.market_zones IS 'Authoritative persistent multi-zone lifecycle store for Gaks AI watchers. Survives primary zone replacement and serverless restarts.';
+COMMENT ON TABLE public.market_zones IS 'Authoritative persistent multi-zone lifecycle store for Gaks AI watchers. Survives primary zone replacement and serverless restarts. Rows cascade-delete when their parent watcher or auth.users row is deleted.';
 COMMENT ON COLUMN public.market_zones.zone_key IS 'Deterministic zone identity derived from symbol, timeframe, direction, zone_type, and origin_candle_time.';
 COMMENT ON COLUMN public.market_zones.is_terminal IS 'True when state is FULLY_MITIGATED, INVALIDATED, or EXPIRED. Enforced irreversible by database trigger.';
 
 -- ============================================================================
--- 2. TABLE: public.market_zone_events (Append-Only Audit History — 12 Columns)
+-- 2. TABLE: public.market_zone_events (Append-Only Audit History — 12 Required Columns)
 -- ============================================================================
 CREATE TABLE IF NOT EXISTS public.market_zone_events (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -504,28 +574,214 @@ CREATE TABLE IF NOT EXISTS public.market_zone_events (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Upgrade pre-existing public.market_zone_events with ALL columns required by market-zones-repository.ts
+-- Upgrade pre-existing public.market_zone_events with ALL 12 required columns.
+-- IMPORTANT: Added NULLABLE with NO default so historical rows are NEVER silently
+-- converted into 'FRESH' or overwritten with fabricated reasons/timestamps/IDs.
 ALTER TABLE public.market_zone_events
-  ADD COLUMN IF NOT EXISTS id UUID DEFAULT gen_random_uuid(),
+  ADD COLUMN IF NOT EXISTS id UUID,
   ADD COLUMN IF NOT EXISTS zone_id UUID,
   ADD COLUMN IF NOT EXISTS watcher_id UUID,
   ADD COLUMN IF NOT EXISTS user_id UUID,
   ADD COLUMN IF NOT EXISTS previous_state TEXT,
-  ADD COLUMN IF NOT EXISTS new_state TEXT NOT NULL DEFAULT 'FRESH',
+  ADD COLUMN IF NOT EXISTS new_state TEXT,
   ADD COLUMN IF NOT EXISTS candle_time TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS price_at_transition NUMERIC(18, 8),
   ADD COLUMN IF NOT EXISTS mitigation_pct NUMERIC(6, 2),
-  ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT 'Legacy transition',
+  ADD COLUMN IF NOT EXISTS reason TEXT,
   ADD COLUMN IF NOT EXISTS event_key TEXT,
-  ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
+  ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+
+-- Preserve legacy event data: migrate from_state -> previous_state,
+-- to_state -> new_state, and price -> price_at_transition ONLY where the target
+-- column is NULL/blank. Existing valid values and legacy columns are preserved.
+DO $$
+DECLARE
+  v_has_from_state BOOLEAN;
+  v_has_to_state BOOLEAN;
+  v_has_price BOOLEAN;
+  v_price_type TEXT;
+  v_unparseable_price BIGINT := 0;
+  v_migrated_from BIGINT := 0;
+  v_migrated_to BIGINT := 0;
+  v_migrated_price BIGINT := 0;
+  v_backfilled_keys BIGINT := 0;
+BEGIN
+  SELECT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'from_state'
+  ) INTO v_has_from_state;
+
+  SELECT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'to_state'
+  ) INTO v_has_to_state;
+
+  SELECT EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'price'
+  ) INTO v_has_price;
+
+  -- Legacy from_state -> previous_state (never overwrites non-empty previous_state)
+  IF v_has_from_state THEN
+    EXECUTE $sql$
+      UPDATE public.market_zone_events
+      SET previous_state = CASE UPPER(TRIM(from_state::TEXT))
+        WHEN 'MITIGATED' THEN 'FULLY_MITIGATED'
+        WHEN 'EXPIRED_WITHOUT_ENTRY' THEN 'EXPIRED'
+        WHEN 'ARCHIVED' THEN 'EXPIRED'
+        WHEN 'FRESH' THEN 'FRESH'
+        WHEN 'WAITING_FOR_TAP' THEN 'WAITING_FOR_TAP'
+        WHEN 'TOUCHED_MINIMAL' THEN 'TOUCHED_MINIMAL'
+        WHEN 'ZONE_TAPPED' THEN 'ZONE_TAPPED'
+        WHEN 'AWAITING_REJECTION' THEN 'AWAITING_REJECTION'
+        WHEN 'PARTIALLY_MITIGATED' THEN 'PARTIALLY_MITIGATED'
+        WHEN 'CONFIRMED' THEN 'CONFIRMED'
+        WHEN 'FULLY_MITIGATED' THEN 'FULLY_MITIGATED'
+        WHEN 'INVALIDATED' THEN 'INVALIDATED'
+        WHEN 'EXPIRED' THEN 'EXPIRED'
+        ELSE TRIM(from_state::TEXT)
+      END
+      WHERE (previous_state IS NULL OR TRIM(previous_state) = '')
+        AND from_state IS NOT NULL
+        AND TRIM(from_state::TEXT) <> ''
+    $sql$;
+    GET DIAGNOSTICS v_migrated_from = ROW_COUNT;
+    RAISE NOTICE 'LEGACY MIGRATION: copied from_state -> previous_state for % row(s).', v_migrated_from;
+  END IF;
+
+  -- Legacy to_state -> new_state (never overwrites non-empty new_state; never coerces unknown/blank to FRESH)
+  IF v_has_to_state THEN
+    EXECUTE $sql$
+      UPDATE public.market_zone_events
+      SET new_state = CASE UPPER(TRIM(to_state::TEXT))
+        WHEN 'MITIGATED' THEN 'FULLY_MITIGATED'
+        WHEN 'EXPIRED_WITHOUT_ENTRY' THEN 'EXPIRED'
+        WHEN 'ARCHIVED' THEN 'EXPIRED'
+        WHEN 'FRESH' THEN 'FRESH'
+        WHEN 'WAITING_FOR_TAP' THEN 'WAITING_FOR_TAP'
+        WHEN 'TOUCHED_MINIMAL' THEN 'TOUCHED_MINIMAL'
+        WHEN 'ZONE_TAPPED' THEN 'ZONE_TAPPED'
+        WHEN 'AWAITING_REJECTION' THEN 'AWAITING_REJECTION'
+        WHEN 'PARTIALLY_MITIGATED' THEN 'PARTIALLY_MITIGATED'
+        WHEN 'CONFIRMED' THEN 'CONFIRMED'
+        WHEN 'FULLY_MITIGATED' THEN 'FULLY_MITIGATED'
+        WHEN 'INVALIDATED' THEN 'INVALIDATED'
+        WHEN 'EXPIRED' THEN 'EXPIRED'
+        ELSE TRIM(to_state::TEXT)
+      END
+      WHERE (new_state IS NULL OR TRIM(new_state) = '')
+        AND to_state IS NOT NULL
+        AND TRIM(to_state::TEXT) <> ''
+    $sql$;
+    GET DIAGNOSTICS v_migrated_to = ROW_COUNT;
+    RAISE NOTICE 'LEGACY MIGRATION: copied to_state -> new_state for % row(s).', v_migrated_to;
+  END IF;
+
+  -- Legacy price -> price_at_transition (type-safe; never overwrites non-null price_at_transition)
+  IF v_has_price THEN
+    SELECT data_type INTO v_price_type
+    FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'price';
+
+    IF v_price_type IN ('numeric', 'decimal', 'real', 'double precision', 'smallint', 'integer', 'bigint') THEN
+      EXECUTE $sql$
+        UPDATE public.market_zone_events
+        SET price_at_transition = price::NUMERIC(18, 8)
+        WHERE price_at_transition IS NULL
+          AND price IS NOT NULL
+      $sql$;
+      GET DIAGNOSTICS v_migrated_price = ROW_COUNT;
+    ELSE
+      EXECUTE $sql$
+        SELECT count(*)
+        FROM public.market_zone_events
+        WHERE price_at_transition IS NULL
+          AND price IS NOT NULL
+          AND TRIM(price::TEXT) <> ''
+          AND TRIM(price::TEXT) !~ '^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
+      $sql$ INTO v_unparseable_price;
+
+      IF v_unparseable_price > 0 THEN
+        RAISE NOTICE 'BLOCKER: % legacy market_zone_events row(s) have non-numeric price values.', v_unparseable_price;
+      END IF;
+
+      EXECUTE $sql$
+        UPDATE public.market_zone_events
+        SET price_at_transition = TRIM(price::TEXT)::NUMERIC(18, 8)
+        WHERE price_at_transition IS NULL
+          AND price IS NOT NULL
+          AND TRIM(price::TEXT) ~ '^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
+      $sql$;
+      GET DIAGNOSTICS v_migrated_price = ROW_COUNT;
+    END IF;
+    RAISE NOTICE 'LEGACY MIGRATION: copied price -> price_at_transition for % row(s).', v_migrated_price;
+  END IF;
+
+  -- Deterministic event_key backfill ONLY for legacy rows missing event_key,
+  -- derived strictly from the event row's own existing UUID id (never overwrites
+  -- existing keys and never fabricates zone_id/watcher_id/user_id/state).
+  UPDATE public.market_zone_events e
+  SET event_key = 'legacy:' || e.id::TEXT
+  WHERE (e.event_key IS NULL OR TRIM(e.event_key) = '')
+    AND e.id IS NOT NULL
+    AND e.zone_id IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM public.market_zone_events dup
+      WHERE dup.zone_id = e.zone_id
+        AND dup.event_key = 'legacy:' || e.id::TEXT
+    );
+  GET DIAGNOSTICS v_backfilled_keys = ROW_COUNT;
+  IF v_backfilled_keys > 0 THEN
+    RAISE NOTICE 'LEGACY MIGRATION: assigned deterministic legacy event_key (legacy:<id>) to % row(s).', v_backfilled_keys;
+  END IF;
+END $$;
+
+-- Set schema defaults for future inserts only (existing rows remain untouched)
+ALTER TABLE public.market_zone_events
+  ALTER COLUMN id SET DEFAULT gen_random_uuid(),
+  ALTER COLUMN created_at SET DEFAULT now();
+
+-- Tighten NOT NULL on all required public.market_zone_events columns ONLY when zero NULLs exist
+DO $$
+DECLARE
+  v_col TEXT;
+  v_null_count BIGINT;
+  v_blank_count BIGINT;
+  v_required_not_null TEXT[] := ARRAY[
+    'id','zone_id','watcher_id','user_id','new_state','reason','event_key','created_at'
+  ];
+  v_required_nonblank TEXT[] := ARRAY[
+    'new_state','reason','event_key'
+  ];
+BEGIN
+  FOREACH v_col IN ARRAY v_required_not_null LOOP
+    EXECUTE format('SELECT count(*) FROM public.market_zone_events WHERE %I IS NULL', v_col)
+      INTO v_null_count;
+    IF v_null_count = 0 THEN
+      EXECUTE format('ALTER TABLE public.market_zone_events ALTER COLUMN %I SET NOT NULL', v_col);
+    ELSE
+      RAISE NOTICE 'BLOCKER: public.market_zone_events.% has % NULL row(s); NOT NULL skipped.', v_col, v_null_count;
+    END IF;
+  END LOOP;
+
+  FOREACH v_col IN ARRAY v_required_nonblank LOOP
+    EXECUTE format('SELECT count(*) FROM public.market_zone_events WHERE %I IS NOT NULL AND TRIM(%I::TEXT) = ''''', v_col, v_col)
+      INTO v_blank_count;
+    IF v_blank_count > 0 THEN
+      RAISE NOTICE 'BLOCKER: public.market_zone_events.% has % blank/whitespace row(s).', v_col, v_blank_count;
+    END IF;
+  END LOOP;
+END $$;
 
 -- Ensure PK, FKs (with ON DELETE CASCADE), UNIQUE, and CHECK constraints on public.market_zone_events
 DO $$
 DECLARE
   v_fk_name TEXT;
   v_fk_deltype CHAR;
+  v_fk_validated BOOLEAN;
   v_has_uq BOOLEAN;
   v_dups BIGINT;
+  v_c RECORD;
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint
@@ -535,12 +791,13 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.market_zone_events GROUP BY id HAVING count(*) > 1) THEN
       ALTER TABLE public.market_zone_events ADD CONSTRAINT market_zone_events_pkey PRIMARY KEY (id);
     ELSE
-      RAISE NOTICE 'SKIPPED market_zone_events_pkey: NULL or duplicate id values exist.';
+      RAISE NOTICE 'BLOCKER: market_zone_events_pkey skipped (NULL or duplicate id values exist).';
     END IF;
   END IF;
 
   -- FK: zone_id -> public.market_zones(id) ON DELETE CASCADE
-  SELECT c.conname, c.confdeltype INTO v_fk_name, v_fk_deltype
+  SELECT c.conname, c.confdeltype, c.convalidated
+  INTO v_fk_name, v_fk_deltype, v_fk_validated
   FROM pg_constraint c
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
   WHERE c.conrelid = 'public.market_zone_events'::regclass
@@ -556,7 +813,7 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT fk_market_zone_events_zone_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zone_events_zone_id added NOT VALID (legacy orphans exist).';
+      RAISE NOTICE 'BLOCKER: fk_market_zone_events_zone_id could not be validated (orphaned zone_id rows exist).';
     END;
   ELSIF v_fk_deltype <> 'c' THEN
     EXECUTE format('ALTER TABLE public.market_zone_events DROP CONSTRAINT %I', v_fk_name);
@@ -566,14 +823,22 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT fk_market_zone_events_zone_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zone_events_zone_id recreated with ON DELETE CASCADE as NOT VALID.';
+      RAISE NOTICE 'BLOCKER: fk_market_zone_events_zone_id recreated with ON DELETE CASCADE but could not be validated.';
+    END;
+  ELSIF NOT v_fk_validated THEN
+    BEGIN
+      EXECUTE format('ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT %I', v_fk_name);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'BLOCKER: % remains NOT VALID (orphaned zone_id rows exist).', v_fk_name;
     END;
   END IF;
 
   -- FK: watcher_id -> public.watchers(id) ON DELETE CASCADE
   v_fk_name := NULL;
   v_fk_deltype := NULL;
-  SELECT c.conname, c.confdeltype INTO v_fk_name, v_fk_deltype
+  v_fk_validated := NULL;
+  SELECT c.conname, c.confdeltype, c.convalidated
+  INTO v_fk_name, v_fk_deltype, v_fk_validated
   FROM pg_constraint c
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
   WHERE c.conrelid = 'public.market_zone_events'::regclass
@@ -589,7 +854,7 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT fk_market_zone_events_watcher_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zone_events_watcher_id added NOT VALID (legacy orphans exist).';
+      RAISE NOTICE 'BLOCKER: fk_market_zone_events_watcher_id could not be validated (orphaned watcher_id rows exist).';
     END;
   ELSIF v_fk_deltype <> 'c' THEN
     EXECUTE format('ALTER TABLE public.market_zone_events DROP CONSTRAINT %I', v_fk_name);
@@ -599,14 +864,22 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT fk_market_zone_events_watcher_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zone_events_watcher_id recreated with ON DELETE CASCADE as NOT VALID.';
+      RAISE NOTICE 'BLOCKER: fk_market_zone_events_watcher_id recreated with ON DELETE CASCADE but could not be validated.';
+    END;
+  ELSIF NOT v_fk_validated THEN
+    BEGIN
+      EXECUTE format('ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT %I', v_fk_name);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'BLOCKER: % remains NOT VALID (orphaned watcher_id rows exist).', v_fk_name;
     END;
   END IF;
 
   -- FK: user_id -> auth.users(id) ON DELETE CASCADE
   v_fk_name := NULL;
   v_fk_deltype := NULL;
-  SELECT c.conname, c.confdeltype INTO v_fk_name, v_fk_deltype
+  v_fk_validated := NULL;
+  SELECT c.conname, c.confdeltype, c.convalidated
+  INTO v_fk_name, v_fk_deltype, v_fk_validated
   FROM pg_constraint c
   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
   WHERE c.conrelid = 'public.market_zone_events'::regclass
@@ -622,7 +895,7 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT fk_market_zone_events_user_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zone_events_user_id added NOT VALID (legacy orphans exist).';
+      RAISE NOTICE 'BLOCKER: fk_market_zone_events_user_id could not be validated (orphaned user_id rows exist).';
     END;
   ELSIF v_fk_deltype <> 'c' THEN
     EXECUTE format('ALTER TABLE public.market_zone_events DROP CONSTRAINT %I', v_fk_name);
@@ -632,7 +905,13 @@ BEGIN
     BEGIN
       ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT fk_market_zone_events_user_id;
     EXCEPTION WHEN foreign_key_violation THEN
-      RAISE NOTICE 'fk_market_zone_events_user_id recreated with ON DELETE CASCADE as NOT VALID.';
+      RAISE NOTICE 'BLOCKER: fk_market_zone_events_user_id recreated with ON DELETE CASCADE but could not be validated.';
+    END;
+  ELSIF NOT v_fk_validated THEN
+    BEGIN
+      EXECUTE format('ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT %I', v_fk_name);
+    EXCEPTION WHEN foreign_key_violation THEN
+      RAISE NOTICE 'BLOCKER: % remains NOT VALID (orphaned user_id rows exist).', v_fk_name;
     END;
   END IF;
 
@@ -661,24 +940,30 @@ BEGIN
       ALTER TABLE public.market_zone_events
         ADD CONSTRAINT uq_market_zone_events_key UNIQUE (zone_id, event_key);
     ELSE
-      RAISE NOTICE 'SKIPPED uq_market_zone_events_key: % duplicate (zone_id, event_key) group(s) exist.', v_dups;
+      RAISE NOTICE 'BLOCKER: uq_market_zone_events_key skipped (% duplicate (zone_id, event_key) group(s) exist).', v_dups;
     END IF;
   END IF;
 
-  -- CHECK valid new_state
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conrelid = 'public.market_zone_events'::regclass AND conname = 'chk_market_zone_events_new_state'
-  ) THEN
-    ALTER TABLE public.market_zone_events
-      ADD CONSTRAINT chk_market_zone_events_new_state
-      CHECK (new_state IN ('FRESH','WAITING_FOR_TAP','TOUCHED_MINIMAL','ZONE_TAPPED','AWAITING_REJECTION','PARTIALLY_MITIGATED','CONFIRMED','FULLY_MITIGATED','INVALIDATED','EXPIRED')) NOT VALID;
-  END IF;
-  BEGIN
-    ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT chk_market_zone_events_new_state;
-  EXCEPTION WHEN check_violation THEN
-    RAISE NOTICE 'Constraint chk_market_zone_events_new_state left NOT VALID due to legacy row(s).';
-  END;
+  -- CHECK constraints (added NOT VALID then validated; pre-COMMIT check requires convalidated = true)
+  FOR v_c IN
+    SELECT * FROM (VALUES
+      ('chk_market_zone_events_event_key_nonempty', 'NULLIF(TRIM(event_key), '''') IS NOT NULL'),
+      ('chk_market_zone_events_reason_nonempty', 'NULLIF(TRIM(reason), '''') IS NOT NULL'),
+      ('chk_market_zone_events_new_state', 'new_state IN (''FRESH'',''WAITING_FOR_TAP'',''TOUCHED_MINIMAL'',''ZONE_TAPPED'',''AWAITING_REJECTION'',''PARTIALLY_MITIGATED'',''CONFIRMED'',''FULLY_MITIGATED'',''INVALIDATED'',''EXPIRED'')')
+    ) AS t(cname, expr)
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint
+      WHERE conrelid = 'public.market_zone_events'::regclass AND conname = v_c.cname
+    ) THEN
+      EXECUTE format('ALTER TABLE public.market_zone_events ADD CONSTRAINT %I CHECK (%s) NOT VALID', v_c.cname, v_c.expr);
+    END IF;
+    BEGIN
+      EXECUTE format('ALTER TABLE public.market_zone_events VALIDATE CONSTRAINT %I', v_c.cname);
+    EXCEPTION WHEN check_violation THEN
+      RAISE NOTICE 'BLOCKER: constraint % remains NOT VALID due to legacy row(s).', v_c.cname;
+    END;
+  END LOOP;
 END $$;
 
 CREATE INDEX IF NOT EXISTS idx_market_zone_events_zone_created
@@ -688,7 +973,7 @@ CREATE INDEX IF NOT EXISTS idx_market_zone_events_watcher_created
 CREATE INDEX IF NOT EXISTS idx_market_zone_events_user_id
   ON public.market_zone_events (user_id);
 
-COMMENT ON TABLE public.market_zone_events IS 'Append-only lifecycle transition audit history for public.market_zones, deduplicated by (zone_id, event_key). Direct UPDATE and DELETE are blocked by trigger; parent ON DELETE CASCADE is preserved.';
+COMMENT ON TABLE public.market_zone_events IS 'Append-only lifecycle transition audit history for public.market_zones, deduplicated by (zone_id, event_key). Direct UPDATE and direct DELETE are blocked by trigger. Because foreign keys use ON DELETE CASCADE, deleting a parent market_zones, watchers, or auth.users row cascade-deletes its associated event rows.';
 
 -- ============================================================================
 -- 3. HELPER FUNCTIONS & INTEGRITY / LIFECYCLE / APPEND-ONLY TRIGGERS
@@ -720,6 +1005,7 @@ GRANT EXECUTE ON FUNCTION public.market_zone_state_rank(TEXT) TO authenticated, 
 -- Guards public.market_zones on BOTH INSERT and UPDATE:
 --   - Verifies watcher existence & user_id ownership on INSERT
 --   - Locks immutable identity & boundary columns on UPDATE
+--   - Uses nested CASE for all JSONB array checks (safe for null/object/scalar/array)
 --   - Enforces monotonic tap counts, penetration maxima, and tap timestamps
 --   - Enforces irreversible terminal states (FULLY_MITIGATED, INVALIDATED, EXPIRED)
 --   - Prevents backward lifecycle rank regression across concurrent/stale scans
@@ -735,6 +1021,7 @@ DECLARE
   v_new_terminal BOOLEAN;
   v_old_rank INTEGER;
   v_new_rank INTEGER;
+  v_old_evidence JSONB;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF NEW.watcher_id IS NULL OR NEW.user_id IS NULL OR NULLIF(TRIM(NEW.zone_key), '') IS NULL THEN
@@ -760,7 +1047,10 @@ BEGIN
     NEW.timeframe := UPPER(COALESCE(NULLIF(TRIM(NEW.timeframe), ''), 'M5'));
     NEW.direction := UPPER(TRIM(NEW.direction));
     NEW.state := UPPER(COALESCE(NULLIF(TRIM(NEW.state), ''), 'FRESH'));
-    NEW.evidence := CASE WHEN jsonb_typeof(NEW.evidence) = 'array' THEN NEW.evidence ELSE '[]'::jsonb END;
+    NEW.evidence := CASE
+      WHEN jsonb_typeof(NEW.evidence) = 'array' THEN NEW.evidence
+      ELSE '[]'::jsonb
+    END;
     NEW.created_at := COALESCE(NEW.created_at, now());
     NEW.updated_at := now();
     NEW.last_seen_at := now();
@@ -797,9 +1087,18 @@ BEGIN
   NEW.updated_at := now();
   NEW.last_seen_at := now();
   NEW.state := UPPER(COALESCE(NULLIF(TRIM(NEW.state), ''), OLD.state));
+
+  v_old_evidence := CASE
+    WHEN jsonb_typeof(OLD.evidence) = 'array' THEN OLD.evidence
+    ELSE '[]'::jsonb
+  END;
   NEW.evidence := CASE
-    WHEN jsonb_typeof(NEW.evidence) = 'array' AND jsonb_array_length(NEW.evidence) > 0 THEN NEW.evidence
-    ELSE COALESCE(OLD.evidence, '[]'::jsonb)
+    WHEN jsonb_typeof(NEW.evidence) = 'array' THEN
+      CASE
+        WHEN jsonb_array_length(NEW.evidence) > 0 THEN NEW.evidence
+        ELSE v_old_evidence
+      END
+    ELSE v_old_evidence
   END;
 
   -- Monotonic penetration & tap counters never regress
@@ -923,8 +1222,11 @@ CREATE TRIGGER trg_market_zone_events_integrity
   FOR EACH ROW
   EXECUTE FUNCTION public.enforce_market_zone_event_integrity();
 
--- Protects public.market_zone_events against BOTH UPDATE and direct DELETE,
--- while still permitting legitimate FK ON DELETE CASCADE from market_zones / watchers / auth.users.
+-- Blocks direct UPDATE and direct DELETE on public.market_zone_events while
+-- permitting legitimate FK ON DELETE CASCADE when ANY parent in the cascade
+-- chain (market_zones, watchers, or auth.users) has already been removed.
+-- Checking all three parent tables avoids blocking auth.users deletions due to
+-- PostgreSQL FK cascade execution order across independent foreign keys.
 CREATE OR REPLACE FUNCTION public.prevent_market_zone_event_mutation()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -937,13 +1239,16 @@ BEGIN
   END IF;
 
   IF TG_OP = 'DELETE' THEN
-    -- During ON DELETE CASCADE from market_zones, watchers, or auth.users,
-    -- the parent row in market_zones (or watchers) has already been removed.
-    IF EXISTS (SELECT 1 FROM public.market_zones WHERE id = OLD.zone_id)
-       AND EXISTS (SELECT 1 FROM public.watchers WHERE id = OLD.watcher_id) THEN
-      RAISE EXCEPTION 'public.market_zone_events is append-only and cannot be deleted directly.';
+    IF pg_trigger_depth() > 1
+       AND (
+         NOT EXISTS (SELECT 1 FROM public.market_zones WHERE id = OLD.zone_id)
+         OR NOT EXISTS (SELECT 1 FROM public.watchers WHERE id = OLD.watcher_id)
+         OR NOT EXISTS (SELECT 1 FROM auth.users WHERE id = OLD.user_id)
+       ) THEN
+      RETURN OLD;
     END IF;
-    RETURN OLD;
+
+    RAISE EXCEPTION 'public.market_zone_events is append-only and cannot be deleted directly.';
   END IF;
 
   RETURN NULL;
@@ -960,6 +1265,7 @@ CREATE TRIGGER trg_market_zone_events_immutable
 
 -- ============================================================================
 -- 4. ATOMIC UPSERT + TRANSITION EVENT RPC (service_role only)
+-- Exact parameter & return contract matched to src/lib/market-zones-repository.ts
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.upsert_market_zone_atomic(
   p_zone JSONB,
@@ -992,11 +1298,22 @@ DECLARE
   v_existing_terminal BOOLEAN := false;
   v_saved_terminal BOOLEAN := false;
   v_prev_state TEXT := NULL;
+  v_event_from_state TEXT := NULL;
+  v_event_to_state TEXT := NULL;
+  v_event_reason TEXT;
   v_event_key TEXT;
   v_event_row_count INTEGER := 0;
   v_event_inserted BOOLEAN := false;
   v_terminal_blocked BOOLEAN := false;
   v_state_changed BOOLEAN := false;
+  v_has_previous_state BOOLEAN := false;
+  v_has_new_state BOOLEAN := false;
+  v_has_price_at_transition BOOLEAN := false;
+  v_has_from_state BOOLEAN := false;
+  v_has_to_state BOOLEAN := false;
+  v_has_price BOOLEAN := false;
+  v_insert_cols TEXT;
+  v_insert_vals TEXT;
 BEGIN
   IF p_zone IS NULL OR jsonb_typeof(p_zone) <> 'object' THEN
     RAISE EXCEPTION 'p_zone must be a non-null JSON object.';
@@ -1038,8 +1355,13 @@ BEGIN
     RAISE EXCEPTION 'zone_high (%) must be >= zone_low (%).', v_zone_high, v_zone_low;
   END IF;
 
-  -- Normalize incoming state aliases to match market-zones-repository.ts
-  v_raw_state := UPPER(COALESCE(NULLIF(TRIM(p_zone->>'state'), ''), 'FRESH'));
+  -- Strictly require incoming lifecycle state (never fabricate FRESH)
+  v_raw_state := UPPER(NULLIF(TRIM(p_zone->>'state'), ''));
+  IF v_raw_state IS NULL THEN
+    RAISE EXCEPTION 'zone state is required for upsert_market_zone_atomic and cannot be null or empty (zone_key=%).', v_zone_key;
+  END IF;
+
+  -- Normalize recognized aliases to match market-zones-repository.ts
   v_incoming_state := CASE v_raw_state
     WHEN 'MITIGATED' THEN 'FULLY_MITIGATED'
     WHEN 'EXPIRED_WITHOUT_ENTRY' THEN 'EXPIRED'
@@ -1055,14 +1377,25 @@ BEGIN
   END IF;
 
   v_incoming_terminal := v_incoming_state IN ('FULLY_MITIGATED', 'INVALIDATED', 'EXPIRED');
-  IF p_zone ? 'is_terminal' AND NULLIF(TRIM(p_zone->>'is_terminal'), '') IS NOT NULL THEN
-    v_incoming_is_terminal_flag := (p_zone->>'is_terminal')::BOOLEAN;
+  IF p_zone ? 'is_terminal' THEN
+    IF jsonb_typeof(p_zone->'is_terminal') = 'boolean' THEN
+      v_incoming_is_terminal_flag := (p_zone->>'is_terminal')::BOOLEAN;
+    ELSIF NULLIF(TRIM(p_zone->>'is_terminal'), '') IS NOT NULL THEN
+      v_incoming_is_terminal_flag := (p_zone->>'is_terminal')::BOOLEAN;
+    ELSE
+      v_incoming_is_terminal_flag := v_incoming_terminal;
+    END IF;
   ELSE
     v_incoming_is_terminal_flag := v_incoming_terminal;
   END IF;
 
+  -- Nested CASE guarantees jsonb_typeof is validated before any array operation
   v_evidence := CASE
-    WHEN p_zone ? 'evidence' AND jsonb_typeof(p_zone->'evidence') = 'array' THEN p_zone->'evidence'
+    WHEN p_zone ? 'evidence' THEN
+      CASE
+        WHEN jsonb_typeof(p_zone->'evidence') = 'array' THEN p_zone->'evidence'
+        ELSE '[]'::jsonb
+      END
     ELSE '[]'::jsonb
   END;
 
@@ -1177,8 +1510,18 @@ BEGIN
     trade_block_reason = EXCLUDED.trade_block_reason,
     reasoning = COALESCE(NULLIF(EXCLUDED.reasoning, ''), public.market_zones.reasoning),
     evidence = CASE
-      WHEN jsonb_typeof(EXCLUDED.evidence) = 'array' AND jsonb_array_length(EXCLUDED.evidence) > 0 THEN EXCLUDED.evidence
-      ELSE public.market_zones.evidence
+      WHEN jsonb_typeof(EXCLUDED.evidence) = 'array' THEN
+        CASE
+          WHEN jsonb_array_length(EXCLUDED.evidence) > 0 THEN EXCLUDED.evidence
+          ELSE CASE
+            WHEN jsonb_typeof(public.market_zones.evidence) = 'array' THEN public.market_zones.evidence
+            ELSE '[]'::jsonb
+          END
+        END
+      ELSE CASE
+        WHEN jsonb_typeof(public.market_zones.evidence) = 'array' THEN public.market_zones.evidence
+        ELSE '[]'::jsonb
+      END
     END,
     is_terminal = EXCLUDED.is_terminal,
     terminal_at = EXCLUDED.terminal_at,
@@ -1200,36 +1543,119 @@ BEGIN
 
   -- Append transition event only on initial discovery or real state change (deduped by event_key)
   IF v_state_changed THEN
+    -- Validate resulting target state explicitly before event insertion (never fabricate FRESH)
+    v_event_to_state := UPPER(NULLIF(TRIM(v_saved.state), ''));
+    v_event_to_state := CASE v_event_to_state
+      WHEN 'MITIGATED' THEN 'FULLY_MITIGATED'
+      WHEN 'EXPIRED_WITHOUT_ENTRY' THEN 'EXPIRED'
+      WHEN 'ARCHIVED' THEN 'EXPIRED'
+      ELSE v_event_to_state
+    END;
+
+    IF v_event_to_state IS NULL OR v_event_to_state NOT IN (
+      'FRESH','WAITING_FOR_TAP','TOUCHED_MINIMAL','ZONE_TAPPED','AWAITING_REJECTION',
+      'PARTIALLY_MITIGATED','CONFIRMED','FULLY_MITIGATED','INVALIDATED','EXPIRED'
+    ) THEN
+      RAISE EXCEPTION 'Cannot insert market_zone_events row: resulting state (%) is missing or invalid (zone_key=%).', v_saved.state, v_saved.zone_key;
+    END IF;
+
+    -- Validate previous state when present (NULL for initial zone discovery)
+    IF v_prev_state IS NOT NULL THEN
+      v_event_from_state := UPPER(NULLIF(TRIM(v_prev_state), ''));
+      v_event_from_state := CASE v_event_from_state
+        WHEN 'MITIGATED' THEN 'FULLY_MITIGATED'
+        WHEN 'EXPIRED_WITHOUT_ENTRY' THEN 'EXPIRED'
+        WHEN 'ARCHIVED' THEN 'EXPIRED'
+        ELSE v_event_from_state
+      END;
+      IF v_event_from_state IS NOT NULL AND v_event_from_state NOT IN (
+        'FRESH','WAITING_FOR_TAP','TOUCHED_MINIMAL','ZONE_TAPPED','AWAITING_REJECTION',
+        'PARTIALLY_MITIGATED','CONFIRMED','FULLY_MITIGATED','INVALIDATED','EXPIRED'
+      ) THEN
+        RAISE EXCEPTION 'Cannot insert market_zone_events row: previous state (%) is invalid (zone_key=%).', v_prev_state, v_saved.zone_key;
+      END IF;
+    ELSE
+      v_event_from_state := NULL;
+    END IF;
+
     v_event_key := COALESCE(
       NULLIF(TRIM(p_event_key), ''),
-      v_saved.zone_key || '|' || COALESCE(v_prev_state, 'NONE') || '|' || v_saved.state || '|' ||
+      v_saved.zone_key || '|' || COALESCE(v_event_from_state, 'NONE') || '|' || v_event_to_state || '|' ||
       COALESCE(to_char(p_candle_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), '')
     );
 
-    INSERT INTO public.market_zone_events (
-      zone_id,
-      watcher_id,
-      user_id,
-      previous_state,
-      new_state,
-      candle_time,
-      price_at_transition,
-      mitigation_pct,
-      reason,
-      event_key
-    ) VALUES (
+    v_event_reason := COALESCE(
+      NULLIF(TRIM(p_reason), ''),
+      CASE WHEN NOT v_had_existing THEN 'Zone discovered and persisted' ELSE 'Lifecycle state transition' END
+    );
+
+    -- Inspect live columns on public.market_zone_events so both canonical and legacy columns
+    -- are populated consistently without weakening any NOT NULL constraint.
+    SELECT
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'previous_state'),
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'new_state'),
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'price_at_transition'),
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'from_state'),
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'to_state'),
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'market_zone_events' AND column_name = 'price')
+    INTO
+      v_has_previous_state,
+      v_has_new_state,
+      v_has_price_at_transition,
+      v_has_from_state,
+      v_has_to_state,
+      v_has_price;
+
+    IF NOT (v_has_new_state OR v_has_to_state) THEN
+      RAISE EXCEPTION 'public.market_zone_events is missing both new_state and to_state columns.';
+    END IF;
+
+    v_insert_cols := 'zone_id, watcher_id, user_id, candle_time, mitigation_pct, reason, event_key';
+    v_insert_vals := '$1, $2, $3, $4, $5, $6, $7';
+
+    IF v_has_previous_state THEN
+      v_insert_cols := v_insert_cols || ', previous_state';
+      v_insert_vals := v_insert_vals || ', $8';
+    END IF;
+    IF v_has_new_state THEN
+      v_insert_cols := v_insert_cols || ', new_state';
+      v_insert_vals := v_insert_vals || ', $9';
+    END IF;
+    IF v_has_price_at_transition THEN
+      v_insert_cols := v_insert_cols || ', price_at_transition';
+      v_insert_vals := v_insert_vals || ', $10';
+    END IF;
+    IF v_has_from_state THEN
+      v_insert_cols := v_insert_cols || ', from_state';
+      v_insert_vals := v_insert_vals || ', $11';
+    END IF;
+    IF v_has_to_state THEN
+      v_insert_cols := v_insert_cols || ', to_state';
+      v_insert_vals := v_insert_vals || ', $12';
+    END IF;
+    IF v_has_price THEN
+      v_insert_cols := v_insert_cols || ', price';
+      v_insert_vals := v_insert_vals || ', $13';
+    END IF;
+
+    EXECUTE
+      'INSERT INTO public.market_zone_events (' || v_insert_cols || ') ' ||
+      'VALUES (' || v_insert_vals || ') ' ||
+      'ON CONFLICT (zone_id, event_key) DO NOTHING'
+    USING
       v_saved.id,
       v_saved.watcher_id,
       v_saved.user_id,
-      v_prev_state,
-      v_saved.state,
       p_candle_time,
-      p_price_at_transition,
       v_saved.mitigation_pct,
-      COALESCE(NULLIF(TRIM(p_reason), ''), CASE WHEN NOT v_had_existing THEN 'Zone discovered and persisted' ELSE 'Lifecycle state transition' END),
-      v_event_key
-    )
-    ON CONFLICT (zone_id, event_key) DO NOTHING;
+      v_event_reason,
+      v_event_key,
+      v_event_from_state,
+      v_event_to_state,
+      p_price_at_transition,
+      v_event_from_state,
+      v_event_to_state,
+      p_price_at_transition;
 
     GET DIAGNOSTICS v_event_row_count = ROW_COUNT;
     v_event_inserted := v_event_row_count > 0;
@@ -1332,10 +1758,424 @@ DROP POLICY IF EXISTS "Users can insert own market zone events" ON public.market
 DROP POLICY IF EXISTS "Users can update own market zone events" ON public.market_zone_events;
 DROP POLICY IF EXISTS "Users can delete own market zone events" ON public.market_zone_events;
 
+-- ============================================================================
+-- 6. STRICT PRE-COMMIT VERIFICATION (raises EXCEPTION & rolls back on ANY failure)
+-- ============================================================================
+DO $$
+DECLARE
+  v_snap _mz_migration_snapshot%ROWTYPE;
+  v_errors TEXT[] := ARRAY[]::TEXT[];
+  v_count BIGINT;
+  v_bad_cols TEXT;
+  v_bad_notnull TEXT;
+  v_bad_checks TEXT;
+  v_post_mz_rows BIGINT := 0;
+  v_post_mze_rows BIGINT := 0;
+  v_post_watchers_zd BIGINT := 0;
+  v_unmigrated_from BIGINT := 0;
+  v_unmigrated_to BIGINT := 0;
+  v_unmigrated_price BIGINT := 0;
+  v_fake_fresh BIGINT := 0;
+  v_fn_oid OID;
+BEGIN
+  SELECT * INTO v_snap FROM _mz_migration_snapshot LIMIT 1;
+
+  -- 6.1 Required columns exist (42 on market_zones + 12 on market_zone_events)
+  SELECT string_agg(req.tbl || '.' || req.col, ', ' ORDER BY req.tbl, req.col)
+  INTO v_bad_cols
+  FROM (
+    VALUES
+      ('market_zones','id'),('market_zones','watcher_id'),('market_zones','user_id'),('market_zones','zone_key'),
+      ('market_zones','symbol'),('market_zones','timeframe'),('market_zones','zone_type'),('market_zones','zone_category'),
+      ('market_zones','zone_sub_type'),('market_zones','zone_boundary_mode'),('market_zones','direction'),
+      ('market_zones','zone_high'),('market_zones','zone_low'),('market_zones','invalidation_level'),
+      ('market_zones','origin_candle_time'),('market_zones','displacement_candle_time'),('market_zones','state'),
+      ('market_zones','first_tap_time'),('market_zones','last_tap_time'),('market_zones','tap_count'),
+      ('market_zones','max_wick_penetration_pct'),('market_zones','max_body_penetration_pct'),('market_zones','mitigation_pct'),
+      ('market_zones','filled_percentage'),('market_zones','closed_beyond_midpoint'),('market_zones','closed_beyond_invalidation'),
+      ('market_zones','htf_aligned'),('market_zones','htf_trend'),('market_zones','strategy_eligible'),
+      ('market_zones','strength'),('market_zones','trade_qualified'),('market_zones','trade_quality_score'),
+      ('market_zones','trade_block_reason'),('market_zones','reasoning'),('market_zones','evidence'),
+      ('market_zones','is_terminal'),('market_zones','terminal_at'),('market_zones','terminal_reason'),
+      ('market_zones','last_seen_at'),('market_zones','lifecycle_version'),('market_zones','created_at'),('market_zones','updated_at'),
+      ('market_zone_events','id'),('market_zone_events','zone_id'),('market_zone_events','watcher_id'),('market_zone_events','user_id'),
+      ('market_zone_events','previous_state'),('market_zone_events','new_state'),('market_zone_events','candle_time'),
+      ('market_zone_events','price_at_transition'),('market_zone_events','mitigation_pct'),('market_zone_events','reason'),
+      ('market_zone_events','event_key'),('market_zone_events','created_at')
+  ) AS req(tbl, col)
+  WHERE NOT EXISTS (
+    SELECT 1 FROM information_schema.columns c
+    WHERE c.table_schema = 'public' AND c.table_name = req.tbl AND c.column_name = req.col
+  );
+  IF v_bad_cols IS NOT NULL THEN
+    v_errors := array_append(v_errors, 'Missing required column(s): ' || v_bad_cols);
+  END IF;
+
+  -- 6.2 Required NOT NULL enforcement (attnotnull = true)
+  SELECT string_agg(req.tbl || '.' || req.col, ', ' ORDER BY req.tbl, req.col)
+  INTO v_bad_notnull
+  FROM (
+    VALUES
+      ('market_zones','id'),('market_zones','watcher_id'),('market_zones','user_id'),('market_zones','zone_key'),
+      ('market_zones','symbol'),('market_zones','timeframe'),('market_zones','zone_type'),
+      ('market_zones','direction'),('market_zones','zone_high'),('market_zones','zone_low'),
+      ('market_zones','state'),('market_zones','tap_count'),('market_zones','max_wick_penetration_pct'),
+      ('market_zones','max_body_penetration_pct'),('market_zones','mitigation_pct'),
+      ('market_zones','closed_beyond_midpoint'),('market_zones','closed_beyond_invalidation'),
+      ('market_zones','htf_aligned'),('market_zones','strategy_eligible'),('market_zones','trade_qualified'),
+      ('market_zones','evidence'),('market_zones','is_terminal'),('market_zones','last_seen_at'),
+      ('market_zones','lifecycle_version'),('market_zones','created_at'),('market_zones','updated_at'),
+      ('market_zone_events','id'),('market_zone_events','zone_id'),('market_zone_events','watcher_id'),
+      ('market_zone_events','user_id'),('market_zone_events','new_state'),('market_zone_events','reason'),
+      ('market_zone_events','event_key'),('market_zone_events','created_at')
+  ) AS req(tbl, col)
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_attribute a
+    JOIN pg_class c ON c.oid = a.attrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relname = req.tbl
+      AND a.attname = req.col
+      AND a.attnotnull = true
+      AND NOT a.attisdropped
+  );
+  IF v_bad_notnull IS NOT NULL THEN
+    v_errors := array_append(v_errors, 'Required column(s) still nullable (legacy NULLs must be resolved manually): ' || v_bad_notnull);
+  END IF;
+
+  -- 6.3 Primary keys & UNIQUE constraints
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conrelid = 'public.market_zones'::regclass AND contype = 'p'
+  ) THEN
+    v_errors := array_append(v_errors, 'Missing PRIMARY KEY on public.market_zones.');
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conrelid = 'public.market_zone_events'::regclass AND contype = 'p'
+  ) THEN
+    v_errors := array_append(v_errors, 'Missing PRIMARY KEY on public.market_zone_events.');
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint c
+    WHERE c.conrelid = 'public.market_zones'::regclass AND c.contype = 'u'
+      AND (
+        SELECT array_agg(a.attname::TEXT ORDER BY a.attname::TEXT)
+        FROM unnest(c.conkey) k
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k
+      ) = ARRAY['watcher_id', 'zone_key']
+  ) THEN
+    v_errors := array_append(v_errors, 'Missing UNIQUE (watcher_id, zone_key) on public.market_zones (resolve duplicates manually).');
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint c
+    WHERE c.conrelid = 'public.market_zone_events'::regclass AND c.contype = 'u'
+      AND (
+        SELECT array_agg(a.attname::TEXT ORDER BY a.attname::TEXT)
+        FROM unnest(c.conkey) k
+        JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k
+      ) = ARRAY['event_key', 'zone_id']
+  ) THEN
+    v_errors := array_append(v_errors, 'Missing UNIQUE (zone_id, event_key) on public.market_zone_events (resolve duplicates manually).');
+  END IF;
+
+  -- 6.4 All 5 Foreign Keys must exist with ON DELETE CASCADE AND convalidated = true
+  SELECT count(*) INTO v_count
+  FROM (VALUES
+    ('public.market_zones'::regclass, 'watcher_id', 'public.watchers'::regclass),
+    ('public.market_zones'::regclass, 'user_id', 'auth.users'::regclass),
+    ('public.market_zone_events'::regclass, 'zone_id', 'public.market_zones'::regclass),
+    ('public.market_zone_events'::regclass, 'watcher_id', 'public.watchers'::regclass),
+    ('public.market_zone_events'::regclass, 'user_id', 'auth.users'::regclass)
+  ) AS req_fk(tbl, col, ref_tbl)
+  WHERE EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+    WHERE c.conrelid = req_fk.tbl
+      AND c.contype = 'f'
+      AND c.confrelid = req_fk.ref_tbl
+      AND a.attname = req_fk.col
+      AND c.confdeltype = 'c'
+      AND c.convalidated = true
+  );
+  IF v_count <> 5 THEN
+    v_errors := array_append(v_errors, format('Expected 5 validated ON DELETE CASCADE foreign keys, found %s.', v_count));
+  END IF;
+
+  -- 6.5 All required CHECK constraints must exist AND be convalidated = true
+  SELECT string_agg(req.tbl || '.' || req.cname, ', ' ORDER BY req.tbl, req.cname)
+  INTO v_bad_checks
+  FROM (
+    VALUES
+      ('market_zones', 'chk_market_zones_zone_key_nonempty'),
+      ('market_zones', 'chk_market_zones_direction'),
+      ('market_zones', 'chk_market_zones_state'),
+      ('market_zones', 'chk_market_zones_bounds'),
+      ('market_zones', 'chk_market_zones_tap_count'),
+      ('market_zones', 'chk_market_zones_wick_pct'),
+      ('market_zones', 'chk_market_zones_body_pct'),
+      ('market_zones', 'chk_market_zones_mit_pct'),
+      ('market_zones', 'chk_market_zones_filled_pct'),
+      ('market_zones', 'chk_market_zones_evidence_array'),
+      ('market_zones', 'chk_market_zones_terminal_consistency'),
+      ('market_zone_events', 'chk_market_zone_events_event_key_nonempty'),
+      ('market_zone_events', 'chk_market_zone_events_reason_nonempty'),
+      ('market_zone_events', 'chk_market_zone_events_new_state')
+  ) AS req(tbl, cname)
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    JOIN pg_class cl ON cl.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = cl.relnamespace
+    WHERE n.nspname = 'public'
+      AND cl.relname = req.tbl
+      AND c.conname = req.cname
+      AND c.contype = 'c'
+      AND c.convalidated = true
+  );
+  IF v_bad_checks IS NOT NULL THEN
+    v_errors := array_append(v_errors, 'Missing or NOT VALID CHECK constraint(s): ' || v_bad_checks);
+  END IF;
+
+  -- 6.6 Trigger definitions, timing, events, enabled state & target functions
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_trigger t
+    JOIN pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_namespace pn ON pn.oid = p.pronamespace
+    WHERE t.tgrelid = 'public.market_zones'::regclass
+      AND t.tgname = 'trg_market_zones_lifecycle_guard'
+      AND NOT t.tgisinternal
+      AND t.tgenabled IN ('O', 'A')
+      AND t.tgtype = 23 -- BEFORE INSERT OR UPDATE FOR EACH ROW
+      AND pn.nspname = 'public'
+      AND p.proname = 'enforce_market_zone_lifecycle_guard'
+  ) THEN
+    v_errors := array_append(v_errors, 'Trigger trg_market_zones_lifecycle_guard missing, disabled, or misconfigured.');
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_trigger t
+    JOIN pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_namespace pn ON pn.oid = p.pronamespace
+    WHERE t.tgrelid = 'public.market_zone_events'::regclass
+      AND t.tgname = 'trg_market_zone_events_integrity'
+      AND NOT t.tgisinternal
+      AND t.tgenabled IN ('O', 'A')
+      AND t.tgtype = 7 -- BEFORE INSERT FOR EACH ROW
+      AND pn.nspname = 'public'
+      AND p.proname = 'enforce_market_zone_event_integrity'
+  ) THEN
+    v_errors := array_append(v_errors, 'Trigger trg_market_zone_events_integrity missing, disabled, or misconfigured.');
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_trigger t
+    JOIN pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_namespace pn ON pn.oid = p.pronamespace
+    WHERE t.tgrelid = 'public.market_zone_events'::regclass
+      AND t.tgname = 'trg_market_zone_events_immutable'
+      AND NOT t.tgisinternal
+      AND t.tgenabled IN ('O', 'A')
+      AND t.tgtype = 27 -- BEFORE UPDATE OR DELETE FOR EACH ROW
+      AND pn.nspname = 'public'
+      AND p.proname = 'prevent_market_zone_event_mutation'
+  ) THEN
+    v_errors := array_append(v_errors, 'Trigger trg_market_zone_events_immutable missing, disabled, or misconfigured.');
+  END IF;
+
+  -- 6.7 Function security attributes & exact privileges
+  v_fn_oid := to_regprocedure('public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)');
+  IF v_fn_oid IS NULL THEN
+    v_errors := array_append(v_errors, 'RPC public.upsert_market_zone_atomic is missing.');
+  ELSE
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_proc p
+      WHERE p.oid = v_fn_oid
+        AND p.prosecdef = true
+        AND 'search_path=public' = ANY(COALESCE(p.proconfig, ARRAY[]::TEXT[]))
+    ) THEN
+      v_errors := array_append(v_errors, 'upsert_market_zone_atomic must be SECURITY DEFINER with search_path = public.');
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+      WHERE p.oid = v_fn_oid AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+    ) THEN
+      v_errors := array_append(v_errors, 'PUBLIC must NOT have EXECUTE on upsert_market_zone_atomic.');
+    END IF;
+    IF has_function_privilege('anon', v_fn_oid, 'EXECUTE') THEN
+      v_errors := array_append(v_errors, 'anon must NOT have EXECUTE on upsert_market_zone_atomic.');
+    END IF;
+    IF has_function_privilege('authenticated', v_fn_oid, 'EXECUTE') THEN
+      v_errors := array_append(v_errors, 'authenticated must NOT have EXECUTE on upsert_market_zone_atomic.');
+    END IF;
+    IF NOT has_function_privilege('service_role', v_fn_oid, 'EXECUTE') THEN
+      v_errors := array_append(v_errors, 'service_role MUST have EXECUTE on upsert_market_zone_atomic.');
+    END IF;
+  END IF;
+
+  -- Trigger functions must not be executable by PUBLIC, anon, or authenticated
+  FOR v_fn_oid IN
+    SELECT oid FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN (
+        'enforce_market_zone_lifecycle_guard',
+        'enforce_market_zone_event_integrity',
+        'prevent_market_zone_event_mutation'
+      )
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_proc p
+      WHERE p.oid = v_fn_oid
+        AND p.prosecdef = true
+        AND 'search_path=public' = ANY(COALESCE(p.proconfig, ARRAY[]::TEXT[]))
+    ) THEN
+      v_errors := array_append(v_errors, format('Trigger function %s missing SECURITY DEFINER or search_path = public.', v_fn_oid::regprocedure));
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+      WHERE p.oid = v_fn_oid AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+    ) OR has_function_privilege('anon', v_fn_oid, 'EXECUTE')
+      OR has_function_privilege('authenticated', v_fn_oid, 'EXECUTE') THEN
+      v_errors := array_append(v_errors, format('Trigger function %s must not be executable by PUBLIC/anon/authenticated.', v_fn_oid::regprocedure));
+    END IF;
+  END LOOP;
+
+  -- public.is_admin() privileges
+  v_fn_oid := to_regprocedure('public.is_admin()');
+  IF v_fn_oid IS NULL THEN
+    v_errors := array_append(v_errors, 'Function public.is_admin() is missing.');
+  ELSE
+    IF has_function_privilege('anon', v_fn_oid, 'EXECUTE')
+       OR EXISTS (
+         SELECT 1 FROM pg_proc p, aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) a
+         WHERE p.oid = v_fn_oid AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+       ) THEN
+      v_errors := array_append(v_errors, 'public.is_admin() must not be executable by PUBLIC or anon.');
+    END IF;
+    IF NOT has_function_privilege('authenticated', v_fn_oid, 'EXECUTE')
+       OR NOT has_function_privilege('service_role', v_fn_oid, 'EXECUTE') THEN
+      v_errors := array_append(v_errors, 'public.is_admin() must be executable by authenticated and service_role.');
+    END IF;
+  END IF;
+
+  -- 6.8 RLS enabled & strict table privileges
+  SELECT count(*) INTO v_count
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relname IN ('app_admins', 'market_zones', 'market_zone_events')
+    AND c.relrowsecurity = true;
+  IF v_count <> 3 THEN
+    v_errors := array_append(v_errors, format('Expected RLS enabled on 3 tables, found %s.', v_count));
+  END IF;
+
+  IF has_table_privilege('anon', 'public.market_zones', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.market_zones', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.market_zones', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.market_zones', 'DELETE')
+     OR has_table_privilege('authenticated', 'public.market_zones', 'TRUNCATE')
+     OR NOT has_table_privilege('authenticated', 'public.market_zones', 'SELECT') THEN
+    v_errors := array_append(v_errors, 'Invalid table privileges on public.market_zones.');
+  END IF;
+
+  IF has_table_privilege('anon', 'public.market_zone_events', 'SELECT')
+     OR has_table_privilege('authenticated', 'public.market_zone_events', 'INSERT')
+     OR has_table_privilege('authenticated', 'public.market_zone_events', 'UPDATE')
+     OR has_table_privilege('authenticated', 'public.market_zone_events', 'DELETE')
+     OR has_table_privilege('authenticated', 'public.market_zone_events', 'TRUNCATE')
+     OR NOT has_table_privilege('authenticated', 'public.market_zone_events', 'SELECT') THEN
+    v_errors := array_append(v_errors, 'Invalid table privileges on public.market_zone_events.');
+  END IF;
+
+  -- 6.9 Data integrity & ownership consistency
+  SELECT count(*) INTO v_count
+  FROM public.market_zones z
+  LEFT JOIN public.watchers w ON w.id = z.watcher_id
+  WHERE w.id IS NULL OR z.user_id IS DISTINCT FROM w.user_id;
+  IF v_count > 0 THEN
+    v_errors := array_append(v_errors, format('%s market_zones row(s) have missing watcher or user_id mismatch vs watchers.user_id.', v_count));
+  END IF;
+
+  SELECT count(*) INTO v_count
+  FROM public.market_zone_events e
+  LEFT JOIN public.market_zones z ON z.id = e.zone_id
+  WHERE z.id IS NULL OR e.watcher_id IS DISTINCT FROM z.watcher_id OR e.user_id IS DISTINCT FROM z.user_id;
+  IF v_count > 0 THEN
+    v_errors := array_append(v_errors, format('%s market_zone_events row(s) have missing parent zone or ownership mismatch.', v_count));
+  END IF;
+
+  SELECT count(*) INTO v_count
+  FROM public.market_zones
+  WHERE (state IN ('FULLY_MITIGATED','INVALIDATED','EXPIRED') AND (is_terminal = false OR trade_qualified = true))
+     OR (state NOT IN ('FULLY_MITIGATED','INVALIDATED','EXPIRED') AND is_terminal = true);
+  IF v_count > 0 THEN
+    v_errors := array_append(v_errors, format('%s contradictory terminal market_zones row(s) remain.', v_count));
+  END IF;
+
+  -- 6.10 Legacy row & column preservation checks
+  SELECT count(*) INTO v_post_mz_rows FROM public.market_zones;
+  SELECT count(*) INTO v_post_mze_rows FROM public.market_zone_events;
+  SELECT count(*) FILTER (WHERE zone_data IS NOT NULL) INTO v_post_watchers_zd FROM public.watchers;
+
+  IF v_post_mz_rows <> v_snap.pre_mz_rows THEN
+    v_errors := array_append(v_errors, format('market_zones row count changed (%s -> %s).', v_snap.pre_mz_rows, v_post_mz_rows));
+  END IF;
+  IF v_post_mze_rows <> v_snap.pre_mze_rows THEN
+    v_errors := array_append(v_errors, format('market_zone_events row count changed (%s -> %s).', v_snap.pre_mze_rows, v_post_mze_rows));
+  END IF;
+  IF v_post_watchers_zd <> v_snap.pre_watchers_zone_data_nonnull THEN
+    v_errors := array_append(v_errors, format('watchers.zone_data non-null count changed (%s -> %s).', v_snap.pre_watchers_zone_data_nonnull, v_post_watchers_zd));
+  END IF;
+
+  IF v_snap.had_mze_from_state THEN
+    EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE from_state IS NOT NULL AND TRIM(from_state::TEXT) <> '''' AND (previous_state IS NULL OR TRIM(previous_state) = '''')'
+      INTO v_unmigrated_from;
+    IF v_unmigrated_from > 0 THEN
+      v_errors := array_append(v_errors, format('%s legacy event row(s) with from_state were not migrated into previous_state.', v_unmigrated_from));
+    END IF;
+  END IF;
+
+  IF v_snap.had_mze_to_state THEN
+    EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE to_state IS NOT NULL AND TRIM(to_state::TEXT) <> '''' AND (new_state IS NULL OR TRIM(new_state) = '''')'
+      INTO v_unmigrated_to;
+    IF v_unmigrated_to > 0 THEN
+      v_errors := array_append(v_errors, format('%s legacy event row(s) with to_state were not migrated into new_state.', v_unmigrated_to));
+    END IF;
+
+    EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE (to_state IS NULL OR TRIM(to_state::TEXT) = '''') AND new_state = ''FRESH'''
+      INTO v_fake_fresh;
+    IF v_fake_fresh > v_snap.pre_empty_to_state_fresh THEN
+      v_errors := array_append(v_errors, format('Migration introduced %s unexpected FRESH new_state value(s) from empty to_state (before=%s, after=%s).', v_fake_fresh - v_snap.pre_empty_to_state_fresh, v_snap.pre_empty_to_state_fresh, v_fake_fresh));
+    END IF;
+  END IF;
+
+  IF v_snap.had_mze_price THEN
+    EXECUTE 'SELECT count(*) FROM public.market_zone_events WHERE price IS NOT NULL AND price_at_transition IS NULL'
+      INTO v_unmigrated_price;
+    IF v_unmigrated_price > 0 THEN
+      v_errors := array_append(v_errors, format('%s legacy event row(s) with price were not migrated into price_at_transition.', v_unmigrated_price));
+    END IF;
+  END IF;
+
+  IF array_length(v_errors, 1) IS NOT NULL THEN
+    RAISE EXCEPTION E'POST-MIGRATION VERIFICATION FAILED — TRANSACTION ROLLED BACK:\n  - %',
+      array_to_string(v_errors, E'\n  - ');
+  END IF;
+
+  RAISE NOTICE 'POST-MIGRATION VERIFICATION PASSED: all columns, NOT NULL rules, PK/UNIQUE/validated FKs/validated CHECKs, triggers, privileges, RLS, ownership checks, and legacy event preservations verified.';
+END $$;
+
 COMMIT;
 
 -- ============================================================================
--- 6. POST-MIGRATION VERIFICATION (read-only)
+-- 7. POST-COMMIT STATUS SUMMARY (read-only; executes only if COMMIT succeeded)
 -- ============================================================================
 SELECT
   'market_zones_column_count' AS check_name,
@@ -1350,7 +2190,7 @@ UNION ALL
 SELECT
   'market_zone_events_column_count',
   count(*)::TEXT,
-  '12',
+  '12+ (legacy preserved)',
   CASE WHEN count(*) >= 12 THEN 'PASS' ELSE 'FAIL' END
 FROM information_schema.columns
 WHERE table_schema = 'public' AND table_name = 'market_zone_events'
@@ -1358,34 +2198,66 @@ WHERE table_schema = 'public' AND table_name = 'market_zone_events'
 UNION ALL
 
 SELECT
-  'missing_required_columns',
+  'validated_cascade_fks',
   count(*)::TEXT,
-  '0',
-  CASE WHEN count(*) = 0 THEN 'PASS' ELSE 'FAIL' END
-FROM (
-  VALUES
-    ('market_zones','id'),('market_zones','watcher_id'),('market_zones','user_id'),('market_zones','zone_key'),
-    ('market_zones','symbol'),('market_zones','timeframe'),('market_zones','zone_type'),('market_zones','zone_category'),
-    ('market_zones','zone_sub_type'),('market_zones','zone_boundary_mode'),('market_zones','direction'),
-    ('market_zones','zone_high'),('market_zones','zone_low'),('market_zones','invalidation_level'),
-    ('market_zones','origin_candle_time'),('market_zones','displacement_candle_time'),('market_zones','state'),
-    ('market_zones','first_tap_time'),('market_zones','last_tap_time'),('market_zones','tap_count'),
-    ('market_zones','max_wick_penetration_pct'),('market_zones','max_body_penetration_pct'),('market_zones','mitigation_pct'),
-    ('market_zones','filled_percentage'),('market_zones','closed_beyond_midpoint'),('market_zones','closed_beyond_invalidation'),
-    ('market_zones','htf_aligned'),('market_zones','htf_trend'),('market_zones','strategy_eligible'),
-    ('market_zones','strength'),('market_zones','trade_qualified'),('market_zones','trade_quality_score'),
-    ('market_zones','trade_block_reason'),('market_zones','reasoning'),('market_zones','evidence'),
-    ('market_zones','is_terminal'),('market_zones','terminal_at'),('market_zones','terminal_reason'),
-    ('market_zones','last_seen_at'),('market_zones','lifecycle_version'),('market_zones','created_at'),('market_zones','updated_at'),
-    ('market_zone_events','id'),('market_zone_events','zone_id'),('market_zone_events','watcher_id'),('market_zone_events','user_id'),
-    ('market_zone_events','previous_state'),('market_zone_events','new_state'),('market_zone_events','candle_time'),
-    ('market_zone_events','price_at_transition'),('market_zone_events','mitigation_pct'),('market_zone_events','reason'),
-    ('market_zone_events','event_key'),('market_zone_events','created_at')
-) AS req(tbl, col)
-WHERE NOT EXISTS (
-  SELECT 1 FROM information_schema.columns c
-  WHERE c.table_schema = 'public' AND c.table_name = req.tbl AND c.column_name = req.col
-)
+  '5',
+  CASE WHEN count(*) = 5 THEN 'PASS' ELSE 'FAIL' END
+FROM pg_constraint c
+WHERE c.conrelid IN ('public.market_zones'::regclass, 'public.market_zone_events'::regclass)
+  AND c.contype = 'f'
+  AND c.confdeltype = 'c'
+  AND c.convalidated = true
+
+UNION ALL
+
+SELECT
+  'validated_required_checks',
+  count(*)::TEXT,
+  '14',
+  CASE WHEN count(*) = 14 THEN 'PASS' ELSE 'FAIL' END
+FROM pg_constraint c
+WHERE c.conrelid IN ('public.market_zones'::regclass, 'public.market_zone_events'::regclass)
+  AND c.contype = 'c'
+  AND c.convalidated = true
+  AND c.conname IN (
+    'chk_market_zones_zone_key_nonempty','chk_market_zones_direction','chk_market_zones_state',
+    'chk_market_zones_bounds','chk_market_zones_tap_count','chk_market_zones_wick_pct',
+    'chk_market_zones_body_pct','chk_market_zones_mit_pct','chk_market_zones_filled_pct',
+    'chk_market_zones_evidence_array','chk_market_zones_terminal_consistency',
+    'chk_market_zone_events_event_key_nonempty','chk_market_zone_events_reason_nonempty',
+    'chk_market_zone_events_new_state'
+  )
+
+UNION ALL
+
+SELECT
+  'enabled_required_triggers',
+  count(*)::TEXT,
+  '3',
+  CASE WHEN count(*) = 3 THEN 'PASS' ELSE 'FAIL' END
+FROM pg_trigger t
+WHERE t.tgrelid IN ('public.market_zones'::regclass, 'public.market_zone_events'::regclass)
+  AND t.tgname IN (
+    'trg_market_zones_lifecycle_guard',
+    'trg_market_zone_events_integrity',
+    'trg_market_zone_events_immutable'
+  )
+  AND NOT t.tgisinternal
+  AND t.tgenabled IN ('O', 'A')
+
+UNION ALL
+
+SELECT
+  'rpc_service_role_only',
+  (NOT has_function_privilege('authenticated', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')
+   AND NOT has_function_privilege('anon', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')
+   AND has_function_privilege('service_role', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE'))::TEXT,
+  'true',
+  CASE WHEN (
+    NOT has_function_privilege('authenticated', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')
+    AND NOT has_function_privilege('anon', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')
+    AND has_function_privilege('service_role', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')
+  ) THEN 'PASS' ELSE 'FAIL' END
 
 UNION ALL
 
@@ -1399,71 +2271,6 @@ JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname = 'public'
   AND c.relname IN ('app_admins', 'market_zones', 'market_zone_events')
   AND c.relrowsecurity = true
-
-UNION ALL
-
-SELECT
-  'fk_cascade_count',
-  count(*)::TEXT,
-  '5',
-  CASE WHEN count(*) = 5 THEN 'PASS' ELSE 'FAIL' END
-FROM pg_constraint c
-WHERE c.conrelid IN ('public.market_zones'::regclass, 'public.market_zone_events'::regclass)
-  AND c.contype = 'f'
-  AND c.confdeltype = 'c'
-
-UNION ALL
-
-SELECT
-  'required_triggers_present',
-  count(*)::TEXT,
-  '3',
-  CASE WHEN count(*) = 3 THEN 'PASS' ELSE 'FAIL' END
-FROM pg_trigger t
-WHERE t.tgname IN (
-  'trg_market_zones_lifecycle_guard',
-  'trg_market_zone_events_integrity',
-  'trg_market_zone_events_immutable'
-)
-AND NOT t.tgisinternal
-
-UNION ALL
-
-SELECT
-  'rpc_authenticated_can_execute',
-  has_function_privilege('authenticated', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')::TEXT,
-  'false',
-  CASE WHEN NOT has_function_privilege('authenticated', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE') THEN 'PASS' ELSE 'FAIL' END
-
-UNION ALL
-
-SELECT
-  'rpc_service_role_can_execute',
-  has_function_privilege('service_role', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE')::TEXT,
-  'true',
-  CASE WHEN has_function_privilege('service_role', 'public.upsert_market_zone_atomic(jsonb,text,timestamptz,numeric,text)', 'EXECUTE') THEN 'PASS' ELSE 'FAIL' END
-
-UNION ALL
-
-SELECT
-  'owner_mismatched_zones',
-  count(*)::TEXT,
-  '0',
-  CASE WHEN count(*) = 0 THEN 'PASS' ELSE 'WARN' END
-FROM public.market_zones z
-LEFT JOIN public.watchers w ON w.id = z.watcher_id
-WHERE w.id IS NULL OR z.user_id IS DISTINCT FROM w.user_id
-
-UNION ALL
-
-SELECT
-  'contradictory_terminal_zones',
-  count(*)::TEXT,
-  '0',
-  CASE WHEN count(*) = 0 THEN 'PASS' ELSE 'FAIL' END
-FROM public.market_zones
-WHERE (state IN ('FULLY_MITIGATED','INVALIDATED','EXPIRED') AND (is_terminal = false OR trade_qualified = true))
-   OR (state NOT IN ('FULLY_MITIGATED','INVALIDATED','EXPIRED') AND is_terminal = true)
 
 UNION ALL
 

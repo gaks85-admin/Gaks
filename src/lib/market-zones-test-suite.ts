@@ -11,12 +11,14 @@ import {
   MarketZoneRow,
   MarketZoneEventRow,
   MarketZoneState,
+  buildValidatedZoneEventPayload,
   buildZoneEventKey,
   fetchPersistedWatcherZones,
   fetchPersistedWatcherZoneEvents,
   getMarketZoneStateRank,
   isTerminalMarketZoneState,
   markedZoneToRow,
+  normalizeAndValidateMarketZoneState,
   persistDiscoveredZones,
   persistMarketZone,
   reconcileZoneWithPersisted,
@@ -48,16 +50,31 @@ interface SimulatedRoleContext {
  *  - Enforces RLS ownership filtering (users read own only; admins read all; service_role writes)
  *  - Supports injectable DB write failures
  */
+interface SimulatedDbOptions {
+  requireLegacyToState?: boolean;
+  stripLegacyColumns?: boolean;
+  disableRpc?: boolean;
+}
+
 class InMemoryMarketZonesDb {
   public watchers = new Map<string, { id: string; user_id: string; zone_data: any; zone_status: string }>();
   public marketZones = new Map<string, MarketZoneRow>(); // key = `${watcher_id}::${zone_key}`
-  public events: MarketZoneEventRow[] = [];
+  public events: Array<MarketZoneEventRow & { from_state?: string | null; to_state?: string; price?: number | null }> = [];
   public failNextWriteError: string | null = null;
+  public failNextWriteCode: string | null = null;
   public failNextReadError: string | null = null;
+  public rpcCallCount = 0;
+  public marketZonesUpsertCount = 0;
+  public eventUpsertCount = 0;
+  public opts: SimulatedDbOptions;
   private locks = new Map<string, Promise<void>>();
   private seq = 1;
 
-  constructor(watchers: Array<{ id: string; user_id: string; zone_data?: any; zone_status?: string }>) {
+  constructor(
+    watchers: Array<{ id: string; user_id: string; zone_data?: any; zone_status?: string }>,
+    opts?: SimulatedDbOptions
+  ) {
+    this.opts = opts || {};
     for (const w of watchers) {
       this.watchers.set(w.id, {
         id: w.id,
@@ -202,18 +219,30 @@ class InMemoryMarketZonesDb {
 
     return {
       async rpc(fnName: string, args: any) {
-        if (fnName !== 'upsert_market_zone_atomic') {
+        if (fnName !== 'upsert_market_zone_atomic' || db.opts.disableRpc) {
           return { data: null, error: { code: 'PGRST202', message: `Function ${fnName} not found` } };
         }
+        db.rpcCallCount++;
         const writeDeny = ensureCanWrite();
         if (writeDeny) return { data: null, error: { code: '42501', message: writeDeny } };
         if (db.failNextWriteError) {
           const msg = db.failNextWriteError;
+          const code = db.failNextWriteCode || 'XX000';
           db.failNextWriteError = null;
-          return { data: null, error: { code: 'XX000', message: msg } };
+          db.failNextWriteCode = null;
+          return { data: null, error: { code, message: msg } };
         }
 
         const incoming = args.p_zone as MarketZoneRow;
+        if (!incoming?.state || !normalizeAndValidateMarketZoneState(incoming.state)) {
+          return {
+            data: null,
+            error: {
+              code: 'P0001',
+              message: `zone state is required for upsert_market_zone_atomic and cannot be null or empty (zone_key=${incoming?.zone_key}).`
+            }
+          };
+        }
         const lockKey = `${incoming.watcher_id}::${incoming.zone_key}`;
         return db.withRowLock(lockKey, async () => {
           // Simulate brief async yield to exercise concurrent scan race handling
@@ -247,6 +276,16 @@ class InMemoryMarketZonesDb {
             const evtKey = args.p_event_key || buildZoneEventKey(saved.zone_key, prevState, saved.state, args.p_candle_time);
             const dup = db.events.some((e) => e.zone_id === saved.id && e.event_key === evtKey);
             if (!dup) {
+              const eventToState = normalizeAndValidateMarketZoneState(saved.state);
+              if (db.opts.requireLegacyToState && !eventToState) {
+                return {
+                  data: null,
+                  error: {
+                    code: '23502',
+                    message: 'null value in column "to_state" of relation "market_zone_events" violates not-null constraint'
+                  }
+                };
+              }
               db.events.push({
                 id: db.nextUuid('22222222'),
                 zone_id: saved.id!,
@@ -254,6 +293,13 @@ class InMemoryMarketZonesDb {
                 user_id: saved.user_id,
                 previous_state: prevState,
                 new_state: saved.state,
+                ...(db.opts.stripLegacyColumns
+                  ? {}
+                  : {
+                      from_state: prevState,
+                      to_state: eventToState!,
+                      price: args.p_price_at_transition ?? null
+                    }),
                 candle_time: args.p_candle_time || null,
                 price_at_transition: args.p_price_at_transition ?? null,
                 mitigation_pct: saved.mitigation_pct,
@@ -302,27 +348,64 @@ class InMemoryMarketZonesDb {
               limitCount = n;
               return builder;
             },
-            async upsert(payload: any) {
-              const writeDeny = ensureCanWrite();
-              if (writeDeny) return { data: null, error: { code: '42501', message: writeDeny } };
-              if (db.failNextWriteError) {
-                const msg = db.failNextWriteError;
-                db.failNextWriteError = null;
-                return { data: null, error: { code: 'XX000', message: msg } };
-              }
-              if (table === 'market_zones') {
-                const key = `${payload.watcher_id}::${payload.zone_key}`;
-                const existing = db.marketZones.get(key);
-                const saved = existing ? db.applyTriggerGuard(existing, payload).row : { ...payload, id: db.nextUuid('11111111') };
-                db.marketZones.set(key, saved);
-                return { data: [saved], error: null };
-              }
-              if (table === 'market_zone_events') {
-                const dup = db.events.some((e) => e.zone_id === payload.zone_id && e.event_key === payload.event_key);
-                if (!dup) db.events.push({ ...payload, id: db.nextUuid('22222222') });
-                return { data: [payload], error: null };
-              }
-              return { data: null, error: { message: `Unknown table ${table}` } };
+            upsert(payload: any) {
+              const execUpsert = async () => {
+                const writeDeny = ensureCanWrite();
+                if (writeDeny) return { data: null, error: { code: '42501', message: writeDeny } };
+                if (db.failNextWriteError) {
+                  const msg = db.failNextWriteError;
+                  const code = db.failNextWriteCode || 'XX000';
+                  db.failNextWriteError = null;
+                  db.failNextWriteCode = null;
+                  return { data: null, error: { code, message: msg } };
+                }
+                if (table === 'market_zones') {
+                  db.marketZonesUpsertCount++;
+                  const key = `${payload.watcher_id}::${payload.zone_key}`;
+                  const existing = db.marketZones.get(key);
+                  const saved = existing ? db.applyTriggerGuard(existing, payload).row : { ...payload, id: db.nextUuid('11111111') };
+                  db.marketZones.set(key, saved);
+                  return { data: [saved], error: null };
+                }
+                if (table === 'market_zone_events') {
+                  db.eventUpsertCount++;
+                  if (db.opts.stripLegacyColumns) {
+                    for (const legacyCol of ['from_state', 'to_state', 'price']) {
+                      if (legacyCol in payload) {
+                        return {
+                          data: null,
+                          error: {
+                            code: 'PGRST204',
+                            message: `Could not find the '${legacyCol}' column of 'market_zone_events' in the schema cache`
+                          }
+                        };
+                      }
+                    }
+                  }
+                  if (db.opts.requireLegacyToState && (payload.to_state === null || payload.to_state === undefined || String(payload.to_state).trim() === '')) {
+                    return {
+                      data: null,
+                      error: {
+                        code: '23502',
+                        message: 'null value in column "to_state" of relation "market_zone_events" violates not-null constraint'
+                      }
+                    };
+                  }
+                  const dup = db.events.some((e) => e.zone_id === payload.zone_id && e.event_key === payload.event_key);
+                  if (!dup) db.events.push({ ...payload, id: db.nextUuid('22222222') });
+                  return { data: [payload], error: null };
+                }
+                return { data: null, error: { message: `Unknown table ${table}` } };
+              };
+              const upsertResult: any = {
+                select() {
+                  return execUpsert();
+                },
+                then(resolve: any, reject: any) {
+                  return execUpsert().then(resolve, reject);
+                }
+              };
+              return upsertResult;
             },
             update(patch: any) {
               pendingUpdate = patch;
@@ -746,6 +829,181 @@ export async function runMarketZonesTestSuite(): Promise<{ passed: boolean; resu
     const ev = evaluateZoneState(z, invCandle as any, invCandle.close, 0.0005, [invCandle as any], {}, { pair: 'EURUSD', timeframe: 'M5', hasFormingCandle: false });
     assert(ev.isInvalidated && isTerminalZoneStatus(ev.status), `Expected terminal invalidation, got ${ev.status}`);
     assert(!ev.isTapped, 'Terminal zone evaluation must return isTapped=false');
+  });
+
+  // Test 17: Initial FRESH discovery populates to_state/new_state='FRESH' and from_state/previous_state=null
+  await run(17, 'Initial FRESH zone discovery populates to_state=FRESH and from_state=null (fallback + legacy NOT NULL)', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true, disableRpc: true });
+    const svc = db.client({ role: 'service_role' });
+    const freshZone = makeZone({ status: 'FRESH' as any, mitigationStatus: 'FRESH', tapCount: 0 });
+    const res = await persistMarketZone(svc, freshZone, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T08:05:00.000Z', priceAtTransition: 1.0684 });
+    assert(res.ok && res.eventRecorded, `Expected ok & eventRecorded, got ${res.error}`);
+    assert(db.events.length === 1, `Expected 1 event, got ${db.events.length}`);
+    assert(db.events[0].from_state === null && db.events[0].previous_state === null, 'Expected null from_state/previous_state on initial discovery');
+    assert(db.events[0].to_state === 'FRESH' && db.events[0].new_state === 'FRESH', `Expected FRESH target state, got to_state=${db.events[0].to_state}`);
+    assert(db.events[0].price === 1.0684 && db.events[0].price_at_transition === 1.0684, 'Expected transition price mirrored on price & price_at_transition');
+  });
+
+  // Test 18: Initial non-FRESH discovery preserves exact state (never hardcoded to FRESH)
+  await run(18, 'Initial non-FRESH discovery preserves actual lifecycle state (no FRESH coercion)', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true, disableRpc: true });
+    const svc = db.client({ role: 'service_role' });
+    const partial = makeZone({
+      originCandleTime: '2026-12-29T08:10:00.000Z',
+      status: 'PARTIALLY_MITIGATED',
+      mitigationStatus: 'PARTIALLY_MITIGATED',
+      tapCount: 2,
+      mitigationPct: 45
+    });
+    const res = await persistMarketZone(svc, partial, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T08:25:00.000Z', priceAtTransition: 1.06855 });
+    assert(res.ok && res.toState === 'PARTIALLY_MITIGATED', `Expected PARTIALLY_MITIGATED, got ${res.toState} (${res.error})`);
+    assert(db.events.length === 1, 'Expected 1 initial discovery event');
+    assert(db.events[0].to_state === 'PARTIALLY_MITIGATED' && db.events[0].new_state === 'PARTIALLY_MITIGATED', `Expected PARTIALLY_MITIGATED event, got ${db.events[0].to_state}`);
+    assert(db.events[0].from_state === null, 'Expected null from_state on initial discovery');
+  });
+
+  // Test 19: Full active lifecycle chain FRESH -> WAITING_FOR_TAP -> ZONE_TAPPED -> PARTIALLY_MITIGATED -> FULLY_MITIGATED
+  await run(19, 'Lifecycle transition chain records exact from_state/to_state on legacy NOT NULL schema', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true, disableRpc: true });
+    const svc = db.client({ role: 'service_role' });
+    const base = makeZone({ originCandleTime: '2026-12-29T09:00:00.000Z' });
+
+    await persistMarketZone(svc, { ...base, status: 'FRESH' as any, mitigationStatus: 'FRESH', tapCount: 0 }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T09:05:00.000Z' });
+    await persistMarketZone(svc, { ...base, status: 'WAITING_FOR_TAP', mitigationStatus: 'FRESH', tapCount: 0 }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T09:10:00.000Z' });
+    await persistMarketZone(svc, { ...base, status: 'ZONE_TAPPED', mitigationStatus: 'TOUCHED_MINIMAL', tapCount: 1, firstTapTime: '2026-12-29T09:15:00.000Z' }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T09:15:00.000Z' });
+    await persistMarketZone(svc, { ...base, status: 'PARTIALLY_MITIGATED', mitigationStatus: 'PARTIALLY_MITIGATED', tapCount: 2, mitigationPct: 42 }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T09:20:00.000Z' });
+    await persistMarketZone(svc, { ...base, status: 'FULLY_MITIGATED', mitigationStatus: 'FULLY_MITIGATED', tapCount: 3, mitigationPct: 100, isTerminal: true }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T09:25:00.000Z' });
+
+    const pairs = db.events.map((e) => `${e.from_state ?? 'NULL'}->${e.to_state}`);
+    assert(pairs.length === 5, `Expected 5 lifecycle events, got ${pairs.length}: ${pairs.join(', ')}`);
+    assert(pairs[0] === 'NULL->FRESH', `Step 0 mismatch: ${pairs[0]}`);
+    assert(pairs[1] === 'FRESH->WAITING_FOR_TAP', `Step 1 mismatch: ${pairs[1]}`);
+    assert(pairs[2] === 'WAITING_FOR_TAP->ZONE_TAPPED', `Step 2 mismatch: ${pairs[2]}`);
+    assert(pairs[3] === 'ZONE_TAPPED->PARTIALLY_MITIGATED', `Step 3 mismatch: ${pairs[3]}`);
+    assert(pairs[4] === 'PARTIALLY_MITIGATED->FULLY_MITIGATED', `Step 4 mismatch: ${pairs[4]}`);
+  });
+
+  // Test 20: Terminal transitions (INVALIDATED & EXPIRED) record exact to_state/new_state
+  await run(20, 'Terminal transitions (INVALIDATED, EXPIRED) record exact from_state/to_state', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true });
+    const svc = db.client({ role: 'service_role' });
+    const zInv = makeZone({ originCandleTime: '2026-12-29T10:00:00.000Z', status: 'WAITING_FOR_TAP' });
+    const zExp = makeZone({ originCandleTime: '2026-12-29T10:05:00.000Z', status: 'WAITING_FOR_TAP' });
+
+    await persistMarketZone(svc, zInv, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T10:05:00.000Z' });
+    await persistMarketZone(svc, { ...zInv, status: 'INVALIDATED', closedBeyondInvalidation: true, isTerminal: true }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T10:20:00.000Z' });
+
+    await persistMarketZone(svc, zExp, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T10:10:00.000Z' });
+    await persistMarketZone(svc, { ...zExp, status: 'EXPIRED', isTerminal: true }, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T12:00:00.000Z' });
+
+    const invEvt = db.events.find((e) => e.to_state === 'INVALIDATED');
+    const expEvt = db.events.find((e) => e.to_state === 'EXPIRED');
+    assert(Boolean(invEvt && invEvt.from_state === 'WAITING_FOR_TAP' && invEvt.new_state === 'INVALIDATED'), 'Expected WAITING_FOR_TAP->INVALIDATED event');
+    assert(Boolean(expEvt && expEvt.from_state === 'WAITING_FOR_TAP' && expEvt.new_state === 'EXPIRED'), 'Expected WAITING_FOR_TAP->EXPIRED event');
+  });
+
+  // Test 21: Missing or invalid lifecycle state is rejected BEFORE any DB call
+  await run(21, 'Missing or invalid lifecycle state rejected before any DB insert', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true });
+    const svc = db.client({ role: 'service_role' });
+    const missingState = makeZone({ status: '' as any, mitigationStatus: '' as any });
+    const badState = makeZone({ originCandleTime: '2026-12-29T11:00:00.000Z', status: 'BOGUS_STATE' as any, mitigationStatus: '' as any });
+
+    const r1 = await persistMarketZone(svc, missingState, { watcherId: WATCHER_A, userId: USER_A });
+    const r2 = await persistMarketZone(svc, badState, { watcherId: WATCHER_A, userId: USER_A });
+    assert(!r1.ok && r1.errorCode === 'INVALID_ZONE_STATE', `Expected INVALID_ZONE_STATE for missing state, got ${r1.errorCode}`);
+    assert(!r2.ok && r2.errorCode === 'INVALID_ZONE_STATE', `Expected INVALID_ZONE_STATE for invalid state, got ${r2.errorCode}`);
+    assert(db.rpcCallCount === 0 && db.marketZonesUpsertCount === 0 && db.eventUpsertCount === 0, 'Zero DB calls must occur for invalid zone state');
+  });
+
+  // Test 22: Partial batch keeps valid zones persisted while surfacing failed zoneKey/errorCode
+  await run(22, 'Batch persistence preserves valid zones when another entry has missing state', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true, disableRpc: true });
+    const svc = db.client({ role: 'service_role' });
+    const valid1 = makeZone({ originCandleTime: '2026-12-29T11:00:00.000Z', low: 1.0680, high: 1.0682 });
+    const invalid = makeZone({ originCandleTime: '2026-12-29T11:05:00.000Z', status: '' as any, mitigationStatus: '' as any });
+    const valid2 = makeZone({ originCandleTime: '2026-12-29T11:10:00.000Z', low: 1.0670, high: 1.0672 });
+
+    const res = await persistDiscoveredZones(svc, WATCHER_A, USER_A, [valid1, invalid, valid2], { symbol: 'EURUSD', timeframe: 'M5' });
+    assert(!res.ok, 'Batch must report ok=false when any zone fails');
+    assert(res.persistedZones.length === 2, `Expected 2 valid zones persisted, got ${res.persistedZones.length}`);
+    assert(res.failedZones.length === 1 && res.failedZones[0].zoneKey === invalid.zoneKey && res.failedZones[0].errorCode === 'INVALID_ZONE_STATE', 'Expected exact failed zoneKey and errorCode');
+    assert(db.events.length === 2 && db.events.every((e) => e.to_state === 'WAITING_FOR_TAP'), 'Both valid zones must record to_state events');
+  });
+
+  // Test 23: Schema-compat fallback works when legacy columns are stripped (PGRST204)
+  await run(23, 'Fallback event insert strips missing legacy columns cleanly on PGRST204 without dropping new_state', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { stripLegacyColumns: true, disableRpc: true });
+    const svc = db.client({ role: 'service_role' });
+    const z = makeZone({ originCandleTime: '2026-12-29T12:00:00.000Z', status: 'ZONE_TAPPED', tapCount: 1 });
+    const res = await persistMarketZone(svc, z, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T12:05:00.000Z' });
+    assert(res.ok && res.eventRecorded, `Expected PGRST204 compat retry to succeed, got ${res.error}`);
+    assert(db.events.length === 1 && db.events[0].new_state === 'ZONE_TAPPED', 'Expected canonical new_state=ZONE_TAPPED recorded');
+    assert(!('to_state' in db.events[0]), 'Stripped legacy column should not remain on inserted row');
+  });
+
+  // Test 24: Duplicate event keys are deduplicated without errors on both RPC and fallback paths
+  await run(24, 'Duplicate event keys are deduplicated safely without throwing', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true, disableRpc: true });
+    const svc = db.client({ role: 'service_role' });
+    const z = makeZone({ originCandleTime: '2026-12-29T13:00:00.000Z', status: 'WAITING_FOR_TAP' });
+    await persistMarketZone(svc, z, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T13:05:00.000Z' });
+    const retry = await persistMarketZone(svc, z, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T13:05:00.000Z' });
+    assert(retry.ok && !retry.eventRecorded, 'Duplicate unchanged state must succeed without adding duplicate event');
+    assert(db.events.length === 1, `Expected 1 unique event, got ${db.events.length}`);
+  });
+
+  // Test 25: Simulated 23502 null to_state DB error returns structured zoneKey/eventKey/toState/errorCode
+  await run(25, 'Simulated 23502 to_state NOT NULL violation surfaces structured diagnostic error', async () => {
+    const db = new InMemoryMarketZonesDb([{ id: WATCHER_A, user_id: USER_A }], { requireLegacyToState: true });
+    const svc = db.client({ role: 'service_role' });
+    db.failNextWriteCode = '23502';
+    db.failNextWriteError = 'null value in column "to_state" of relation "market_zone_events" violates not-null constraint';
+    const z = makeZone({ originCandleTime: '2026-12-29T14:00:00.000Z', status: 'WAITING_FOR_TAP' });
+    const res = await persistMarketZone(svc, z, { watcherId: WATCHER_A, userId: USER_A, candleTime: '2026-12-29T14:05:00.000Z' });
+    assert(!res.ok, '23502 DB error must return ok=false');
+    assert(res.errorCode === '23502', `Expected errorCode 23502, got ${res.errorCode}`);
+    assert(res.zoneKey === z.zoneKey, `Expected zoneKey ${z.zoneKey}, got ${res.zoneKey}`);
+    assert(Boolean(res.eventKey && res.toState === 'WAITING_FOR_TAP'), 'Expected structured eventKey and toState in error result');
+    assert(Boolean(res.error && res.error.includes('to_state')), `Expected to_state in error message, got ${res.error}`);
+  });
+
+  // Test 26: buildValidatedZoneEventPayload rejects missing/invalid states directly
+  await run(26, 'buildValidatedZoneEventPayload rejects missing/invalid to_state and from_state', async () => {
+    const missingTo = buildValidatedZoneEventPayload({
+      zoneId: '11111111-0000-4000-8000-000000000001',
+      watcherId: WATCHER_A,
+      userId: USER_A,
+      zoneKey: 'EURUSD|M5|SELL|BEARISH_ORDER_BLOCK|TEST',
+      previousState: null,
+      newState: null
+    });
+    assert(!missingTo.ok && missingTo.errorCode === 'INVALID_TO_STATE', 'Null newState must fail with INVALID_TO_STATE');
+
+    const badFrom = buildValidatedZoneEventPayload({
+      zoneId: '11111111-0000-4000-8000-000000000001',
+      watcherId: WATCHER_A,
+      userId: USER_A,
+      zoneKey: 'EURUSD|M5|SELL|BEARISH_ORDER_BLOCK|TEST',
+      previousState: 'UNKNOWN_OLD_STATE',
+      newState: 'ZONE_TAPPED'
+    });
+    assert(!badFrom.ok && badFrom.errorCode === 'INVALID_FROM_STATE', 'Invalid previousState must fail with INVALID_FROM_STATE');
+
+    const valid = buildValidatedZoneEventPayload({
+      zoneId: '11111111-0000-4000-8000-000000000001',
+      watcherId: WATCHER_A,
+      userId: USER_A,
+      zoneKey: 'EURUSD|M5|SELL|BEARISH_ORDER_BLOCK|TEST',
+      previousState: 'MITIGATED',
+      newState: 'EXPIRED_WITHOUT_ENTRY',
+      priceAtTransition: 1.0685
+    });
+    assert(valid.ok, 'Valid aliased states should succeed');
+    if (valid.ok) {
+      assert(valid.payload.from_state === 'FULLY_MITIGATED' && valid.payload.previous_state === 'FULLY_MITIGATED', 'Alias MITIGATED must normalize consistently');
+      assert(valid.payload.to_state === 'EXPIRED' && valid.payload.new_state === 'EXPIRED', 'Alias EXPIRED_WITHOUT_ENTRY must normalize consistently');
+    }
   });
 
   return {
