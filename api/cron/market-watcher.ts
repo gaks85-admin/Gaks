@@ -20,6 +20,7 @@ import { evaluateEconomicNewsGate } from '../../src/lib/economic-news-gate.js';
 import { validateExecutionFreshness } from '../../src/lib/execution-freshness.js';
 import { revalidatePreExecution } from '../../src/lib/pre-execution-validator.js';
 import { calculateStructuralStopLoss, validateAndResolveStopLoss, validateZoneProximityAndStopLoss, getTimeframeMaxSlPips, getMaxDeparturePips } from '../../src/lib/structural-stop-loss.js';
+import { assessExecutionWindow, expireZoneOnClosedEntryWindow } from '../../src/lib/zone-execution-window.js';
 import { checkOpposingStructureForTarget } from '../../src/lib/trade-geometry-validator.js';
 import { getBrokerProvider } from '../../src/lib/broker-factory.js';
 import { recordEvaluation } from '../../src/lib/explainability-engine.js';
@@ -2952,6 +2953,31 @@ Reason: ${activeValidation.reason}`);
           }
         };
 
+        const closeZoneExecutionWindow = async (zoneToClose: MarkedZone, reason: string) => {
+          const expiredZone = expireZoneOnClosedEntryWindow(
+            zoneToClose,
+            reason,
+            normalizeCandleTimestamp(latestClosedCandle?.timestamp) || new Date().toISOString()
+          );
+          currentZone = expiredZone;
+          await persistZoneSafely(expiredZone, reason);
+          const { error: expErr } = await supabase.from("watchers").update({
+            zone_data: expiredZone,
+            zone_status: 'EXPIRED',
+            zone_high: null,
+            zone_low: null,
+            zone_type: null,
+            zone_invalidation_level: null,
+            zone_tapped_at: null,
+            updated_at: new Date().toISOString()
+          }).eq("id", watcher.id).eq("status", "active");
+          if (expErr && expErr.message?.includes('zone_')) {
+            await supabase.from("watchers").update({
+              updated_at: new Date().toISOString()
+            }).eq("id", watcher.id).eq("status", "active");
+          }
+        };
+
         let currentZone: MarkedZone | null = null;
         if (watcher.zone_data) {
           try {
@@ -4478,19 +4504,23 @@ Output ONLY valid JSON.
           );
           if (currentZone && isFallbackZoneRejected) {
             const signalDir = currentZone.direction;
-            const proximityValidation = validateZoneProximityAndStopLoss(
-              signalDir,
-              activeCurrentPrice,
-              currentZone,
-              selectedTimeframe,
-              selectedPair,
-              marketStructure?.volatilityInformation?.atr
-            );
+            const windowCheck = assessExecutionWindow({
+              direction: signalDir,
+              currentPrice: activeCurrentPrice,
+              zone: currentZone,
+              timeframe: selectedTimeframe,
+              symbol: selectedPair,
+              atr: marketStructure?.volatilityInformation?.atr,
+              candleTimestamp: latestCandle?.timestamp,
+              cacheAgeMs: tsResult.cacheAgeMs
+            });
 
-            if (proximityValidation.isLateEntry || proximityValidation.isSlTooWide) {
-              const rejectReason = proximityValidation.lateReason ||
-                `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+            if (!windowCheck.canExecute || !windowCheck.proximity) {
+              const rejectReason = windowCheck.reason || 'Entry window closed or feed delayed.';
               console.log(`[RULE_ONLY ZONE SL REJECT] Watcher ID: ${watcher.id} (${selectedPair}): ${rejectReason}`);
+              if (windowCheck.shouldExpireZone) {
+                await closeZoneExecutionWindow(currentZone, rejectReason);
+              }
               localAnalysis = {
                 signal: 'NO_TRADE',
                 confidence: 0,
@@ -4501,6 +4531,7 @@ Output ONLY valid JSON.
                 reasoning: [rejectReason]
               } as any;
             } else {
+              const proximityValidation = windowCheck.proximity;
               const entry = proximityValidation.entryPrice;
               const sl = proximityValidation.stopLoss;
               const risk = Math.abs(entry - sl);
@@ -4576,17 +4607,19 @@ Output ONLY valid JSON.
           if (isBreakRetestConfirmed && currentZone) {
             console.log(`[Break and Retest Confirmed] Zone ${currentZone.type} verified. Validating entry proximity and Stop Loss scaling.`);
             const signalDir = currentZone.direction;
-            const proximityValidation = validateZoneProximityAndStopLoss(
-              signalDir,
-              activeCurrentPrice,
-              currentZone,
-              selectedTimeframe,
-              selectedPair,
-              marketStructure?.volatilityInformation?.atr
-            );
+            const windowCheck = assessExecutionWindow({
+              direction: signalDir,
+              currentPrice: activeCurrentPrice,
+              zone: currentZone,
+              timeframe: selectedTimeframe,
+              symbol: selectedPair,
+              atr: marketStructure?.volatilityInformation?.atr,
+              candleTimestamp: latestCandle?.timestamp,
+              cacheAgeMs: tsResult.cacheAgeMs
+            });
 
-            if (proximityValidation.isLateEntry) {
-              console.log(`[LATE ENTRY REJECTED] Watcher ID: ${watcher.id} (${selectedPair}): ${proximityValidation.lateReason}`);
+            if (windowCheck.status === 'STALE_FEED') {
+              console.log(`[STALE FEED REJECTED] Watcher ID: ${watcher.id} (${selectedPair}): ${windowCheck.reason}`);
               analysis = {
                 signal: 'NO_TRADE',
                 confidence: 0,
@@ -4594,10 +4627,11 @@ Output ONLY valid JSON.
                 stopLoss: null,
                 takeProfit: null,
                 riskReward: null,
-                reasoning: [proximityValidation.lateReason || 'Late entry rejected to prevent chasing market move.']
+                reasoning: [windowCheck.reason || 'Delayed price feed prevented entry evaluation.']
               };
-            } else if (proximityValidation.isSlTooWide) {
-              console.log(`[STOP LOSS TOO WIDE] Watcher ID: ${watcher.id} (${selectedPair}): Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) exceeds maximum allowable limit for ${selectedTimeframe}. Setup rejected.`);
+            } else if (windowCheck.status === 'EXPIRED_LATE_ENTRY') {
+              console.log(`[LATE ENTRY REJECTED] Watcher ID: ${watcher.id} (${selectedPair}): ${windowCheck.reason}`);
+              await closeZoneExecutionWindow(currentZone, windowCheck.reason || 'Late entry rejected to prevent chasing market move.');
               analysis = {
                 signal: 'NO_TRADE',
                 confidence: 0,
@@ -4605,9 +4639,21 @@ Output ONLY valid JSON.
                 stopLoss: null,
                 takeProfit: null,
                 riskReward: null,
-                reasoning: [`Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`]
+                reasoning: [windowCheck.reason || 'Late entry rejected to prevent chasing market move.']
+              };
+            } else if (windowCheck.status === 'SL_TOO_WIDE' || !windowCheck.proximity) {
+              console.log(`[STOP LOSS TOO WIDE] Watcher ID: ${watcher.id} (${selectedPair}): ${windowCheck.reason}`);
+              analysis = {
+                signal: 'NO_TRADE',
+                confidence: 0,
+                entryPrice: null,
+                stopLoss: null,
+                takeProfit: null,
+                riskReward: null,
+                reasoning: [windowCheck.reason || `Stop loss distance is too wide for ${selectedTimeframe}. Setup rejected.`]
               };
             } else {
+              const proximityValidation = windowCheck.proximity;
               const entry = proximityValidation.entryPrice;
               const sl = proximityValidation.stopLoss;
               const risk = Math.abs(entry - sl);
@@ -4680,19 +4726,23 @@ Output ONLY valid JSON.
           let localAnalysis = analyzeMarket(closedCandles, mappedParsedStrategy, activeZoneDir);
           if (currentZone && isBreakRetestConfirmed) {
             const signalDir = currentZone.direction;
-            const proximityValidation = validateZoneProximityAndStopLoss(
-              signalDir,
-              activeCurrentPrice,
-              currentZone,
-              selectedTimeframe,
-              selectedPair,
-              marketStructure?.volatilityInformation?.atr
-            );
+            const windowCheck = assessExecutionWindow({
+              direction: signalDir,
+              currentPrice: activeCurrentPrice,
+              zone: currentZone,
+              timeframe: selectedTimeframe,
+              symbol: selectedPair,
+              atr: marketStructure?.volatilityInformation?.atr,
+              candleTimestamp: latestCandle?.timestamp,
+              cacheAgeMs: tsResult.cacheAgeMs
+            });
 
-            if (proximityValidation.isLateEntry || proximityValidation.isSlTooWide) {
-              const rejectReason = proximityValidation.lateReason ||
-                `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+            if (!windowCheck.canExecute || !windowCheck.proximity) {
+              const rejectReason = windowCheck.reason || 'Entry window closed or feed delayed.';
               console.log(`[LOCAL ENGINE REJECT] Watcher ID: ${watcher.id} (${selectedPair}): ${rejectReason}`);
+              if (windowCheck.shouldExpireZone) {
+                await closeZoneExecutionWindow(currentZone, rejectReason);
+              }
               localAnalysis = {
                 signal: 'NO_TRADE',
                 confidence: 0,
@@ -4703,6 +4753,7 @@ Output ONLY valid JSON.
                 reasoning: [rejectReason]
               } as any;
             } else {
+              const proximityValidation = windowCheck.proximity;
               const entry = proximityValidation.entryPrice;
               const sl = proximityValidation.stopLoss;
               const risk = Math.abs(entry - sl);

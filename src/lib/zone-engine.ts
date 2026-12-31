@@ -11,6 +11,7 @@ import {
   evaluateOrderBlockOrigin,
   evaluateStructuralDisplacement
 } from './strategy-modules/order-block.js';
+import { getMaxDeparturePips } from './structural-stop-loss.js';
 
 export type ZoneType =
   | 'SUPPORT'
@@ -2533,16 +2534,32 @@ export function evaluateZoneState(
   }
 
   // =========================================================================
-  // 5. DEPARTURE EXPIRY CHECK (APPLIES TO ALL ACTIVE / TAPPED / AWAITING / CONFIRMED STATES)
+  // 5. DEPARTURE EXPIRY CHECK
+  // Untouched WAITING_FOR_TAP zones hold within maxDepartureTolerance (default 30 pips / 3x ATR).
+  // CONFIRMED zones expire strictly at getMaxDeparturePips() to match the execution gate
+  // and prevent confirmed zones from remaining active long after the entry window closes.
   // =========================================================================
   const departure = zone.direction === 'SELL' ? zone.low - lastClosedClose : lastClosedClose - zone.high;
   const departurePips = departure / pipSize;
-  if (departure > maxDepartureTolerance) {
+  const execMaxDeparturePips = getMaxDeparturePips(timeframe, pair, effectiveAtr, lastClosedClose);
+  const execMaxDeparture = execMaxDeparturePips * pipSize;
+  const isAlreadyConfirmed = zone.status === 'CONFIRMED';
+  const effectiveDepartureLimit = isAlreadyConfirmed
+    ? Math.min(maxDepartureTolerance, execMaxDeparture)
+    : maxDepartureTolerance;
+
+  if (departure > effectiveDepartureLimit) {
     updatedZone.status = 'EXPIRED';
     updatedZone.isFresh = false;
     updatedZone.isInvalidated = true;
+    updatedZone.isTerminal = true;
+    updatedZone.tradeQualified = false;
     updatedZone.expiredAt = lastClosedIso;
-    updatedZone.expirationReason = `Closed price (${lastClosedClose.toFixed(5)}) departed ${departurePips.toFixed(1)} pips past ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] (limit: ${(maxDepartureTolerance / pipSize).toFixed(1)} pips / ${maxDepartureAtrMult}x ATR).`;
+    updatedZone.terminalAt = lastClosedIso;
+    updatedZone.expirationReason = isAlreadyConfirmed
+      ? `Confirmed entry window closed: Closed price (${lastClosedClose.toFixed(5)}) departed ${departurePips.toFixed(1)} pips past ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] (max allowable departure: ${execMaxDeparturePips.toFixed(1)} pips).`
+      : `Closed price (${lastClosedClose.toFixed(5)}) departed ${departurePips.toFixed(1)} pips past ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] (limit: ${(maxDepartureTolerance / pipSize).toFixed(1)} pips / ${maxDepartureAtrMult}x ATR).`;
+    updatedZone.terminalReason = updatedZone.expirationReason;
     return {
       status: 'EXPIRED',
       isTapped: false,
@@ -2625,6 +2642,25 @@ export function evaluateZoneState(
 
     if (isLatestClosedTheFirstTap) {
       if (rejection.isRejected && (rejection.rejectionType === 'WICK' || rejection.rejectionType === 'BOUNCE')) {
+        if (departure > execMaxDeparture) {
+          updatedZone.status = 'EXPIRED';
+          updatedZone.isFresh = false;
+          updatedZone.isInvalidated = true;
+          updatedZone.isTerminal = true;
+          updatedZone.tradeQualified = false;
+          updatedZone.expiredAt = lastClosedIso;
+          updatedZone.terminalAt = lastClosedIso;
+          updatedZone.expirationReason = `Confirmed entry window already closed on rejection candle: Closed price (${lastClosedClose.toFixed(5)}) departed ${departurePips.toFixed(1)} pips past ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] (max allowable departure: ${execMaxDeparturePips.toFixed(1)} pips).`;
+          updatedZone.terminalReason = updatedZone.expirationReason;
+          return {
+            status: 'EXPIRED',
+            isTapped: false,
+            isInvalidated: true,
+            isRejected: false,
+            reason: `Zone expired: ${updatedZone.expirationReason}`,
+            updatedZone
+          };
+        }
         updatedZone.status = 'CONFIRMED';
         updatedZone.isFresh = false;
         return {
@@ -2670,6 +2706,25 @@ export function evaluateZoneState(
     }
 
     if (madeRetest && !waitExpired) {
+      if (departure > execMaxDeparture) {
+        updatedZone.status = 'EXPIRED';
+        updatedZone.isFresh = false;
+        updatedZone.isInvalidated = true;
+        updatedZone.isTerminal = true;
+        updatedZone.tradeQualified = false;
+        updatedZone.expiredAt = lastClosedIso;
+        updatedZone.terminalAt = lastClosedIso;
+        updatedZone.expirationReason = `Confirmed entry window already closed on retest candle: Closed price (${lastClosedClose.toFixed(5)}) departed ${departurePips.toFixed(1)} pips past ${zone.direction} zone [${zone.low.toFixed(5)} - ${zone.high.toFixed(5)}] (max allowable departure: ${execMaxDeparturePips.toFixed(1)} pips).`;
+        updatedZone.terminalReason = updatedZone.expirationReason;
+        return {
+          status: 'EXPIRED',
+          isTapped: false,
+          isInvalidated: true,
+          isRejected: false,
+          reason: `Zone expired: ${updatedZone.expirationReason}`,
+          updatedZone
+        };
+      }
       updatedZone.status = 'CONFIRMED';
       updatedZone.isFresh = false;
       return {

@@ -7,6 +7,7 @@ import { analyzeMarket, Candle } from "../strategy-engine.js";
 import type { ParsedStrategy } from "../strategy-parser.js";
 import { extractRiskPreferences, calculatePositionSize, parseRiskRewardRatio, resolveInstrumentSpec } from "../risk-engine.js";
 import { calculateStructuralStopLoss, validateAndResolveStopLoss, validateZoneProximityAndStopLoss, getTimeframeMaxSlPips, getMaxDeparturePips } from "../structural-stop-loss.js";
+import { assessExecutionWindow, expireZoneOnClosedEntryWindow } from "../zone-execution-window.js";
 import { checkOpposingStructureForTarget } from "../trade-geometry-validator.js";
 import { evaluateRules } from "../rule-engine.js";
 import { compileStrategy } from "../strategy-compiler.js";
@@ -1253,6 +1254,26 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       }
     };
 
+    const closeZoneExecutionWindow = async (zoneToClose: MarkedZone, reason: string) => {
+      const expiredZone = expireZoneOnClosedEntryWindow(
+        zoneToClose,
+        reason,
+        normalizeCandleTimestamp(latestClosedCandle?.timestamp) || new Date().toISOString()
+      );
+      currentZone = expiredZone;
+      await persistZoneSafely(expiredZone, reason);
+      await supabase.from("watchers").update({
+        zone_data: expiredZone,
+        zone_status: 'EXPIRED',
+        zone_high: null,
+        zone_low: null,
+        zone_type: null,
+        zone_invalidation_level: null,
+        zone_tapped_at: null,
+        updated_at: new Date().toISOString()
+      }).eq("id", watcher.id).eq("status", "active");
+    };
+
     let currentZone: MarkedZone | null = null;
     if (watcher.zone_data) {
       try {
@@ -1878,17 +1899,21 @@ Reason: ${decisionResult.explanation || (requiresGemini ? 'Valid rule-based setu
           } else if (currentZone && (currentZone.status === 'CONFIRMED' || lastZoneEval?.isRejected || (lastZoneEval as any)?.isConfirmed)) {
             const signalDir = currentZone.direction;
             const entry = activeCurrentPrice || candleData[candleData.length - 1]?.close;
-            const proximityValidation = validateZoneProximityAndStopLoss(
-              signalDir,
-              entry,
-              currentZone,
-              selectedTimeframe,
-              symbol || watcher?.pair || 'EURUSD',
-              marketStructure?.volatilityInformation?.atr
-            );
-            if (proximityValidation.isLateEntry || proximityValidation.isSlTooWide) {
-              const rejectReason = proximityValidation.lateReason ||
-                `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+            const windowCheck = assessExecutionWindow({
+              direction: signalDir,
+              currentPrice: entry,
+              zone: currentZone,
+              timeframe: selectedTimeframe,
+              symbol: symbol || watcher?.pair || 'EURUSD',
+              atr: marketStructure?.volatilityInformation?.atr,
+              candleTimestamp: candleData[candleData.length - 1]?.timestamp,
+              cacheAgeMs: tsResult.cacheAgeMs
+            });
+            if (!windowCheck.canExecute || !windowCheck.proximity) {
+              const rejectReason = windowCheck.reason || 'Entry window closed or feed delayed.';
+              if (windowCheck.shouldExpireZone) {
+                await closeZoneExecutionWindow(currentZone, rejectReason);
+              }
               analysis = {
                 signal: 'NO_TRADE',
                 confidence: 0,
@@ -1899,6 +1924,7 @@ Reason: ${decisionResult.explanation || (requiresGemini ? 'Valid rule-based setu
                 reasoning: [rejectReason]
               };
             } else {
+              const proximityValidation = windowCheck.proximity;
               const sl = proximityValidation.stopLoss;
               const risk = Math.abs(entry - sl);
               const rr = parseRiskRewardRatio(riskRewardStr);
@@ -2244,19 +2270,23 @@ Fallback: NO_TRADE`.trim());
         if (currentZone && isZoneRejectionConfirmed) {
           const signalDir = currentZone.direction;
           const entry = activeCurrentPrice || candleData[candleData.length - 1]?.close;
-          const proximityValidation = validateZoneProximityAndStopLoss(
-            signalDir,
-            entry,
-            currentZone,
-            selectedTimeframe,
-            symbol || watcher?.pair || 'EURUSD',
-            marketStructure?.volatilityInformation?.atr
-          );
+          const windowCheck = assessExecutionWindow({
+            direction: signalDir,
+            currentPrice: entry,
+            zone: currentZone,
+            timeframe: selectedTimeframe,
+            symbol: symbol || watcher?.pair || 'EURUSD',
+            atr: marketStructure?.volatilityInformation?.atr,
+            candleTimestamp: candleData[candleData.length - 1]?.timestamp,
+            cacheAgeMs: tsResult.cacheAgeMs
+          });
 
-          if (proximityValidation.isLateEntry || proximityValidation.isSlTooWide) {
-            const rejectReason = proximityValidation.lateReason ||
-              `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+          if (!windowCheck.canExecute || !windowCheck.proximity) {
+            const rejectReason = windowCheck.reason || 'Entry window closed or feed delayed.';
             console.log(`[LOCAL ENGINE REJECT] Watcher ID: ${watcher?.id}: ${rejectReason}`);
+            if (windowCheck.shouldExpireZone) {
+              await closeZoneExecutionWindow(currentZone, rejectReason);
+            }
             localAnalysis = {
               signal: 'NO_TRADE',
               confidence: 0,
@@ -2267,6 +2297,7 @@ Fallback: NO_TRADE`.trim());
               reasoning: [rejectReason]
             } as any;
           } else {
+            const proximityValidation = windowCheck.proximity;
             const sl = proximityValidation.stopLoss;
             const risk = Math.abs(entry - sl);
             const rr = parseRiskRewardRatio(riskRewardStr);
