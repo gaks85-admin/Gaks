@@ -1262,7 +1262,7 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       );
       currentZone = expiredZone;
       await persistZoneSafely(expiredZone, reason);
-      await supabase.from("watchers").update({
+      const { error: expErr } = await supabase.from("watchers").update({
         zone_data: expiredZone,
         zone_status: 'EXPIRED',
         zone_high: null,
@@ -1272,6 +1272,15 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
         zone_tapped_at: null,
         updated_at: new Date().toISOString()
       }).eq("id", watcher.id).eq("status", "active");
+      if (expErr) {
+        if (expErr.message?.includes('zone_')) {
+          await supabase.from("watchers").update({
+            updated_at: new Date().toISOString()
+          }).eq("id", watcher.id).eq("status", "active");
+        } else {
+          console.error(`[WATCHERS EXPIRE WRITE ERROR] Manual Scan - Watcher ID: ${watcher.id} (${symbol}): ${expErr.message}`);
+        }
+      }
     };
 
     let currentZone: MarkedZone | null = null;
@@ -1288,10 +1297,14 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
       const existingPersisted = persistedByKey.get(currentKey);
       if (existingPersisted) {
         currentZone = reconcileZoneWithPersisted(currentZone, existingPersisted);
-        if (isTerminalMarketZoneState(existingPersisted.state) || currentZone.isTerminal) {
-          console.log(`[MARKET_ZONES TERMINAL RESTORE] Manual Scan - Watcher ID: ${watcher.id}: Zone ${currentKey} is locked in terminal state ${existingPersisted.state}; not eligible as active primary.`);
+        if (isTerminalMarketZoneState(existingPersisted.state) || currentZone.isTerminal || isTerminalZoneStatus(currentZone.status)) {
+          console.log(`[MARKET_ZONES TERMINAL RESTORE] Manual Scan - Watcher ID: ${watcher.id}: Zone ${currentKey} is locked in terminal state ${existingPersisted.state || currentZone.status}; not eligible as active primary.`);
           currentZone = null;
         }
+      } else if (currentZone.isTerminal || isTerminalZoneStatus(currentZone.status) || isTerminalMarketZoneState(currentZone.status)) {
+        console.log(`[MARKET_ZONES TERMINAL RESTORE] Manual Scan - Watcher ID: ${watcher.id}: Zone ${currentKey} is already terminal (${currentZone.status}) in watchers.zone_data; not eligible as active primary.`);
+        await persistZoneSafely(currentZone, currentZone.terminalReason || currentZone.expirationReason || 'Terminal zone restored from watchers.zone_data');
+        currentZone = null;
       }
     }
     // Restore active non-terminal zone from persistent market_zones if watchers.zone_data was cleared or instance restarted
@@ -1803,18 +1816,23 @@ export default async function handler(req: any, res: any, supabaseOverride?: any
     let localZoneSetupRejected = false;
     let localZoneRejectReason = '';
     if (passesDeterministicGate && hasTappedKeyZone && currentZone) {
-      const zonePreCheck = validateZoneProximityAndStopLoss(
-        currentZone.direction,
-        activeCurrentPrice || candleData[candleData.length - 1]?.close || 0,
-        currentZone,
-        selectedTimeframe,
-        symbol || watcher?.pair || 'EURUSD',
-        marketStructure?.volatilityInformation?.atr
-      );
-      if (zonePreCheck.isLateEntry || zonePreCheck.isSlTooWide) {
+      const zonePreCheck = assessExecutionWindow({
+        direction: currentZone.direction,
+        currentPrice: activeCurrentPrice || candleData[candleData.length - 1]?.close || 0,
+        zone: currentZone,
+        timeframe: selectedTimeframe,
+        symbol: symbol || watcher?.pair || 'EURUSD',
+        atr: marketStructure?.volatilityInformation?.atr,
+        candleTimestamp: candleData[candleData.length - 1]?.timestamp,
+        cacheAgeMs: tsResult.cacheAgeMs
+      });
+      if (!zonePreCheck.canExecute) {
         localZoneSetupRejected = true;
-        localZoneRejectReason = zonePreCheck.lateReason ||
-          `Stop loss distance (${zonePreCheck.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+        localZoneRejectReason = zonePreCheck.reason || 'Entry window closed or feed delayed.';
+        if (zonePreCheck.shouldExpireZone && currentZone.status === 'CONFIRMED') {
+          console.log(`[LATE ENTRY EXPIRED] Manual Scan - Watcher ID: ${watcher?.id}: ${localZoneRejectReason}`);
+          await closeZoneExecutionWindow(currentZone, localZoneRejectReason);
+        }
       }
     }
 
@@ -2060,25 +2078,32 @@ Answer with JSON matching schema.
             // If trade is associated with a marked zone, validate departure proximity and SL scaling
             let proximityValidation: any = null;
             if (currentZone && signalDir === currentZone.direction) {
-              proximityValidation = validateZoneProximityAndStopLoss(
-                signalDir,
-                entry,
-                currentZone,
-                selectedTimeframe,
-                watcher?.pair || 'EURUSD',
-                marketStructure?.volatilityInformation?.atr
-              );
-              if (proximityValidation.isLateEntry) {
-                console.log(`[GEMINI LATE ENTRY REJECTED] Watcher ID: ${watcher?.id}: ${proximityValidation.lateReason}`);
+              const windowCheck = assessExecutionWindow({
+                direction: signalDir,
+                currentPrice: entry,
+                zone: currentZone,
+                timeframe: selectedTimeframe,
+                symbol: symbol || watcher?.pair || 'EURUSD',
+                atr: marketStructure?.volatilityInformation?.atr,
+                candleTimestamp: candleData[candleData.length - 1]?.timestamp,
+                cacheAgeMs: tsResult.cacheAgeMs
+              });
+              proximityValidation = windowCheck.proximity || null;
+              if (!windowCheck.canExecute || !windowCheck.proximity) {
+                const rejectReason = windowCheck.reason || 'Entry window closed or feed delayed.';
+                if (windowCheck.status === 'STALE_FEED') {
+                  console.log(`[GEMINI STALE FEED REJECTED] Watcher ID: ${watcher?.id}: ${rejectReason}`);
+                } else if (windowCheck.status === 'EXPIRED_LATE_ENTRY') {
+                  console.log(`[GEMINI LATE ENTRY REJECTED] Watcher ID: ${watcher?.id}: ${rejectReason}`);
+                  if (currentZone.status === 'CONFIRMED') {
+                    await closeZoneExecutionWindow(currentZone, rejectReason);
+                  }
+                } else {
+                  console.log(`[GEMINI STOP LOSS TOO WIDE] Watcher ID: ${watcher?.id}: ${rejectReason}`);
+                }
                 parsedResult.satisfies = false;
                 parsedResult.direction = 'NO_TRADE';
-                parsedResult.reasoning = proximityValidation.lateReason;
-              } else if (proximityValidation.isSlTooWide) {
-                const wideMsg = `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) exceeds maximum allowable limit for ${selectedTimeframe}.`;
-                console.log(`[GEMINI STOP LOSS TOO WIDE] Watcher ID: ${watcher?.id}: ${wideMsg}`);
-                parsedResult.satisfies = false;
-                parsedResult.direction = 'NO_TRADE';
-                parsedResult.reasoning = wideMsg;
+                parsedResult.reasoning = rejectReason;
               }
             }
 

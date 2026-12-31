@@ -2398,6 +2398,8 @@ export function evaluateZoneState(
     updatedZone.isFresh = false;
     updatedZone.isMitigated = terminalStatus === 'FULLY_MITIGATED';
     updatedZone.isInvalidated = true;
+    updatedZone.isTerminal = true;
+    updatedZone.tradeQualified = false;
     return {
       status: terminalStatus,
       isTapped: false,
@@ -2743,8 +2745,12 @@ export function evaluateZoneState(
       updatedZone.status = 'EXPIRED';
       updatedZone.isFresh = false;
       updatedZone.isInvalidated = true;
+      updatedZone.isTerminal = true;
+      updatedZone.tradeQualified = false;
       updatedZone.expiredAt = lastClosedIso;
+      updatedZone.terminalAt = lastClosedIso;
       updatedZone.expirationReason = `Tapped zone waited ${mitigation.barsSinceTap} closed ${timeframe} candles without confirmed rejection (max: ${maxWaitingBarsAfterTap}).`;
+      updatedZone.terminalReason = updatedZone.expirationReason;
       return {
         status: 'EXPIRED',
         isTapped: false,

@@ -9,7 +9,11 @@ import {
   isTerminalZoneStatus
 } from './zone-engine.js';
 import {
+  MarketZoneRow,
+  fetchPersistedWatcherZones,
+  isTerminalMarketZoneState,
   markedZoneToRow,
+  persistMarketZone,
   reconcileZoneWithPersisted
 } from './market-zones-repository.js';
 import { Candle } from './strategy-engine.js';
@@ -344,16 +348,312 @@ export function runZoneExecutionWindowTestSuite(): { passed: boolean; results: T
     assert(timeframeToMs('H4') === 14_400_000, 'H4 should be 14400s');
   });
 
+  // 12. evaluateZoneState terminal guard sets isTerminal & tradeQualified=false even for legacy EXPIRED zone
+  test('12. Terminal guard locks legacy EXPIRED zone lacking isTerminal flag', () => {
+    const legacyExpired = makeIncidentZone({
+      status: 'EXPIRED',
+      isTerminal: undefined,
+      isInvalidated: false,
+      tradeQualified: true
+    });
+    const hist: Candle[] = [
+      { timestamp: makeIso(BASE_MS, 0), open: 1.05982, high: 1.06004, low: 1.05980, close: 1.06000 },
+      { timestamp: makeIso(BASE_MS, 1), open: 1.06000, high: 1.06001, low: 1.05960, close: 1.05965 }
+    ];
+    const locked = evaluateZoneState(legacyExpired, hist[1], 1.05965, EURUSD_ATR, hist, undefined, {
+      pair: 'EURUSD',
+      timeframe: 'M5'
+    });
+    assert(locked.status === 'EXPIRED', `Expected EXPIRED, got ${locked.status}`);
+    assert(locked.updatedZone.isTerminal === true, 'Terminal guard must enforce isTerminal=true');
+    assert(locked.updatedZone.tradeQualified === false, 'Terminal guard must enforce tradeQualified=false');
+    assert(locked.updatedZone.isInvalidated === true, 'Terminal guard must enforce isInvalidated=true');
+  });
+
+  // 13. Wait-expired tapped zone stamps full terminal metadata
+  test('13. Unconfirmed tapped zone wait-expiry sets isTerminal, tradeQualified=false, terminalAt, and terminalReason', () => {
+    const tapped = makeIncidentZone({
+      status: 'AWAITING_REJECTION',
+      confirmedAt: undefined,
+      tradeQualified: true
+    });
+    const candles: Candle[] = [
+      { timestamp: makeIso(BASE_MS, 0), open: 1.05982, high: 1.06004, low: 1.05980, close: 1.06000 },
+      { timestamp: makeIso(BASE_MS, 1), open: 1.06000, high: 1.06001, low: 1.05940, close: 1.05945 },
+      { timestamp: makeIso(BASE_MS, 2), open: 1.05945, high: 1.05990, low: 1.05942, close: 1.05958 } // tap
+    ];
+    for (let i = 3; i <= 15; i++) {
+      candles.push({
+        timestamp: makeIso(BASE_MS, i),
+        open: 1.05955,
+        high: 1.05965,
+        low: 1.05940,
+        close: 1.05950
+      });
+    }
+    const evaluated = evaluateZoneState(tapped, candles[candles.length - 1], 1.05950, EURUSD_ATR, candles, undefined, {
+      pair: 'EURUSD',
+      timeframe: 'M5'
+    });
+    assert(evaluated.status === 'EXPIRED', `Expected EXPIRED after wait limit, got ${evaluated.status}`);
+    assert(evaluated.updatedZone.isTerminal === true, 'Wait-expired zone must set isTerminal=true');
+    assert(evaluated.updatedZone.tradeQualified === false, 'Wait-expired zone must set tradeQualified=false');
+    assert(Boolean(evaluated.updatedZone.terminalAt), 'Wait-expired zone must stamp terminalAt');
+    assert(Boolean(evaluated.updatedZone.terminalReason), 'Wait-expired zone must stamp terminalReason');
+  });
+
   return { passed: results.every((r) => r.success), results };
 }
 
-const res = runZoneExecutionWindowTestSuite();
-const passCount = res.results.filter((r) => r.success).length;
-console.log(`\n=== ZONE EXECUTION WINDOW REGRESSION SUITE ===`);
-console.log(`Passed: ${res.passed} (${passCount}/${res.results.length})`);
-for (const r of res.results) {
-  console.log(`  ${r.success ? 'PASS' : 'FAIL'} - ${r.name}${r.error ? `: ${r.error}` : ''}`);
+function createInMemorySupabaseDouble() {
+  const zones = new Map<string, MarketZoneRow>();
+  const events: any[] = [];
+  let seq = 1;
+
+  return {
+    zones,
+    events,
+    from(table: string) {
+      if (table === 'market_zones') {
+        return {
+          select() {
+            const filters: Record<string, any> = {};
+            const chain: any = {
+              eq(col: string, val: any) {
+                filters[col] = val;
+                return chain;
+              },
+              order() {
+                return chain;
+              },
+              limit() {
+                const rows = Array.from(zones.values()).filter((r) =>
+                  Object.entries(filters).every(([k, v]) => (r as any)[k] === v)
+                );
+                return Promise.resolve({ data: rows, error: null });
+              },
+              then(resolve: any, reject: any) {
+                const rows = Array.from(zones.values()).filter((r) =>
+                  Object.entries(filters).every(([k, v]) => (r as any)[k] === v)
+                );
+                return Promise.resolve({ data: rows, error: null }).then(resolve, reject);
+              }
+            };
+            return chain;
+          },
+          upsert(row: MarketZoneRow) {
+            const key = `${row.watcher_id}::${row.zone_key}`;
+            const existing = zones.get(key);
+            const saved: MarketZoneRow = {
+              ...row,
+              id: existing?.id || `zone-uuid-${seq++}`,
+              lifecycle_version: (existing?.lifecycle_version || 0) + 1
+            };
+            zones.set(key, saved);
+            return {
+              select() {
+                return Promise.resolve({ data: [saved], error: null });
+              }
+            };
+          }
+        };
+      }
+      if (table === 'market_zone_events') {
+        return {
+          upsert(payload: any) {
+            const exists = events.some((e) => e.zone_id === payload.zone_id && e.event_key === payload.event_key);
+            if (!exists) events.push({ ...payload, id: `evt-uuid-${seq++}` });
+            return Promise.resolve({ data: [payload], error: null });
+          },
+          insert(payload: any) {
+            const exists = events.some((e) => e.zone_id === payload.zone_id && e.event_key === payload.event_key);
+            if (!exists) events.push({ ...payload, id: `evt-uuid-${seq++}` });
+            return Promise.resolve({ data: [payload], error: null });
+          }
+        };
+      }
+      throw new Error(`Unexpected table: ${table}`);
+    }
+  };
 }
-if (!res.passed) {
-  process.exit(1);
+
+async function runAsyncPersistenceSafetyTests(): Promise<TestResult[]> {
+  const results: TestResult[] = [];
+  const assert = (cond: boolean, msg: string) => {
+    if (!cond) throw new Error(`Assertion failed: ${msg}`);
+  };
+  const testAsync = async (name: string, fn: () => Promise<void>) => {
+    try {
+      await fn();
+      results.push({ name, success: true });
+    } catch (err: any) {
+      results.push({ name, success: false, error: err?.message || String(err) });
+    }
+  };
+
+  const WATCHER_ID = '8a99e8b7-6798-44d0-b32f-88110f1ddb3e';
+  const USER_ID = '00000000-0000-4000-8000-000000000001';
+
+  await testAsync('14. EXPIRED_LATE_ENTRY persists to market_zones, audits CONFIRMED->EXPIRED in market_zone_events, and deduplicates retries', async () => {
+    const db = createInMemorySupabaseDouble();
+    const confirmed = makeIncidentZone();
+
+    const first = await persistMarketZone(db, confirmed, {
+      watcherId: WATCHER_ID,
+      userId: USER_ID,
+      symbol: 'EURUSD',
+      timeframe: 'M5',
+      candleTime: makeIso(BASE_MS, 3),
+      priceAtTransition: 1.05935,
+      reason: 'Confirmed rejection'
+    });
+    assert(first.ok && first.toState === 'CONFIRMED', 'Initial CONFIRMED persist must succeed');
+
+    const closedAtIso = makeIso(BASE_MS, 6);
+    const windowRes = assessExecutionWindow({
+      direction: 'SELL',
+      currentPrice: 1.05733,
+      zone: confirmed,
+      timeframe: 'M5',
+      symbol: 'EURUSD',
+      atr: EURUSD_ATR,
+      candleTimestamp: closedAtIso,
+      cacheAgeMs: 10_000,
+      nowMs: Date.parse(closedAtIso) + 10_000
+    });
+    assert(windowRes.status === 'EXPIRED_LATE_ENTRY' && windowRes.shouldExpireZone, 'Must trigger EXPIRED_LATE_ENTRY');
+
+    const expired = expireZoneOnClosedEntryWindow(confirmed, windowRes.reason || 'Late entry rejected', closedAtIso);
+    const expPersist = await persistMarketZone(db, expired, {
+      watcherId: WATCHER_ID,
+      userId: USER_ID,
+      symbol: 'EURUSD',
+      timeframe: 'M5',
+      candleTime: closedAtIso,
+      priceAtTransition: 1.05733,
+      reason: windowRes.reason
+    });
+    assert(expPersist.ok && expPersist.stateChanged && expPersist.eventRecorded, 'EXPIRED transition must persist and record event');
+    assert(expPersist.fromState === 'CONFIRMED' && expPersist.toState === 'EXPIRED', `Expected CONFIRMED->EXPIRED, got ${expPersist.fromState}->${expPersist.toState}`);
+    assert(expPersist.zone?.is_terminal === true && expPersist.zone?.trade_qualified === false, 'Persisted EXPIRED row must be terminal and unqualified');
+
+    const expEvent = db.events.find((e) => e.new_state === 'EXPIRED');
+    assert(Boolean(expEvent), 'market_zone_events must contain EXPIRED audit row');
+    assert(expEvent.from_state === 'CONFIRMED' && expEvent.previous_state === 'CONFIRMED', 'Audit row must preserve CONFIRMED origin state');
+    assert(expEvent.to_state === 'EXPIRED' && expEvent.new_state === 'EXPIRED', 'Audit row must populate to_state/new_state=EXPIRED');
+
+    // Retry same expiry write -> no duplicate event
+    const eventCountBeforeRetry = db.events.length;
+    const retry = await persistMarketZone(db, expired, {
+      watcherId: WATCHER_ID,
+      userId: USER_ID,
+      symbol: 'EURUSD',
+      timeframe: 'M5',
+      candleTime: closedAtIso,
+      priceAtTransition: 1.05733,
+      reason: windowRes.reason
+    });
+    assert(retry.ok && !retry.stateChanged && db.events.length === eventCountBeforeRetry, 'Retry must not create duplicate audit events');
+  });
+
+  await testAsync('15. Cold start, DB reconciliation, and subsequent scans cannot resurrect EXPIRED zone as CONFIRMED or FRESH', async () => {
+    const db = createInMemorySupabaseDouble();
+    const closedAtIso = makeIso(BASE_MS, 6);
+    const expired = expireZoneOnClosedEntryWindow(makeIncidentZone(), 'Late entry rejected (24.7 pips)', closedAtIso);
+
+    await persistMarketZone(db, expired, {
+      watcherId: WATCHER_ID,
+      userId: USER_ID,
+      symbol: 'EURUSD',
+      timeframe: 'M5',
+      candleTime: closedAtIso,
+      priceAtTransition: 1.05733,
+      reason: expired.expirationReason
+    });
+
+    // Simulate cold start reading market_zones with watchers.zone_data wiped
+    const coldRead = await fetchPersistedWatcherZones(db, WATCHER_ID);
+    assert(coldRead.ok && coldRead.zones.length === 1, 'Cold start read must retrieve persisted expired zone');
+    const activeCandidates = coldRead.zones.filter((r) => !r.is_terminal && !isTerminalMarketZoneState(r.state));
+    assert(activeCandidates.length === 0, 'Cold start must never restore terminal EXPIRED zone as active primary');
+
+    // Attempt resurrection as CONFIRMED and as FRESH
+    for (const attemptStatus of ['CONFIRMED', 'WAITING_FOR_TAP'] as const) {
+      const attempt = makeIncidentZone({
+        status: attemptStatus,
+        isTerminal: false,
+        isInvalidated: false,
+        isFresh: attemptStatus === 'WAITING_FOR_TAP',
+        mitigationStatus: attemptStatus === 'WAITING_FOR_TAP' ? 'FRESH' : 'PARTIALLY_MITIGATED',
+        tapCount: attemptStatus === 'WAITING_FOR_TAP' ? 0 : 1,
+        tradeQualified: true
+      });
+      const res = await persistMarketZone(db, attempt, {
+        watcherId: WATCHER_ID,
+        userId: USER_ID,
+        symbol: 'EURUSD',
+        timeframe: 'M5',
+        candleTime: makeIso(BASE_MS, 7),
+        priceAtTransition: 1.05985
+      });
+      assert(res.ok && res.terminalBlocked === true, `Resurrection attempt (${attemptStatus}) must set terminalBlocked=true`);
+      assert(res.zone?.state === 'EXPIRED' && res.zone?.is_terminal === true, `Persisted state must remain EXPIRED after ${attemptStatus} attempt`);
+      assert(res.zone?.trade_qualified === false, 'trade_qualified must stay false after resurrection attempt');
+
+      const reconciled = reconcileZoneWithPersisted(attempt, coldRead.zones[0]);
+      assert(reconciled.status === 'EXPIRED' && reconciled.isTerminal === true && !reconciled.isFresh && !reconciled.tradeQualified,
+        `Reconciliation must block ${attemptStatus} resurrection`);
+    }
+  });
+
+  await testAsync('16. STALE_FEED leaves persisted CONFIRMED zone untouched with no EXPIRED audit event', async () => {
+    const db = createInMemorySupabaseDouble();
+    const confirmed = makeIncidentZone();
+    await persistMarketZone(db, confirmed, {
+      watcherId: WATCHER_ID,
+      userId: USER_ID,
+      symbol: 'EURUSD',
+      timeframe: 'M5',
+      candleTime: makeIso(BASE_MS, 3),
+      priceAtTransition: 1.05935
+    });
+
+    const staleCheck = assessExecutionWindow({
+      direction: 'SELL',
+      currentPrice: 1.05733, // even with far price, stale feed must NOT trigger expiry
+      zone: confirmed,
+      timeframe: 'M5',
+      symbol: 'EURUSD',
+      atr: EURUSD_ATR,
+      candleTimestamp: makeIso(BASE_MS, 3),
+      cacheAgeMs: 180_000, // 180s > 90s TTL
+      nowMs: Date.parse(makeIso(BASE_MS, 3)) + 180_000
+    });
+    assert(staleCheck.status === 'STALE_FEED', `Expected STALE_FEED, got ${staleCheck.status}`);
+    assert(staleCheck.canExecute === false, 'STALE_FEED must block execution');
+    assert(staleCheck.shouldExpireZone === false, 'STALE_FEED must NOT expire valid CONFIRMED zone');
+
+    const afterRead = await fetchPersistedWatcherZones(db, WATCHER_ID);
+    assert(afterRead.ok && afterRead.zones[0].state === 'CONFIRMED' && afterRead.zones[0].is_terminal === false,
+      'Valid CONFIRMED zone must remain non-terminal on STALE_FEED');
+    assert(!db.events.some((e) => e.new_state === 'EXPIRED'), 'No EXPIRED audit event may be recorded on STALE_FEED');
+  });
+
+  return results;
 }
+
+(async () => {
+  const syncRes = runZoneExecutionWindowTestSuite();
+  const asyncResults = await runAsyncPersistenceSafetyTests();
+  const allResults = [...syncRes.results, ...asyncResults];
+  const passCount = allResults.filter((r) => r.success).length;
+  const passed = passCount === allResults.length;
+  console.log(`\n=== ZONE EXECUTION WINDOW REGRESSION SUITE ===`);
+  console.log(`Passed: ${passed} (${passCount}/${allResults.length})`);
+  for (const r of allResults) {
+    console.log(`  ${r.success ? 'PASS' : 'FAIL'} - ${r.name}${r.error ? `: ${r.error}` : ''}`);
+  }
+  if (!passed) {
+    process.exit(1);
+  }
+})();

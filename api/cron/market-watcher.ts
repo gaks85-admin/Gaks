@@ -2992,10 +2992,14 @@ Reason: ${activeValidation.reason}`);
           const existingPersisted = persistedByKey.get(currentKey);
           if (existingPersisted) {
             currentZone = reconcileZoneWithPersisted(currentZone, existingPersisted);
-            if (isTerminalMarketZoneState(existingPersisted.state) || currentZone.isTerminal) {
-              console.log(`[MARKET_ZONES TERMINAL RESTORE] Watcher ID: ${watcher.id}: Zone ${currentKey} is locked in terminal state ${existingPersisted.state}; not eligible as active primary.`);
+            if (isTerminalMarketZoneState(existingPersisted.state) || currentZone.isTerminal || isTerminalZoneStatus(currentZone.status)) {
+              console.log(`[MARKET_ZONES TERMINAL RESTORE] Watcher ID: ${watcher.id}: Zone ${currentKey} is locked in terminal state ${existingPersisted.state || currentZone.status}; not eligible as active primary.`);
               currentZone = null;
             }
+          } else if (currentZone.isTerminal || isTerminalZoneStatus(currentZone.status) || isTerminalMarketZoneState(currentZone.status)) {
+            console.log(`[MARKET_ZONES TERMINAL RESTORE] Watcher ID: ${watcher.id}: Zone ${currentKey} is already terminal (${currentZone.status}) in watchers.zone_data; not eligible as active primary.`);
+            await persistZoneSafely(currentZone, currentZone.terminalReason || currentZone.expirationReason || 'Terminal zone restored from watchers.zone_data');
+            currentZone = null;
           }
         }
         // Restore active non-terminal zone from persistent market_zones if watchers.zone_data was cleared or instance restarted
@@ -3840,18 +3844,23 @@ Action: PROCEED_TO_EXECUTION_GATE
         let localZoneSetupRejected = false;
         let localZoneRejectReason = '';
         if (hasTappedKeyZone && currentZone) {
-          const zonePreCheck = validateZoneProximityAndStopLoss(
-            currentZone.direction,
-            activeCurrentPrice,
-            currentZone,
-            selectedTimeframe,
-            selectedPair,
-            marketStructure?.volatilityInformation?.atr
-          );
-          if (zonePreCheck.isLateEntry || zonePreCheck.isSlTooWide) {
+          const zonePreCheck = assessExecutionWindow({
+            direction: currentZone.direction,
+            currentPrice: activeCurrentPrice,
+            zone: currentZone,
+            timeframe: selectedTimeframe,
+            symbol: selectedPair,
+            atr: marketStructure?.volatilityInformation?.atr,
+            candleTimestamp: latestCandle?.timestamp,
+            cacheAgeMs: tsResult.cacheAgeMs
+          });
+          if (!zonePreCheck.canExecute) {
             localZoneSetupRejected = true;
-            localZoneRejectReason = zonePreCheck.lateReason ||
-              `Stop loss distance (${zonePreCheck.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+            localZoneRejectReason = zonePreCheck.reason || 'Entry window closed or feed delayed.';
+            if (zonePreCheck.shouldExpireZone && currentZone.status === 'CONFIRMED') {
+              console.log(`[LATE ENTRY EXPIRED] Watcher ID: ${watcher.id} (${selectedPair}): ${localZoneRejectReason}`);
+              await closeZoneExecutionWindow(currentZone, localZoneRejectReason);
+            }
           }
         }
 
@@ -4318,24 +4327,32 @@ Output ONLY valid JSON.
                   // If trade is associated with a marked zone, validate departure proximity and SL scaling
                   let proximityValidation: any = null;
                   if (currentZone && geminiDirection === currentZone.direction) {
-                    proximityValidation = validateZoneProximityAndStopLoss(
-                      geminiDirection as 'BUY' | 'SELL',
-                      entry,
-                      currentZone,
-                      selectedTimeframe,
-                      selectedPair,
-                      marketStructure?.volatilityInformation?.atr
-                    );
-                    if (proximityValidation?.isLateEntry) {
-                      console.log(`[GEMINI LATE ENTRY REJECTED] Watcher ID: ${watcher.id} (${selectedPair}): ${proximityValidation.lateReason}`);
+                    const windowCheck = assessExecutionWindow({
+                      direction: geminiDirection as 'BUY' | 'SELL',
+                      currentPrice: entry,
+                      zone: currentZone,
+                      timeframe: selectedTimeframe,
+                      symbol: selectedPair,
+                      atr: marketStructure?.volatilityInformation?.atr,
+                      candleTimestamp: latestCandle?.timestamp,
+                      cacheAgeMs: tsResult.cacheAgeMs
+                    });
+                    proximityValidation = windowCheck.proximity || null;
+                    if (!windowCheck.canExecute || !windowCheck.proximity) {
+                      const rejectReason = windowCheck.reason || 'Entry window closed or feed delayed.';
+                      if (windowCheck.status === 'STALE_FEED') {
+                        console.log(`[GEMINI STALE FEED REJECTED] Watcher ID: ${watcher.id} (${selectedPair}): ${rejectReason}`);
+                      } else if (windowCheck.status === 'EXPIRED_LATE_ENTRY') {
+                        console.log(`[GEMINI LATE ENTRY REJECTED] Watcher ID: ${watcher.id} (${selectedPair}): ${rejectReason}`);
+                        if (currentZone.status === 'CONFIRMED') {
+                          await closeZoneExecutionWindow(currentZone, rejectReason);
+                        }
+                      } else {
+                        console.log(`[GEMINI STOP LOSS TOO WIDE] Watcher ID: ${watcher.id} (${selectedPair}): ${rejectReason}`);
+                      }
                       parsedResult.satisfies = false;
                       parsedResult.direction = 'NO_TRADE';
-                      parsedResult.reasoning = proximityValidation.lateReason;
-                    } else if (proximityValidation?.isSlTooWide) {
-                      console.log(`[GEMINI STOP LOSS TOO WIDE] Watcher ID: ${watcher.id} (${selectedPair}): Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) exceeds maximum allowable limit for ${selectedTimeframe}. Setup rejected.`);
-                      parsedResult.satisfies = false;
-                      parsedResult.direction = 'NO_TRADE';
-                      parsedResult.reasoning = `Stop loss distance (${proximityValidation.slDistancePips?.toFixed(1) || '0.0'} pips) is too wide for ${selectedTimeframe}. Setup rejected.`;
+                      parsedResult.reasoning = rejectReason;
                     }
                   }
 
@@ -6429,7 +6446,7 @@ Source: ${brokerQuote.source}`);
           risk_amount: posSizeResult?.riskAmount ?? null,
           contract_size: posSizeResult?.contractSize ?? null,
           last_signal_data: signal ?? null,
-          zone_status: 'CONFIRMED',
+          ...(currentZone && !isTerminalZoneStatus(currentZone.status) ? { zone_status: 'CONFIRMED' } : {}),
           opened_at: new Date().toISOString(),
           closed_at: null,
           cooldown_until: null,
